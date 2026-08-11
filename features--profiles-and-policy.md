@@ -1,43 +1,81 @@
 # Profiles and policy
+Active contributors: Zachary BENSALEM
 
-Runtime policy is committed in `config/fleet.toml` and selected by profile name. Profiles follow Bring Your Own Key: they name the environment variables that hold secrets and never hold secret values themselves. The API never returns provider credentials to clients.
+Fleet configuration is policy-driven and fail-closed. The committed
+`config/fleet.toml` contains non-secret defaults and explicit named profiles.
+`config.default_profile` selects the profile at process startup; a running
+process does not switch provider, model, runtime, or tracing policy in place.
 
-## Profile selection
+## Profile model
 
-`[config] default_profile` in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/config/fleet.toml` selects one of the committed profiles:
+`[defaults]` is deep-merged into one selected `[profiles.<name>]` table. The
+shipped profiles are:
 
-- `local-deno`, local Deno Run Environment
-- `daytona`, full Daytona Run Environment
-- `daytona-managed`: Daytona with a managed (Databricks-served) model endpoint
-- `daytona-bench` / `daytona-bench-40`, benchmark profiles
+| Profile | Provider route | RLM behavior | Tracing |
+| --- | --- | --- | --- |
+| `daytona` | OpenCode Go; `deepseek-v4-flash`; 16,000 output tokens | Recursion disabled | Local MLflow enabled |
+| `daytona-recursive` | Same Root/Sub models and gateway | One bounded native child level enabled | Local MLflow enabled |
+| `daytona-managed` | Databricks AI Gateway; 8,000 output tokens | Standard Turn | Databricks MLflow destination |
+| `daytona-bench` | Databricks AI Gateway; 8,000 output tokens | Benchmark limits; host verbose off | Disabled |
+| `daytona-bench-40` | Databricks AI Gateway; 8,000 output tokens | 40 Root iterations; host verbose off | Disabled |
 
-Selection is deliberate. The ambient `FLEET_CONFIG_PROFILE` and `FLEET_RUN_ENVIRONMENT` environment variables are ignored on purpose, so a stray shell export cannot silently swap the runtime. Each profile is flat: a name, a provider type per LLM role (`root` and `sub`), a base endpoint, and the names of environment variables for the API key and other secrets.
+All profiles use the `daytona` Run Environment. Provider credentials,
+endpoints, database URL, Daytona key, and managed MLflow destinations are
+represented by environment-variable names in policy. Only names referenced by
+the selected profile are read. Process exports win over repository `.env` for
+those named values; ambient `FLEET_CONFIG_PROFILE`, `FLEET_RUN_ENVIRONMENT`,
+model, endpoint, runtime, and MLflow variables are ignored.
 
-## Settings API
+Bare model IDs for OpenAI-compatible endpoints are normalized to the
+`openai/` provider namespace before constructing `dspy.LM`. Application code
+does not call `litellm` directly.
 
-A loopback-only settings API reads and edits the non-secret parts of the TOML policy:
+## Runtime limits
 
-- `GET /api/settings` returns the current policy.
-- `PATCH /api/settings` writes non-secret fields back to the TOML file. The change applies on the next backend restart, not live.
+Policy controls Turn timeout, claim heartbeat/stale windows, active Daytona
+lease count, RLM iterations/LLM calls/output, interpreter output and timeout,
+storage upload/URL/Artifact limits, and MLflow sampling/content limits.
+`rlm.verbose` changes host logs only. `runtime.live_enabled=false` fails closed
+before explicit provider/Daytona commands construct clients.
 
-Policy handling lives in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/config_policy.py`. Because the bind is loopback-only and the local BYOK API resolves one deterministic process-local User and Workspace scope (`local_scope.py`), no Authorization header or synthetic identity header is accepted. Secrets stay in the environment; the settings API has no field that can store one.
+Recursive child depth is not an editable policy setting: Fleet fixes native
+child depth at `RLM_NATIVE_CHILD_DEPTH = 1`. The recursive profile enables the
+Tool and configures call, prompt, child iteration, child LLM-call, and child
+output bounds.
 
-The TUI exposes the same surface through `/settings` and `/profiles`.
+## Editing policy locally
 
-## Fail-closed behavior
+The pi-tui `/settings` command uses
+[GET/PATCH `/api/settings`](api--policy-and-settings). It presents
+`defaults` and every named profile as typed editor fields, never displays
+credentials, and saves only after:
 
-Configuration problems stop startup before any runtime service starts:
+1. the caller's revision still matches the file;
+2. the value matches its declared editor and choice constraints;
+3. the merged policy validates against every profile; and
+4. the TOML file is atomically replaced.
 
-- A profile that references a missing environment variable, a mismatched provider type, or an inconsistent policy fails fast with an error, before Sandbox creation, interpreter leases, or database work.
-- Client-facing errors are sanitized: prepare and startup failures never expose raw exception strings, stack traces, credential values, or Daytona or provider internals through the API.
-- Startup never applies database migrations automatically; run `uv run python scripts/db_init.py` explicitly.
+The `/profiles` command selects `config.default_profile` through the same
+loopback API. It labels the running profile separately from a profile selected
+for restart. Saved changes apply only when Fleet restarts; active Turns and
+existing runtime composition are unchanged.
 
-## Restart semantics
+## Secret boundary
 
-Any edit through the settings API or `/profiles` takes effect only after restarting the backend (`uv run fleet cli`, `uv run fleet deno`, or `uv run fleet-rlm serve-api`). There is no hot reload of policy.
+Policy may expose `FLEET_OPENCODE_GO_API_KEY` or `DATABRICKS_TOKEN` as a
+reference name, but never its value. Public API errors and UI settings must not
+include provider exceptions, URL credentials, Daytona keys, database
+connection strings, Sandbox paths, or stack traces.
 
-## Related pages
+## Source and tests
 
-- [Configuration system internals](systems--configuration)
-- [Configuration reference](reference--configuration)
-- [Getting started](overview--getting-started)
+| Responsibility | Full repository-root path |
+| --- | --- |
+| Committed profiles | `config/fleet.toml` |
+| Policy resolution and environment references | `src/fleet_rlm/config.py` |
+| Settings editor service | `src/fleet_rlm/config_policy.py` |
+| Settings routes | `src/fleet_rlm/api/routes/settings.py` |
+| Configuration reference | `docs/reference/configuration.md` |
+| Profile policy tests | `tests/unit/backend/test_config.py` |
+| Settings policy tests | `tests/unit/backend/test_config_policy.py` |
+| HTTP settings contract | `tests/contracts/backend/test_settings_api.py` |

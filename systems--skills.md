@@ -1,77 +1,121 @@
-# Skills
+# Skill catalog and progressive loading
+Active contributors: Zachary BENSALEM
 
-Skills are trusted, versioned instruction bundles that extend what a Turn can do. They ship inside the package, are discovered through bounded Cards, and load progressively through host-mediated Tools; bundled Skills never register executable tools of their own.
+Fleet's runtime Skills are immutable bundled packages. Discovery metadata is
+public and bounded; instructions, resource bodies, and optional execution
+signatures stay behind the Turn's exact authorization and progressive-loading
+boundary. Bundled Skills do not register arbitrary executable Tools.
 
-## Purpose
+## Manifest authority
 
-- Ship a fixed, immutable catalog of bundled Skills with stable UUIDs.
-- Resolve zero to four exact, version-pinned selections per Turn.
-- Expose instructions and resources progressively through `load_skill` and `read_skill_resource`.
-- Allow at most one selected Skill to supply a validated custom DSPy Signature.
+Each bundle contains `SKILL.md` with YAML frontmatter and an instruction body.
+The manifest requires `name`, `description`, `compatibility`, `metadata.version`,
+`metadata.affordances`, and `allowed-tools`; optional `resources` entries
+declare a relative path and media type. The parser rejects unknown fields,
+unsafe or duplicate paths, invalid names/versions/affordances, missing
+resource bodies, undeclared files, and symlinked resources. Every declared
+resource is UTF-8 text.
 
-## Key abstractions
+The five current bundles are:
 
-| Abstraction | Role | Source |
-| --- | --- | --- |
-| `SkillCard` | Bounded discovery metadata (id, name, description, version, resource flag); no instructions or bodies | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/models.py` |
-| `SkillDefinition` | Host-only full definition: card, instructions, resources, optional Signature | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/models.py` |
-| `SkillSelectionRef` | Version-pinned selection persisted with the Turn input | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/models.py` |
-| `SkillCatalog` / `build_bundled_skill_catalog` | Immutable catalog keyed by `stable_skill_id` (uuid5 over the bundled namespace) | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/catalog.py` |
-| `resolve_selected_skills` / `resolved_signature` | Pure exact selection; folds selected instructions into the base `FleetRLMSignature` and derives the structured-result schema id | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/resolver.py` |
-| `SkillToolHost` | Turn-bound tools with a 4-Skill load cap, per-Turn loaded set, and public activation/loaded events | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/tools.py` |
-| `validate_skill_signature` | Requires the shared Fleet input fields plus one required `answer: str` output | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/signatures.py` |
+| Skill | Version | Resources | Host Signature |
+| --- | ---: | --- | --- |
+| `data-analysis` | 1.0.0 | none | `DataAnalysisSignature` |
+| `dspy-rlm` | 1.0.0 | `references/rlm-contract.md` | none |
+| `long-context` | 2.0.0 | three declared resources | none |
+| `report-builder` | 1.1.0 | none | none |
+| `workspace-files` | 1.1.0 | `references/filesystem-contract.md` | none |
 
-## Bundled catalog
+Stable UUIDs are UUID5 values derived from the bundled namespace and Skill
+name. The catalog is immutable and sorted by name/ID. `SkillCard` contains only
+ID, name, description, version, affordances, and `resources_available`.
 
-`create_app()` installs one static in-memory catalog built by `build_bundled_skill_catalog()` from `skills/bundled/`. Current bundles: `dspy-rlm` 1.0.0 (defines `dspy.RLM` as Recursive LM/REPL, never RAG), `long-context` 2.0.0 (with `scripts/semantic_chunk.py` and `scripts/rank_chunks.py` resources), `workspace-files` 1.0.0, `data-analysis` 1.0.0 (with `DataAnalysisSignature`), and `report-builder` 1.0.0. The `data-analysis` Signature is validated at catalog build time.
+## Authorization and exact selections
 
-## How it works
+`GET /api/skills` and `GET /api/skills/{id}` expose Cards only. An optional
+query ranks the authorized static catalog but cannot add hidden Skills.
 
-Discovery starts with bounded Cards delivered as `skill_cards` input to every Signature; bodies stay on the host. Exact selections are resolved before the Run: ids must exist and versions must match, duplicates are rejected, and at most one selected Skill may carry a Signature. `resolved_signature` appends selected instructions to the base Signature docstring, and `resolved_schema` yields `skill.{name}` + version (or `fleet.default` / `1`) for the committed `StructuredResultPart`.
+Turn input may carry zero through four unique
+`{id, expected_version}` selections. The resolver requires every ID to exist
+and every version to match exactly. It preserves selection order, restricts
+the Turn's advertised cards to the selected set, and rejects duplicate IDs,
+unknown Skills, version mismatches, more than four selections, or more than
+one selected custom Signature. Invalid selection is surfaced as a closed
+`Invalid Skill selection` stream failure without leaking the supplied version
+or private manifest text.
+
+With no explicit selections, the Turn sees the full bounded Card catalog and
+may use the progressive `load_skill` Tool when a Card is relevant. A selected
+Skill is preloaded and becomes the restricted authorized set.
+
+## Progressive disclosure
+
+The Turn-bound `SkillToolHost` owns two Tools:
+
+1. `load_skill(skill_id, expected_version)` resolves only an authorized exact
+   Skill, admits at most four loaded Skills, and returns the instructions plus
+   resource metadata (path, media type, UTF-8 byte size). It emits bounded
+   `skill.activated` and `skill.loaded` public events.
+2. `read_skill_resource(skill_id, resource_path, expected_version)` requires
+   the Skill to be loaded, then returns exactly one declared resource body.
+
+The model is told not to load speculatively. Resource installation into the
+Session Workspace is best-effort and idempotent at
+`skills/<name>/<resource-path>`: a partial write keeps known successful paths,
+does not unload the Skill, and can be retried. `read_skill_resource` remains
+the canonical fallback for every declared resource. Workspace writes are
+never performed while the host bookkeeping lock is held.
+
+Tool event views report only Skill IDs, names, versions, resource paths, media
+types, sizes, and closed error codes. They do not echo instruction or resource
+bodies.
 
 ```mermaid
 flowchart LR
-    subgraph Startup
-      B[build_bundled_skill_catalog] --> CAT[SkillCatalog]
-    end
-    subgraph Turn
-      SEL[SkillSelectionRef x0-4] --> RES[resolve_selected_skills]
-      RES --> SIG[Signature with folded instructions]
-      RES --> HOST[SkillToolHost preloaded]
-      LLM[Generated code] -->|load_skill| HOST
-      LLM -->|read_skill_resource| HOST
-      HOST --> EV[skill.activated / skill.loaded events]
-    end
+    C[Skill Card] -->|relevant| L[load_skill]
+    L --> I[instructions + resource metadata]
+    I --> R[read_skill_resource]
+    I --> W[Session Workspace install]
+    S[exact Turn selection] --> A[authorized selected set]
+    A --> L
 ```
 
-With no selections, the RLM may call `load_skill` itself for up to four relevant Skills; with exact selections, the host is restricted to those ids, preloads them, and `mark_preloaded` emits the public `skill.activated` (trust `system`) and `skill.loaded` payloads that become `SkillPart` values in the committed Turn. `read_skill_resource` only succeeds for already-loaded Skills. Tool event views project only bounded metadata (ids, names, byte sizes), never instruction or resource bodies.
+## Custom Signature contract
 
-## Integration points
+The host may bind one code-owned `dspy.Signature` to a Skill. The manifest
+cannot declare a Signature. `validate_skill_signature` requires the standard
+required input fields:
 
-- Selections travel inside `TurnInput.skill_selections` and are fingerprinted for idempotency; see [Sessions and history](systems--sessions-history).
-- One selected Skill may define the Turn Signature and structured output consumed by the Turn pipeline; see [Turn commit and replay](turn-pipeline/index.md).
-- The public catalog and selection endpoints are part of the HTTP surface; see [REST endpoints](api--rest-endpoints).
-- The operator experience is covered in [Skills progressive disclosure](features--skills-progressive-disclosure) and the type view in [Domain primitives](primitives).
+- `request: str`;
+- `session_context: dict` or `SessionContextInput`;
+- `skill_cards: list[dict]` or `list[SkillCardInput]`; and
+- `attachments: list[dict]` or `list[AttachmentInput]`.
 
-## Entry points for modification
+It also requires a required `answer: str` output. Additional JSON-compatible
+outputs are allowed. `data-analysis` adds `findings`, `metrics`, and
+`anomalies`; Fleet then recomposes operating instructions for recursion,
+interpreter use, bounded Tools, and exactly one typed `SUBMIT`. If recursion
+is unavailable, recursive guidance is removed while the custom output schema
+is preserved.
 
-- New bundled Skill: add a directory under `src/fleet_rlm/skills/bundled/` with `SKILL.md`, register a `_BundledSpec` in `catalog.py`, and run `validate_skill_signature` for any new Signature.
-- Signature contract: change `_REQUIRED_INPUTS` and the `answer` rule in `signatures.py` together with `FleetRLMSignature` in `rlm/`.
-- Selection limits: the 0-4 bound is enforced in both `TurnInput` and `resolve_selected_skills`; change both together.
+The selected custom Signature remains the output schema for committed
+structured results. At most one selected Skill may own such a binding, keeping
+selection deterministic.
 
-## Key source files
+## Source map
 
-| File | Contents |
+| Responsibility | Source |
 | --- | --- |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/catalog.py` | `SkillCatalog`, bundled specs, `stable_skill_id` |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/models.py` | `SkillCard`, `SkillDefinition`, `SkillResource`, `ResolvedSkills`, `SkillSelectionRef` |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/resolver.py` | Exact selection, signature folding, schema ids |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/tools.py` | `SkillToolHost`, progressive loading tools, events |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/signatures.py` | `DataAnalysisSignature` and `validate_skill_signature` |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/bundled/` | The five bundled Skill directories |
+| Manifest parser and resource validation | `src/fleet_rlm/skills/manifest.py` |
+| Immutable cards and definitions | `src/fleet_rlm/skills/models.py` |
+| Bundled catalog and stable IDs | `src/fleet_rlm/skills/catalog.py` |
+| Exact resolver and Signature selection | `src/fleet_rlm/skills/resolver.py` |
+| Progressive load/resource Tools | `src/fleet_rlm/skills/tools.py` |
+| Custom Signature validation | `src/fleet_rlm/skills/signatures.py` |
+| Discovery routes | `src/fleet_rlm/api/routes/skills.py` |
+| Manifest and catalog tests | `tests/unit/backend/test_skill_manifest.py` and `tests/unit/backend/test_skill_catalog.py` |
+| Selection and Signature tests | `tests/unit/backend/test_skill_resolver.py` and `tests/unit/backend/test_skill_signatures.py` |
 
-## Related pages
-
-- [Sessions and history](systems--sessions-history)
-- [Architecture](overview--architecture)
-- [Skills progressive disclosure](features--skills-progressive-disclosure)
+See [Skill progressive disclosure](features--skills-progressive-disclosure),
+[Skills and profiles](primitives--skills-and-profiles), and [Turn
+preparation](turn-pipeline/preparation.md).

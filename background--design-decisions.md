@@ -1,57 +1,60 @@
 # Design decisions
 
-The load-bearing rules of the fleet-rlm backend, why each one exists, and where the evidence lives. These are enforced invariants, not suggestions: `docs/agent-harness/architecture-invariants.md` states that a change violating one must remediate the code or update the document and its automated check in the same patch.
+This page states current rationale. The dated implementation history is in
+[migration context](background--migration-context) and [lore](lore).
 
-## One CommittedTurn is the sole replay source
+## Native DSPy is the execution contract
 
-A Turn's durable record is the `CommittedTurn` built by `TurnLifecycle.finish()` in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/chat/turn_lifecycle.py` and validated in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/sessions/committed_turn.py` (`CommittedTurnValidationError`, strict JSON checking). Session history, replay, and the TUI reload path all read from committed Turns and nothing else. This is why failure produces exactly one sanitized terminal event and no history advance: only a successful atomic commit may move the record forward.
+Fleet runs one fresh native `dspy.RLM` per Turn instead of wrapping a second
+recursive protocol around DSPy. This keeps constructor, trajectory, history,
+iteration limits, and final prediction behavior aligned with the pinned DSPy
+3.3.x contract. Fleet-specific adaptation is isolated in
+`src/fleet_rlm/rlm/dspy_contract.py`, `src/fleet_rlm/rlm/dspy_interpreter_contract.py`,
+and `src/fleet_rlm/rlm/runner.py`.
 
-## transition_claim is the shared pure claim policy
+## Daytona is a boundary, not an application-wide dependency
 
-Turn claim persistence has exactly one typed operation, `transition_claim()`. Its command and state policy is pure logic shared by the in-memory and SQL adapters, so tests exercise the same policy the live PostgreSQL path uses. Evidence: `transition_claim` appears in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/chat/turn_lifecycle.py` and `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/persistence/repositories/turns.py` (the largest persistence module at 809 lines). Successful commit and cancellation stay separate operations.
+Daytona owns sandbox execution, interpreter leases, and Workspace Volumes.
+SDK imports stay in `src/fleet_rlm/daytona/`. The rest of the backend consumes
+protocols and composed modules, which permits credential-free deterministic
+tests without pretending that the test runtime is a public profile.
 
-## Daytona SDK confined to daytona/
+## Composition happens in lifespan
 
-All Daytona SDK imports live under `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/daytona/`. Raw provider calls and exceptions never cross that boundary into routes or public events; the subpackage owns provider-error normalization. This is what makes the Deno runtime (real LM plus stock DSPy Deno/Pyodide, no Sandbox) possible as a first-class public environment.
+`src/fleet_rlm/app.py` installs the application shell, while
+`src/fleet_rlm/composition/` creates and validates the `RuntimeInventory` during
+FastAPI lifespan. This makes startup readiness, disposal, and ownership
+explicit. `src/fleet_rlm/composition/testing.py` can replace the inventory
+without changing route code.
 
-## DSPy private-protocol knowledge confined to two modules
+## Live and durable output use separate contracts
 
-The runtime relies on private RLM internals of pinned `dspy==3.3.0b1`. All construction and usage knowledge sits in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/rlm/dspy_contract.py` (615 lines) and `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/rlm/dspy_interpreter_contract.py`. When the pin eventually moves, the blast radius is two files, not the codebase.
+Runtime Events are optimized for live evidence and are projected to typed SSE
+chunks by `src/fleet_rlm/api/sse.py`. Committed Turns use semantic
+`AssistantPart` values in `src/fleet_rlm/sessions/assistant_parts.py`. Keeping
+these schemas separate prevents a transient transport frame from becoming an
+accidental persistence format while still allowing live and replay projections
+to converge in the TUI.
 
-## Exactly one composition inventory per lifespan
+## Run owns execution state; TurnCoordinator owns stream settlement
 
-`app.create_app()` in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/app.py` installs the FastAPI shell plus the static bundled Skill catalog; the FastAPI lifespan installs one complete Deno or Daytona runtime inventory through `composition/`. Routes retrieve composed modules and never construct stores, engines, LMs, or provider clients.
+Runs carry claims, heartbeats, cancellation, and cleanup state. Run lifecycle
+code owns validation, candidate promotion, and atomic Turn commit. The
+coordinator owns terminal ordering and stream cleanup. This division prevents a
+late claim revocation or stream race from publishing a result after a committed
+terminal state.
 
-## Alembic owns the live schema
+## Workspace state is not history
 
-Live PostgreSQL startup never calls `create_all`. Schema evolution goes through one canonical Alembic baseline (`alembic.ini`); `create_tables` is restricted to explicit SQLite test and offline helpers. This came out of the clean-backend exit-bar restoration at commit `71e79271` (2026-07-13, "Restore clean-backend exit-bar invariants"), where the parallel foundation package was cut over and dual-serve paths removed.
+Session History is committed conversation. Session Workspace files, Artifacts,
+Attachments, and Workspace Memory are separate durable Volume state. This
+separation lets a Turn read or update working material without silently
+rewriting conversational history, and lets candidate memory be promoted only
+after a successful commit.
 
-## Fail-soft observability
+## Configuration is explicit and secret-safe
 
-Databricks MLflow tracing is engineering observability, not product surface. It is controlled by the selected TOML profile, opens a `fleet_turn` root span per live Turn, and never blocks or breaks execution when the tracing backend is unavailable. Product evidence stays on the RuntimeEvents to SSE to TUI path.
-
-## Append/update-only Session Workspace
-
-Daytona Session Workspace supports list, stat, read, write with overwrite, and append, but no delete Tool. Direct Workspace Artifact publication only stages a private candidate; Artifact Candidates become durable only through byte promotion plus atomic Turn Commit. Bytes precede metadata: orphan bytes may be garbage-collected, but uncommitted rows or public success claims are forbidden.
-
-## Sanitized closed errors
-
-Failure produces exactly one sanitized terminal event. Raw `str(exc)`, stack traces, credentials, and Daytona or provider internals never reach API clients; workspace and memory events expose relative paths, counts, sizes, and status, never file contents, provider paths, or raw failures.
-
-## BYOK profile-only env naming
-
-Runtime policy comes from `config/fleet.toml`; `[config] default_profile` selects a profile and only the environment variables that profile explicitly references may supply secrets or endpoints. The ambient `FLEET_CONFIG_PROFILE` and `FLEET_RUN_ENVIRONMENT` selectors are ignored. This keeps the Bring-Your-Own-Key model honest: server-level secrets are never exposed to authenticated users, and configuration has exactly one source of truth (see [systems/configuration.md](systems--configuration)).
-
-## Generated artifacts via make api-sync only
-
-`openapi.yaml` and `tools/fleet-tui/src/generated/openapi.ts` are regenerated by `make api-sync` and verified by `make api-check`. Hand edits are forbidden because the two files must stay bit-consistent with the FastAPI routes that produce them.
-
-## ADR 0003: composition gated on evaluation evidence
-
-The repo's only ADR, `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/docs/adr/0003-dspy-program-composition.md` (status: Accepted), rules that Fleet executes one fresh native `dspy.RLM` per Turn and may introduce a custom DSPy Module only when evaluation evidence exists: a stable multi-stage workflow, a representative dataset, a measurable metric, a recorded native-RLM baseline, and a Module that does not own persistence, authorization, Artifact publication, or Turn claims. Commit `ca3d53af` ("feat(rlm): type the DSPy startup boundary") implements the typed input boundary this ADR requires, treating Signature typing as an anti-corruption boundary rather than a second execution layer.
-
-## Related
-
-- [Architecture](overview--architecture) for the system these decisions shape
-- [Pitfalls](background--pitfalls) for what breaks when they are ignored
-- [Lore](lore) for the narrative history behind them
+`config/fleet.toml` selects the policy profile and names the environment
+variables that may provide endpoints or secrets. Ambient selectors are ignored,
+and API errors are sanitized. This makes a deployment reviewable while keeping
+provider credentials out of requests and user-visible failures.

@@ -1,36 +1,73 @@
 # MLflow tracing
+Active contributors: Zachary BENSALEM
 
-MLflow tracing is optional, fail-soft engineering observability for live Turns. It is controlled per profile and never gates product behavior: if tracing is misconfigured or unreachable, the Turn still runs and its evidence still streams.
+MLflow is optional engineering observability for product Turns. The
+authoritative operator evidence remains the Runtime Event → SSE → pi-tui
+pipeline; MLflow does not replace durable replay or expose a second product
+stream.
 
-## What gets traced
+## What happens
 
-When the selected profile enables tracing, each live Turn opens one `fleet_turn` root span in the tracing backend. Instrumentation lives under `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/observability/`. Product evidence remains the RuntimeEvent stream over SSE into the TUI; tracing is a parallel engineering view, not a data source for the app.
+When the selected TOML profile enables tracing, FastAPI lifespan starts
+`MLflowRuntime`. It configures the policy-selected tracking URI and experiment,
+installs DSPy autologging for inference, configures asynchronous export and
+sampling, and installs the sanitizing span processor. A live Turn then opens a
+`fleet_turn` root span with bounded Session/Run metadata and nested phase
+spans. Shutdown flushes pending async exports after composition cleanup.
 
-## traceId visibility
+Tracing is fail-soft:
 
-Policy may expose the span's `traceId` back to operators on surfaces that already exist:
+- disabled policy produces no MLflow import or trace;
+- missing destination settings marks tracing unavailable;
+- an unavailable local tracking server is skipped without entering a retry loop;
+- import, setup, export, and shutdown failures are logged and do not fail the
+  Turn; and
+- an intentional Unity Catalog trace-location mismatch is surfaced as a
+  configuration error so operators can correct the policy.
 
-- `messageMetadata` on the SSE start and finish frames of a Turn
-- the TUI status line
-- durable assistant UI metadata stored with the committed Turn
+## Trace identity and content
 
-No new stream or endpoint is created for tracing.
+With `mlflow.expose_trace_id = true`, the active root trace ID may be attached
+to existing SSE `start` and `finish` message metadata. It is optional and
+never becomes a Runtime Event. If tracing is inactive or exposure is disabled,
+the metadata is absent.
 
-## Enabling per profile
+Readable request/response previews are bounded by
+`mlflow.trace_content_max_chars` (default 10,000). The export sanitizer
+redacts credential-like keys, bounds maps/lists and nesting, sanitizes public
+text, and replaces unsupported objects with type names. Provider credentials,
+private filesystem paths, raw exceptions, and unbounded generated content do
+not cross the MLflow boundary.
 
-Tracing is a profile-level knob in `config/fleet.toml`; each profile decides whether tracing is on and which backend it targets. Two targets are supported:
+Managed Databricks auth follows `DATABRICKS_HOST`/`DATABRICKS_TOKEN` or the
+Databricks CLI. The Fleet profile declares only the experiment, trace catalog,
+schema, table prefix, and warehouse environment names. It never copies the
+AI-provider key into public Turn data.
 
-- **Local MLflow.** A tracking server at `http://127.0.0.1:5001` with the experiment `fleet-rlm`. Good for development.
-- **Databricks managed MLflow.** `tracking_uri="databricks"` with authentication through `DATABRICKS_HOST` and `DATABRICKS_TOKEN` (or databricks-cli). The tracking target goes through Lakebase environment indirection so no endpoint or token is written into the TOML file.
+## Profile behavior
 
-Because profiles are selected only by `[config] default_profile`, flipping tracing on or off means editing the TOML (or using the loopback settings API) and restarting the backend.
+| Profile family | Tracking URI | Default behavior |
+| --- | --- | --- |
+| `daytona`, `daytona-recursive` | `http://127.0.0.1:5001` | Tracing enabled, experiment `fleet-rlm` |
+| `daytona-managed` | `databricks` | Requires all managed MLflow environment references |
+| `daytona-bench`, `daytona-bench-40` | Policy override | Tracing disabled to keep benchmarks traceless |
 
-## Fail-soft guarantee
+Tracing uses the selected policy, not ambient `MLFLOW_TRACKING_URI` or
+`MLFLOW_TRACE_SAMPLING_RATIO`. The committed default samples all traces and
+exports asynchronously; operators can change those non-secret policy values
+through the loopback Settings API for the next restart.
 
-Tracing failures are swallowed. A bad tracking URI, an expired Databricks token, or an unreachable server logs and disables tracing for the process; Turns, SSE projection, and Turn Commit are unaffected. `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/scripts/validate_mlflow_tracing.py` is a standalone check that verifies a tracing setup end to end before you rely on it.
+## Source map
 
-## Related pages
+| Concern | Full path |
+| --- | --- |
+| Configuration and sanitizer | `src/fleet_rlm/observability/tracing.py` |
+| Lifespan state | `src/fleet_rlm/observability/mlflow_runtime.py` |
+| Turn root/phase spans | `src/fleet_rlm/observability/turn_tracing.py` |
+| MLflow policy | `config/fleet.toml` |
+| Lifecycle contract | `tests/contracts/backend/test_mlflow_lifespan.py` |
+| Sanitization/config tests | `tests/unit/backend/test_mlflow_tracing_config.py` |
 
-- [Observability internals](systems--observability)
-- [How to monitor](how-to-monitor)
-- [Profiles and policy](features--profiles-and-policy)
+See [observability](systems--observability),
+[profiles and policy](features--profiles-and-policy), and
+[SSE stream](api--sse-stream).

@@ -1,27 +1,67 @@
 # Artifacts and attachments
+Active contributors: Zachary BENSALEM
 
-Attachments are operator uploads that flow into a Run; Artifacts are Run outputs that become durable only at Turn Commit. Both are integrity-checked by SHA-256, and neither exposes host paths to API clients.
+## Purpose
 
-## Attachment
+An **Attachment** is user-provided input selected for a Turn. An **Artifact**
+is an authorized generated output. They share Workspace ownership and bounded
+byte storage, but have opposite trust direction: Attachments enter a Run,
+while Artifact Candidates leave it privately and become public only at Turn
+Commit.
 
-The domain types live in `src/fleet_rlm/files/models.py`. `AttachmentRef` is the safe public metadata: id, filename, content type, byte size, and checksum. `AttachmentUpload` wraps an async byte source at intake. The durable row (`AttachmentRow`, table `fleet_attachments`) enforces non-negative size and a 64-character checksum and keeps the storage reference private.
+## Key abstractions
 
-Attachments are staged per Run. `PreparedAttachment` is authorized, integrity-checked metadata for one Run, `StagedAttachment` is the Fleet-controlled sandbox path (for example under `.../attachments/{id}` on the mount), and `PreparedAttachments` carries both views. `RunAttachmentSink` abstracts the private byte access used during execution, and `AttachmentLifecycleService` orchestrates prepare, stage, and cleanup. Transfer into the sandbox rides a `dspy.SandboxSerializable` payload built in `src/fleet_rlm/rlm/inputs.py`, so the model sees staged paths rather than raw bytes. Up to 32 unique Attachments may be selected per [TurnInput](primitives--sessions-and-turns).
+| Abstraction | Responsibility |
+| --- | --- |
+| `ArtifactAccess` | Deterministic User and Workspace authority used for every artifact operation. |
+| `ArtifactRef` | Safe public metadata: identity, Session/Run lineage, kind, media type, size, and SHA-256 checksum; never a host path. |
+| `ArtifactCandidate` | Run-private staged output with ownership, bounded metadata, staging location, and future durable location. |
+| `ArtifactPromotion` | Pure validation of candidate ownership, uniqueness, safe locations, size, and checksum before writes. |
+| `ArtifactContent` | Authorized metadata plus verified bytes returned by a content read. |
+| Attachment lifecycle service | Upload, authorization, integrity validation, and Run staging for user inputs. |
 
-## Artifact
+## Invariants
 
-Domain types sit in `src/fleet_rlm/artifacts/models.py`. `ArtifactKind` is closed to `text`, `markdown`, and `json`, each with a fixed media type and extension. `ArtifactRef` is the safe metadata handed to API clients and turn context; `ArtifactContent` pairs that metadata with verified bytes on download.
+- Attachments and Artifacts are Workspace-owned; access requires the matching
+  deterministic User and Workspace scope. A Session or Run ID alone is not
+  authorization.
+- Attachment IDs in `TurnInput` are unique and bounded. Attachment bytes are
+  stored before metadata is published and are staged only for the referenced
+  Run.
+- Public artifact kinds are `text`, `markdown`, and `json`, with fixed media
+  types. Content must be non-empty, within the configured byte limit, and
+  represented by its SHA-256 checksum.
+- Candidates must belong to the current User, Workspace, Session, and Run.
+  Candidate IDs, staging paths, and durable paths are unique; paths are safe,
+  and staging and durable locations differ.
+- Candidate bytes are read back and checked for exact size and checksum before
+  publication. Failed, cancelled, or commit-failed Runs do not publish Artifact
+  rows or identities; cleanup may leave only private GC-eligible bytes.
+- A committed `ArtifactRef` is the durable output contract. It is separate
+  from live Tool/SSE evidence, Session Workspace files, private result
+  snapshots, and the original Attachment.
 
-The lifecycle has two halves:
+## Related pages
 
-1. **Candidate.** During a Run, output that should outlive the Turn exists privately as an `ArtifactCandidate` with staging and durable paths, identity for user, workspace, session, run, size, and checksum.
-2. **Promotion.** At Turn Commit, `ArtifactPromotion` in `src/fleet_rlm/artifacts/promotion.py` validates the entire batch before any durable byte write: ownership must match the Turn, ids and paths must be unique, staging and durable paths must differ, paths must be clean POSIX without `..` or backslashes, size must be between 1 byte and the configured cap, and the checksum must be a well-formed SHA-256. Only then are bytes written and the `ArtifactRow` written in the same atomic state transaction as the Turn rows. Content validation in `src/fleet_rlm/artifacts/safety.py` caps bodies at 10 MiB by default, rejects empty content, sanitizes titles, and requires JSON kinds to parse as JSON.
+- [Domain primitives](primitives)
+- [Sessions and Turns](primitives--sessions-and-turns)
+- [Runs and Claims](primitives--runs-and-claims)
+- [Artifacts system](systems--artifacts)
+- [Lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit)
+- [Workspace files](systems--files-workspace)
+- [Turn execution](features--turn-execution)
 
-## Invariants and boundaries
+## Key source files
 
-- Nothing becomes an Artifact outside a successful commit; failed and cancelled Runs leave no durable output.
-- Downloads are verifiable: `ArtifactContent` checksums match the stored `checksum_sha256`.
-- The private `result.json` snapshot from `src/fleet_rlm/result_snapshot.py` is not an Artifact and is not downloadable.
-- Deno Runs cannot promote Artifacts; the reduced local runtime has no durable promotion path.
-
-For sandbox-side staging and workspace storage details see [Artifacts](systems--artifacts) and [Files and workspace](systems--files-workspace).
+| Source | Role |
+| --- | --- |
+| `src/fleet_rlm/artifacts/models.py` | Public artifact metadata, private candidates, access scope, and content values. |
+| `src/fleet_rlm/artifacts/promotion.py` | Candidate validation and promoted metadata contract. |
+| `src/fleet_rlm/artifacts/local_catalog.py` | Local durable artifact catalog and authorized reads. |
+| `src/fleet_rlm/artifacts/safety.py` | Kind, title, path, and content-size validation. |
+| `src/fleet_rlm/chat/run_preparation.py` | Attachment validation and staging during Turn preparation. |
+| `src/fleet_rlm/chat/run_lifecycle.py` | Candidate promotion and commit-gated publication. |
+| `src/fleet_rlm/persistence/repositories/artifacts.py` | Durable artifact metadata persistence. |
+| `src/fleet_rlm/persistence/repositories/attachments.py` | Durable Attachment metadata persistence. |
+| `tests/unit/backend/test_artifact_reader_and_promotion.py` | Candidate integrity and promotion policy coverage. |
+| `tests/unit/backend/test_attachment_artifact_durability.py` | Attachment and Artifact durability coverage. |

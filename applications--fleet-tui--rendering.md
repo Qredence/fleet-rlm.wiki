@@ -1,81 +1,146 @@
-# Rendering
+# Fleet TUI rendering and state projection
+Active contributors: Zachary BENSALEM
 
-Rendering in Fleet TUI follows a store-and-project architecture: stream chunks and durable turns are converted into store events by one projection layer, state changes only through a pure reducer, and pi-tui components render plain strings from that state. The result is a monochrome operator timeline where all evidence lives statically expanded in native terminal scrollback.
+Fleet TUI keeps the data model independent from pi-tui widgets. SSE chunks
+and committed Turn parts both become store events, the reducer produces one
+state shape, and renderers turn that state into native terminal scrollback.
+This is the client-side counterpart to the backend's separation between live
+Runtime Events, public SSE chunks, and durable Turn parts.
 
-## Purpose
+See [Fleet TUI](applications--fleet-tui), [native streaming](features--native-streaming),
+and [sessions and history](systems--sessions-history).
 
-Separate concerns so that transport, state, and drawing stay replaceable: the store is renderer-independent, the projector handles both live and durable paths with identical output, and pi-tui components read state without mutating it.
+## Store and reducer
 
-## Key abstractions
+`tools/fleet-tui/src/tui/store.ts`
+defines the renderer-neutral `ConversationStore`. Its state contains:
 
-| Abstraction | File | Responsibility |
-| --- | --- | --- |
-| `ConversationStore` | `tools/fleet-tui/src/tui/store.ts` | Holds `State` (session, messages, run, pending skill selections); `dispatch` feeds a pure `reduce`, listeners repaint |
-| `Message` | `tools/fleet-tui/src/tui/store.ts` | 12-kind union: `text`, `reasoning`, `tool`, `code`, `output`, `result`, `skill`, `attachment`, `artifact`, `usage`, `warning`, `error` |
-| `Run` | `tools/fleet-tui/src/tui/store.ts` | Per-turn run state with `phase` (`idle`, `submitting`, `running`, `cancelling`, `completed`, `error`), outcome, delivery, counts, and `traceId` |
-| `LiveTurnProjector` | `tools/fleet-tui/src/tui/projection.ts` | Stateful chunk-to-event converter for the live stream, with id allocation per occurrence |
-| `projectDurableTurns` | `tools/fleet-tui/src/tui/projection.ts` | Projects durable `UIMessageResponse` parts into the same `message/upsert` events |
-| `FleetScreen` | `tools/fleet-tui/src/tui/screen.ts` | `Container` with transcript, activity loader, editor, footer |
-| `TranscriptComponent` | `tools/fleet-tui/src/tui/transcript.ts` | Renders the session header, pending skills, and all messages with a per-message width-keyed line cache |
-| `renderMessage` | `tools/fleet-tui/src/tui/message-renderer.ts` | One function per message kind, Markdown cards, ANSI-safe wrapping |
-| `theme` | `tools/fleet-tui/src/tui/theme.ts` | Dark and light palettes over truecolor or 256color, capability-detected |
-| `highlightCode` | `tools/fleet-tui/src/tui/syntax-highlight.ts` | highlight.js coloring for RLM interpreter code |
+- the active Session identity, title, status, and resumed/new marker;
+- ordered `Message` values;
+- Run phase, delivery (`live` or `replay`), outcome, timing, checkpoint,
+  trace ID, Tool count, and step counters;
+- pending exact Skill selections for the next Turn.
 
-## How it works
+State changes go through `store.dispatch()`. `reduce()` is pure, and listeners
+are notified only when the resulting state object changes. There is no direct
+widget mutation or second mutable transcript model.
 
-```mermaid
-flowchart LR
-    stream["streamFleetTurn chunks"] --> live["LiveTurnProjector.push"]
-    durable["client.listTurns"] --> dur["projectDurableTurns"]
-    live --> events["StoreEvent[]"]
-    dur --> events
-    events --> dispatch["ConversationStore.dispatch"]
-    dispatch --> reduce["pure reduce"]
-    reduce --> subs["listeners"]
-    subs --> screen["FleetScreen"]
-    screen --> transcript["TranscriptComponent"]
-    transcript --> render["renderMessage + theme"]
-```
+The Run phases are `idle`, `submitting`, `running`, `cancelling`,
+`completed`, and `error`. Terminal transitions settle streaming assistant
+text, code, and interpreter-output messages so a partial card does not remain
+marked live after a finish, cancellation, or interruption. `message/upsert`
+replaces by message ID, increments Tool counts only for new Tool messages, and
+inserts reasoning before same-step code/output when reconciliation evidence
+arrives out of display order.
 
-Live and reload parity is the core rule: `projectDurableTurns` emits the same message shapes as `LiveTurnProjector`, so scrolling back through a resumed session looks identical to having watched it live. Reasoning messages are inserted before the first `code` or `output` message of their step on upsert, and usage messages gain a computed `executionSummary` (iterations, sub-LM calls, host capability calls, interpreter errors) via `summarizeExecution` in `tools/fleet-tui/src/tui/execution-summary.ts`.
+Session hydration reduces a supplied event list over a fresh state, then
+resets the transient Run state. This makes `/resume` and startup replay atomic:
+committed history replaces the local view without pretending the historical
+Run is still active. Pending Skill selections are restored separately when
+switching Sessions.
 
-Hydration is atomic: `session/hydrate` replays a stored event list into a fresh state and resets run state, used both at startup resumption and by `/resume`.
+## Live projection
 
-## Screen composition
+`tools/fleet-tui/src/tui/projection.ts`
+contains `LiveTurnProjector`, which is stateful for one stream. It maps:
 
-`FleetScreen` stacks four children. The transcript renders the `FLEET` header line, session title and status, pinned skills, then every message through a cache keyed on message id and width, cleared on `invalidate`. `ActivityComponent` shows a pi-tui `Loader` with an elapsed timer, a secondary line with steps, tool count, short trace id, and an `Esc cancel` hint, and an action label derived from the busiest in-flight tool or status (`Successfully hydrated`). `FooterComponent` renders keybinding hints and committed token usage (`↑ input ↓ output`) plus the execution summary; it collapses on short or narrow terminals (`rows < 14` or width under 60). `isBusy(run)` gates editing and the Escape cancel path.
-
-Keybindings are declared in `tools/fleet-tui/src/tui/keybindings.ts` via a pi-tui `KeybindingsManager` module augmentation: Escape cancels an active run, Ctrl+C clears the editor and exits on a double press while empty, Ctrl+D exits when empty, Ctrl+Z suspends.
-
-## Theme and formatting
-
-`theme.ts` exposes a named palette (dark default; light applied when the terminal reports a light scheme through `queryTerminalColorScheme`) and a `MarkdownTheme`. Formatting helpers in `tools/fleet-tui/src/tui/format.ts` cover durations, tokens, bytes, redaction, and structured results. `tools/fleet-tui/src/tui/usage-summary.ts` derives committed token counts across messages, tolerating both snake_case and camelCase usage payloads.
-
-## Integration points
-
-- Chunk source: [sse-pipeline.md](applications--fleet-tui--sse-pipeline); `RunController` in `tools/fleet-tui/src/tui/runner.ts` dispatches projected events and maps failures to `run/finish` (pre-stream, restoring the draft into the editor) or `run/interrupted` (mid-stream, with a `/resume` recovery hint).
-- Command overlays: `PiCommandPresenter` opens pi-tui overlays that share the store; see [commands.md](applications--fleet-tui--commands).
-- Operator view of a streamed Turn: [../../features/turn-execution.md](features--turn-execution).
-
-## Entry points for modification
-
-- New message kind: extend the `Message` union in `store.ts`, add a branch in both projectors in `projection.ts`, and add a renderer in `message-renderer.ts`.
-- New status surface: extend `Run` in `store.ts`, reducer cases, and `ActivityComponent`/`FooterComponent` in `screen.ts`.
-- New colors: extend `ThemeColor` and both palettes in `theme.ts`; `theme.test.ts` asserts palette coverage.
-
-## Key source files
-
-| File | Notes |
+| UI chunk | Store result |
 | --- | --- |
-| `tools/fleet-tui/src/tui/store.ts` | State types, reducer, cancellation token wiring |
-| `tools/fleet-tui/src/tui/projection.ts` | Live and durable projections |
-| `tools/fleet-tui/src/tui/screen.ts` | Layout, activity loader, footer |
-| `tools/fleet-tui/src/tui/transcript.ts` | Cached message list rendering; `transcript.bench.ts` benchmarks it |
-| `tools/fleet-tui/src/tui/message-renderer.ts` | Per-kind rendering |
-| `tools/fleet-tui/src/tui/theme.ts`, `format.ts`, `syntax-highlight.ts` | Styling and formatting |
+| `start` | Run ID, live/replay delivery, and optional trace |
+| `start-step` / `finish-step` | Started/completed step counters |
+| `data-status` | Activity phase and detail |
+| reasoning start/delta/end | One accumulated reasoning message per stream |
+| text start/delta/end | Streaming assistant text, later converted to Result narrative when needed |
+| Tool input/output/error | One Tool card with running/success/error status |
+| `data-rlm-code` / `data-rlm-output` | Stable per-step code/output cards with delta accumulation |
+| Skill, Attachment, warning, Artifact, usage | Typed evidence messages |
+| `data-structured-result` | Structured Result with schema identity and optional narrative |
+| `finish` / `abort` | Completed, failed, or cancelled Run state |
+| `error` | Error message plus error state on a later finish |
+
+The projector canonicalizes reasoning IDs when the backend emits a
+`:canonical` reconciliation occurrence, tracks repeated evidence IDs without
+collapsing distinct occurrences, and gives stream code/output stable IDs.
+Structured Results replace scalar-only narrative duplication: if assistant
+text merely repeats a single scalar result, the duplicate narrative is
+omitted; otherwise the narrative is retained.
+
+## Durable replay projection
+
+`projectDurableTurns()` converts generated API `FleetTurn` parts into the
+same `Message` union. It tracks the current RLM step from `data-step`, maps
+durable text, reasoning, dynamic Tools, code/output, Skills, Attachments,
+warnings, Artifacts, usage, and structured Results, and never re-runs the
+model.
+
+Durable replay also surfaces a persisted MLflow trace ID as a warning-style
+trace marker. Usage messages receive an execution summary derived from the
+projected evidence. A committed Turn is therefore rendered with the same
+cards as a live Turn while preserving the `replay` delivery state.
+
+## Timeline components
+
+`FleetScreen` is a pi-tui `Container` with four children:
+
+1. `TranscriptComponent`, which renders the Session header, pending Skills,
+   and ordered messages;
+2. an activity loader;
+3. the pi-tui editor;
+4. a footer with controls and observed usage.
+
+The activity component starts the loader only while the Run is busy. Its
+action text prioritizes a running Tool, status detail, replay, active RLM
+step, and generic RLM execution. The footer reports observed committed
+input/output tokens, iteration/sub-LM/host/error metrics, duration, outcome,
+and replay. Missing telemetry remains `—`.
+
+`TranscriptComponent` retains all messages and renders them in order. It
+uses two caches: a message cache keyed by message object identity and width,
+and a Markdown component cache keyed by message identity. Streaming dispatches
+create new message objects, so only changed content invalidates; unchanged
+cards are reused. Removed messages are evicted from both caches.
+
+## Native terminal presentation
+
+`message-renderer.ts` renders:
+
+- user and assistant/system text through pi-tui Markdown, including lists,
+  links, quotes, fenced code, and tables;
+- reasoning as an italic muted card;
+- RLM code as syntax-highlighted Python and interpreter output as a code card;
+- Tool input/output as redacted JSON with status-specific surfaces;
+- structured Results as prominent scalars, labeled rows, and optional
+  narrative;
+- Skill, Attachment, Artifact, usage, warning, and error lines.
+
+The theme supports dark/light terminal schemes and truecolor/256-color
+capabilities. `terminalSafeText` removes terminal control sequences and
+control-format characters while preserving Markdown newlines/tabs.
+Single-line metadata goes through `terminalSafeLine`. Structured and Tool
+values are redacted by sensitive-key patterns before JSON display.
+
+The client deliberately uses native terminal scrollback rather than a
+transcript viewport. It does not capture the mouse, clip old evidence, or
+collapse cards. Partial text, code, and output retain stable streaming cards
+until the reducer settles them.
+
+## Source and test map
+
+| Concern | Full repository-root path |
+| --- | --- |
+| Store state, events, reducer, hydration | `tools/fleet-tui/src/tui/store.ts` |
+| Live and durable projection | `tools/fleet-tui/src/tui/projection.ts` |
+| Screen, activity loader, footer | `tools/fleet-tui/src/tui/screen.ts` |
+| Transcript ordering and render cache | `tools/fleet-tui/src/tui/transcript.ts` |
+| Message cards and Markdown | `tools/fleet-tui/src/tui/message-renderer.ts` |
+| Themes and terminal capabilities | `tools/fleet-tui/src/tui/theme.ts` |
+| Formatting, redaction, and terminal safety | `tools/fleet-tui/src/tui/format.ts`, `tools/fleet-tui/src/tui/terminal-text.ts` |
+| Execution and usage summaries | `tools/fleet-tui/src/tui/execution-summary.ts`, `tools/fleet-tui/src/tui/usage-summary.ts` |
+| Store/projection/render tests | `tools/fleet-tui/src/tui/tests/store.test.ts`, `tools/fleet-tui/src/tui/tests/projection.test.ts`, `tools/fleet-tui/src/tui/tests/transcript.test.ts`, `tools/fleet-tui/src/tui/tests/message-renderer.test.ts` |
 
 ## Related pages
 
-- [Fleet TUI](applications--fleet-tui)
 - [SSE pipeline](applications--fleet-tui--sse-pipeline)
-- [Commands](applications--fleet-tui--commands)
+- [Commands and operator controls](applications--fleet-tui--commands)
+- [Runtime Events and Tools](systems--rlm-runtime--events-and-tools)
+- [Artifacts](systems--artifacts)

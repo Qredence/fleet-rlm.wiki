@@ -1,55 +1,81 @@
 # API
+Active contributors: Zachary BENSALEM
 
-Fleet RLM exposes one HTTP and SSE surface from the FastAPI backend in `src/fleet_rlm/api/`: per-session Turn streaming, session and history CRUD, attachment and artifact access, skill discovery, run cancellation, loopback-only settings, and workspace file operations. Everything runs under one deterministic process-local user and workspace scope with no Authorization header.
+Fleet RLM exposes a local, session-oriented FastAPI API. The normal product
+client is `tools/fleet-tui/`, which creates Sessions, submits Turns, consumes
+AI SDK UI v1 Server-Sent Events (SSE), and reloads committed history. The API
+does not expose a legacy chat endpoint, WebSocket transport, bearer
+authentication, or a public Workspace selector.
 
-## Route groups
+## Boundary map
 
-| Group | Router | Base path | Purpose |
-| --- | --- | --- | --- |
-| Turns | `api/routes/turns.py` | `/api/sessions/{session_id}/turns` | Create a Turn; SSE stream of AI SDK UI v1 chunks |
-| Sessions | `api/routes/sessions.py` | `/api/sessions` | Create, list, read, patch sessions; paged turn history |
-| Attachments | `api/routes/attachments.py` | `/api/attachments` | Upload and read authorized attachment metadata |
-| Artifacts | `api/routes/artifacts.py` | `/api/artifacts` | Read committed artifact metadata and content |
-| Skills | `api/routes/skills.py` | `/api/skills` | Bounded bundled Skill card discovery |
-| Runs | `api/routes/runs.py` | `/api/runs` | Durable idempotent run cancellation |
-| Settings | `api/routes/settings.py` | `/api/settings` | Loopback-only editor for the committed TOML policy |
-| Workspace files | `api/routes/workspace_files.py` | `/api/files` | List, stat, paged read, write, append under the public `files/` root |
-| Volume | `api/routes/volume.py` | `/api/volume` | Read-only logical tree of the workspace volume |
+```mermaid
+graph LR
+    C["pi-tui or HTTP client"] --> S["FastAPI routes"]
+    S --> D["dependency aliases"]
+    D --> I["RuntimeInventory"]
+    I --> T["TurnCoordinator"]
+    I --> P["catalogs and storage"]
+    T --> E["Runtime Events"]
+    E --> U["AI SDK UI v1 chunks"]
+    U --> C
+    T --> DB["committed Session history"]
+    C -->|GET history| DB
+```
 
-Routes are HTTP translators only. They resolve runtime modules through the dependency aliases in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/dependencies.py` and never construct stores, engines, LMs, or provider clients themselves. `create_app()` installs routers, error handlers, the OpenAPI hook, and the static in-memory bundled Skill catalog; lifespan composition installs one complete Deno, Daytona, or private-test inventory.
+Routes translate HTTP values only. They retrieve composed services through
+`src/fleet_rlm/api/dependencies.py`; route handlers do not construct engines,
+repositories, models, provider clients, Sandboxes, or interpreters. FastAPI
+lifespan installs the complete inventory and gates routes while composition is
+not ready.
 
-## Local scope auth model
+## Local deterministic scope
 
-`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/local_scope.py` defines `LocalScope`: a stable pair of UUIDv5 IDs derived from fixed namespace URLs (`fleet-rlm/local-user`, `fleet-rlm/local-workspace`). Every request resolves this one process-local user and workspace through `get_local_scope`; there is no Authorization header and no synthetic identity header. This fits the single-user BYOK model where provider secrets come from the selected TOML profile and never through API requests. The settings routes add `require_loopback_client`, which rejects proxied requests (`x-forwarded-for` or `forwarded` headers) and non-loopback client addresses so filesystem policy administration stays local even on an unsafe bind.
+Every request resolves to one process-local `LocalScope`:
 
-## Intentionally absent
+- one stable internal User UUID;
+- one stable internal Workspace UUID; and
+- the same Session, Run, Attachment, Artifact, `files/`, and Volume namespace
+  for the life of the process.
 
-The API deliberately has no:
+There is no `Authorization` contract and no caller-selected identity. Legacy or
+synthetic `X-Fleet-User-Id` and `X-Fleet-Workspace-Id` headers do not change the
+scope. This is a local BYOK boundary, not multi-tenant authentication.
+`/api/settings` is stricter: it is loopback-only and rejects proxy-forwarding
+headers even when the server is bound to a non-loopback interface.
 
-- `/api/v1` route prefix or legacy top-level chat endpoints (removed at cutover)
-- WebSocket execution channel; the single streaming path is SSE
-- Volume browser with mutation; `/api/volume/tree` is read-only and file mutation goes through `/api/files`
-- Public artifact creation; artifacts are written only inside the successful Turn commit by `TurnLifecycle.finish()`
-- Auth, environment alias, or compatibility endpoints
+## Public surfaces
 
-## Errors and schemas
+| Area | Routes | Contract |
+| --- | --- | --- |
+| Sessions and Turns | `/api/sessions` | CRUD, committed history, and Turn SSE |
+| Runs | `/api/runs/{run_id}/cancellation` | Owned cancellation intent |
+| Attachments and Artifacts | `/api/attachments`, `/api/artifacts` | Durable metadata, verified downloads |
+| Workspace files | `/api/files` | Bounded `files/` root reads and safe mutations |
+| Volume view | `/api/volume/tree` | Bounded read-only logical tree |
+| Skills | `/api/skills` | Bundled Skill Card metadata |
+| Policy | `/api/settings` | Loopback, revision-checked TOML editing |
 
-All error responses use the closed `ErrorResponse {code, message}` shape from `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/errors.py`; request-validation failures collapse to `invalid_request` and never leak field details, and turn-preparation failures surface sanitized diagnostics (`normalize_turn_failure`) with correlation headers. Public request and response models live in `api/schemas.py`.
+The [REST endpoint reference](api--rest-endpoints) lists request and failure
+behavior. The [SSE reference](api--sse-stream) describes chunk types and
+terminal ordering. For the user-visible lifecycle, see
+[Turn execution](features--turn-execution) and
+[native streaming](features--native-streaming).
 
-## OpenAPI generation
+## Source map
 
-`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/openapi.py` installs one deterministic schema hook shared by runtime docs and contract generation. It swaps every 4xx/5xx response to the `ErrorResponse` component and attaches a `FleetUIMessageChunk` `oneOf` union (built from the chunk vocabulary in `api/sse.py`) to the Turn endpoint's event stream. `make api-sync` regenerates `openapi.yaml` and `tools/fleet-tui/src/generated/openapi.ts` from this hook; never hand-edit either artifact, and run `make api-check` after any HTTP contract change.
+| Responsibility | Full repository-root path |
+| --- | --- |
+| Application factory and router installation | `src/fleet_rlm/app.py` |
+| Dependency aliases, readiness, loopback guard | `src/fleet_rlm/api/dependencies.py` |
+| Local scope | `src/fleet_rlm/api/local_scope.py` |
+| HTTP schemas | `src/fleet_rlm/api/schemas.py` |
+| Route modules | `src/fleet_rlm/api/routes/` |
+| Runtime Event projection | `src/fleet_rlm/api/sse.py` |
+| Typed UI chunks | `src/fleet_rlm/api/ui_stream.py` |
+| Generated HTTP contract | `openapi.yaml` |
 
-## Key source files
-
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/dependencies.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/local_scope.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/errors.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/openapi.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/schemas.py`
-
-## See also
-
-- [REST endpoints](api--rest-endpoints)
-- [SSE stream](api--sse-stream)
-- [Architecture](overview--architecture)
+Contract coverage lives under
+`tests/contracts/backend/`.
+`make api-sync` owns generated OpenAPI and TUI types; neither generated file
+should be edited by hand.

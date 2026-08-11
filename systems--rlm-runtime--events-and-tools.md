@@ -1,60 +1,133 @@
-# Events and tools
+# Runtime events and tools
+Active contributors: Zachary BENSALEM
 
-Three modules define what the outside world can see: `src/fleet_rlm/rlm/events.py` declares the closed `RuntimeEvent` union, `src/fleet_rlm/rlm/tool_observer.py` wraps host tools with fail-closed projections, `src/fleet_rlm/rlm/tool_guards.py` adds per-Turn integrity and progress safeguards, and `src/fleet_rlm/rlm/recursive_calls.py` bounds sub-LM recursion. Together they are the only channels through which live Turn evidence leaves the runtime.
+The RLM runtime keeps execution evidence transport-neutral. The closed event
+vocabulary is defined in
+`src/fleet_rlm/rlm/events.py`;
+`src/fleet_rlm/api/sse.py`
+is the only module that projects those events into the public AI SDK UI v1
+stream. Durable replay uses committed `AssistantPart` values, not captured
+SSE frames.
 
-## Purpose
+## Event envelope and categories
 
-Fleet streams typed evidence instead of raw model or provider text. Every observation is a frozen dataclass in a closed union with monotone sequencing and exactly one terminal detail per run. Host tool calls are observed through allowlisted projections; a tool without a declared view exposes only identity, name, status, and a fixed failure message.
+`EventRecorder` wraps each immutable detail in a `RuntimeEvent` containing
+schema version, event ID, Run and Session IDs, a UTC timestamp, and a strictly
+increasing sequence. One recorder permits one terminal detail only; any detail
+after `run.completed`, `run.failed`, `run.cancelled`, or `run.timed_out` is a
+sequence error.
 
-## Key abstractions
+The v1 details group into:
 
-| Abstraction | File | Contract |
-|---|---|---|
-| `RuntimeEvent` | `src/fleet_rlm/rlm/events.py` | Immutable envelope: `schema_version` 1, ids, `sequence`, `timestamp`, typed `detail` |
-| `RuntimeEventDetail` union | `src/fleet_rlm/rlm/events.py` | 23 kinds: run lifecycle, steps, `RLMReasoning`/`RLMCode`/`RLMOutput`, tool start/completed/failed, skill/attachment, `Usage`, `StructuredResult`, `TextDelta`/`TextCompleted`, terminal details, `WarningEvent` |
-| `EventRecorder` | `src/fleet_rlm/rlm/events.py` | Assigns strictly increasing sequences; `EventSequenceError` on any detail after a terminal |
-| `RunFailed` | `src/fleet_rlm/rlm/events.py` | Closed failure `code` union and `RunFailedMessage` literal; no free-form provider text |
-| `ToolEventView` | `src/fleet_rlm/rlm/tool_observer.py` | Per-tool input/output projections; failures collapse to "Tool arguments are invalid" / "Tool failed" unless the exception carries `public_message` |
-| `observe_tool` | `src/fleet_rlm/rlm/tool_observer.py` | Returns a fresh `dspy.Tool` preserving DSPy validation; emits `ToolStarted`/`ToolCompleted`/`ToolFailed`, enforces authorization probes, rejects async host tools |
-| `TurnToolGuards` | `src/fleet_rlm/rlm/tool_guards.py` | Consolidates `TurnIntegrityLedger` and `ToolProgressGuard` per Turn |
-| `RecursiveRLMExecutor` | `src/fleet_rlm/rlm/recursive_calls.py` | The `rlm_query` tool: bounded child RLMs with depth/call/prompt limits |
+| Group | Details |
+| --- | --- |
+| Run and lifecycle | `run.started`, `status`, warnings, `usage`, terminal details |
+| RLM action evidence | `step.started`, `rlm.reasoning`, `rlm.code`, `rlm.output`, `step.finished` |
+| Host capability evidence | `tool.started`, `tool.completed`, `tool.failed`, `skill.activated`, `skill.loaded`, `attachment.read`, `artifact.created` |
+| Result projection | `structured.result`, `text.delta`, `text.completed` |
 
-## How it works
+`RLMRunner` begins with `run.started` and an execution status, drains
+preparation notices, then records action and Tool observations. It intentionally
+does not emit the terminal event: Run lifecycle and stream coordination own
+terminal ordering and commit settlement.
+
+## Observation pipeline
 
 ```mermaid
 flowchart TD
-    TOOL[dspy.Tool] --> OBS[observe_tool wrapper]
-    OBS --> VIEW{ToolEventView}
-    VIEW -->|allowlisted| EV[ToolStarted / ToolCompleted]
-    VIEW -->|failure| FAIL[ToolFailed, fixed message]
-    OBS --> GUARD[TurnToolGuards]
-    GUARD -->|repeated no-progress| WARN[WarningEvent tool_no_progress]
-    GUARD -->|not allow_repeated_identical| NP[TurnNoProgressError]
-    EV --> REC[EventRecorder]
-    REC --> STREAM[RuntimeEvent stream]
-    RQ[rlm_query] --> CHILD[RecursiveRLMExecutor]
-    CHILD --> OBS2[observed child tool]
+    A["DSPy action callback"] --> Q["RLMReasoning"]
+    B["Daytona interpreter"] --> C["StepStarted / RLMCode / RLMOutput / StepFinished"]
+    D["Observed host Tool"] --> T["ToolStarted / Completed / Failed"]
+    Q --> L["Run-local observation details"]
+    C --> L
+    T --> L
+    P["Prediction.trajectory"] --> N["strict normalization"]
+    N --> X["trajectory reconciliation"]
+    L --> X
+    X --> E["RuntimeEvent recorder"]
+    E --> S["SSE projection"]
+    S --> U["pi-tui live projection"]
 ```
 
-Guard details:
+Reasoning is observed from DSPy's native action callback. Interpreter code and
+output are observed at the execution boundary, where the runtime can preserve
+step identity and output stream IDs. A completed trajectory is authoritative
+for the final reasoning/code/output text, but it is used to fill gaps or
+replace corrections rather than blindly re-emitting every row.
 
-- `TurnIntegrityLedger` tracks required workspace targets extracted from the request text by `workspace_obligations`, keeps failed mutations unresolved, and only clears them when a later read verifies content by SHA-256 against the written body. Unresolved targets surface as `TurnIntegrityFailureError`.
-- `ToolProgressGuard` fingerprints `(tool, arguments, result)` with SHA-256 and raises one bounded `WarningEvent` (`tool_no_progress`) for identical consecutive calls; unless the view sets `allow_repeated_identical`, the runner raises `TurnNoProgressError`.
-- `RecursiveRLMExecutor._call` limits recursion with `RecursiveRLMOptions` (`max_depth` 2, `max_calls` 4, `max_prompt_chars` 50000, child iteration/call/output caps). At the depth cap it falls back to a plain `dspy.Predict` on the sub LM (`depth_fallback`). Each child runs a fresh interpreter from the injected factory, validates outputs through `prediction_result`, and records termination mode (`typed_submit`, `native_extraction_fallback`, or `child_error`). Aggregate evidence goes out as `RecursiveCallSummary` counts only, never content.
+For each canonical trajectory step, the reconciliation in
+`src/fleet_rlm/rlm/runner.py`
+projects `StepStarted`, reasoning, code, output, and `StepFinished`. Matching
+live payloads retain their position and stable stream identity while adopting
+canonical final flags. A true correction emits one replacement so the TUI can
+upsert it. Setup execution before DSPy's first action is aligned by matching
+public text and does not create a duplicate action card.
 
-Sequencing invariants: `EventRecorder.record` raises after one terminal detail; replay uses the same union, and `RunStarted`/`RunCompleted` carry a `delivery` literal of `live` or `replay`. `Usage` and tool input/output payloads are deep-frozen into immutable JSON-compatible structures at construction.
+Public text is bounded with the configured RLM output cap. The completed
+trajectory is normalized without mutating the DSPy `Prediction`; the same
+normalized details become the execution evidence retained in the
+`RLMOutcome`.
 
-## Integration points
+## Tool event views
 
-- `api/sse.py` projects this union to the public stream; see [SSE stream](api--sse-stream).
-- `src/fleet_rlm/rlm/runner.py` creates the recorder, binds observers, wraps each spec tool with its `ToolEventView` from `RLMExecutionSpec.tool_event_views`, and seeds guards from `workspace_obligations(request)`.
-- Terminal errors map to the taxonomy in `src/fleet_rlm/rlm/errors.py` (`TurnCancelledError`, `TurnTimeoutError`, `TurnNoProgressError`, `TurnIntegrityFailureError`, `TurnParseExhaustedError`).
-- The TUI renders these events as the operator timeline; see [Turn execution](features--turn-execution).
+Host Tools are wrapped afresh by
+`src/fleet_rlm/rlm/tool_observer.py`.
+The wrapper preserves the source Tool's function semantics and metadata, but
+uses a permissive outer DSPy schema so Fleet's validator remains the single
+event-producing validation boundary.
 
-## Entry points for modification
+Each call gets a UUID correlation ID and follows this lifecycle:
 
-- Adding an event kind means extending the union, `RUNTIME_DETAIL_TYPES`, the SSE projection, and generated client contracts together.
-- New host tools default to opaque: declare an explicit `ToolEventView` to expose anything beyond identity.
-- Recursion policy changes belong in `RecursiveRLMOptions`; per-Turn bounds are validated at construction, not at call time.
+1. Check Run authority.
+2. Bind Python arguments and defaults.
+3. Emit `tool.started` with the Tool's `ToolEventView` projection.
+4. Validate against the source Tool contract.
+5. Execute synchronously.
+6. Emit `tool.completed` with the bounded output projection, or
+   `tool.failed` with a closed public message.
 
-Related: [RLM runtime](systems--rlm-runtime), [DSPy contract](systems--rlm-runtime--dspy-contract), [Turn pipeline](systems--turn-pipeline).
+`ToolEventView.metadata_only()` is the fail-closed default: it reveals no
+arguments or result body. A host capability may opt into small allowlisted
+projections, such as recursive call count and prompt length. Projection
+exceptions fail closed to `{}` without changing the Tool result. Raw provider
+errors, paths, credentials, and private Tool bodies do not become Runtime
+Event values.
+
+## Per-Run guards
+
+`RunToolGuards` combines two independent safeguards:
+
+- `ToolProgressGuard` fingerprints Tool name, arguments, and result privately.
+  The first identical consecutive repeat emits a bounded warning. Unless the
+  view explicitly allows repeats, the wrapper closes the observation with
+  `tool.failed` and raises `RunNoProgressError`.
+- `RunIntegrityLedger` tracks required workspace or project targets extracted
+  from the request. A failed required mutation stays unresolved until the same
+  target is successfully repaired and, for writes, verified by a matching
+  read-back. Delete and edit operations settle their target on successful
+  atomic mutation. An unresolved target makes the runner fail before the
+  outcome can be committed.
+
+Authorization is checked before Tool execution and recursive child allocation.
+An unauthorized call emits a started/failed pair but does not invoke host
+logic. Async host Tools are rejected because the DSPy interpreter bridge is
+synchronous.
+
+## Boundaries after execution
+
+`src/fleet_rlm/api/sse.py`
+validates and serializes public UI chunks. The maintained client validates the
+same stream in
+`tools/fleet-tui/src/fleet-turn-stream.ts`
+and projects it in
+`tools/fleet-tui/src/tui/projection.ts`.
+The durable projection is separate:
+`src/fleet_rlm/sessions/assistant_parts.py`
+and `committed_turn.py` define replayable content after commit.
+
+Focused tests:
+
+- `tests/unit/backend/test_runtime_events.py`
+- `tests/unit/backend/rlm/test_trajectory_projection.py`
+- `tests/unit/backend/rlm/test_tool_observer.py`
+- `tests/unit/backend/rlm/test_tool_guards.py`

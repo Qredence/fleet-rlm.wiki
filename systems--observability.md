@@ -1,62 +1,107 @@
-# Observability
+# Observability and failure diagnostics
+Active contributors: Zachary BENSALEM
 
-Fleet RLM adds fail-soft MLflow tracing for engineering debugging, configured from the selected TOML profile. Tracing never changes Turn outcomes: when MLflow is missing or misconfigured, the backend continues with traces disabled.
+Fleet has two deliberately separate evidence paths:
 
-## Purpose
+* **Product path:** Runtime Events are projected to AI SDK UI v1 SSE chunks and
+  rendered by the pi-tui operator timeline. This is the authoritative live
+  reasoning, code, output, Tool, and terminal evidence.
+* **Opt-in engineering path:** Databricks or local MLflow records bounded
+  lifecycle metadata and DSPy spans. MLflow is never the product replay source
+  and trace export cannot change a Turn outcome.
 
-The observability layer answers "what did the system do during this Turn" for engineers, separate from product evidence. Product evidence is the typed `RuntimeEvent` stream projected over SSE to clients; engineering tracing is the optional MLflow span tree recorded alongside a live Turn.
-
-## Key abstractions
-
-- **Configuration**: `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/observability/tracing.py` exposes `configure_tracing(settings)`. Policy gates live on the TOML profile: `mlflow.tracing_enabled` (master switch, default off), `mlflow.experiment_name`, `mlflow.tracking_uri`, and `mlflow.expose_trace_id`. The tracking URI may point at a local MLflow server (for example `http://127.0.0.1:5001`, experiment `fleet-rlm`) or at `databricks`, which additionally requires the Unity Catalog trace settings `mlflow.trace_catalog`, `mlflow.trace_schema`, `mlflow.trace_table_prefix`, and `mlflow.tracing_sql_warehouse_id`.
-- **Span model**: `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/observability/turn_tracing.py` opens one root `fleet_turn` span per live Turn via the `turn_trace` context manager, with nested bounded phase spans from `start_turn_span` / `turn_phase_span`. `annotate_trace_io` writes redacted request and response previews to the root span so MLflow LLM judges (Safety, Completeness, RelevanceToQuery) can read inputs and outputs without parsing every span.
-- **Failure diagnostics**: `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/observability/failure_diagnostics.py` provides `normalize_turn_failure` (closed `FailureDiagnostic` with `cause_type`, `provider_status_category`, sanitized message) and `trace_failure_category` for bounded failure labels. DSPy `AdapterParseError` is classified explicitly as `adapter_parse_error`; provider failures are classified through Daytona's `classify_provider_error` without leaking exception text.
-
-## How it works
+## MLflow lifecycle
 
 ```mermaid
-flowchart LR
-    Settings[Selected TOML profile] -->|tracing_enabled| Configure[configure_tracing]
-    Configure -->|mlflow.dspy.autolog, traces off| MLflow[MLflow tracking]
-    Turn[Live Turn] --> Root[fleet_turn root span]
-    Root --> Phase[Nested phase spans]
-    Root --> IO[annotate_trace_io redacted request and answer]
-    Root -->|policy exposes| TraceId[traceId on SSE start and finish metadata]
+stateDiagram-v2
+    [*] --> inactive
+    inactive --> starting: lifespan start
+    starting --> active: configure succeeds
+    starting --> unavailable: disabled, missing, or setup failure
+    active --> closed: lifespan shutdown + flush
+    unavailable --> closed: lifespan shutdown
 ```
 
-Setup is guarded in layers. `configure_tracing` runs once, skips silently when disabled, warns and continues when required settings are missing, probes a local HTTP tracking server with a 0.5 second connection timeout so app startup never stalls, and validates the Databricks experiment's Unity Catalog trace destination before `set_experiment` so a mismatch surfaces as a clear `FleetConfigurationError`. DSPy autolog is enabled with `log_traces=False`, because Fleet owns its own bounded, redacted spans; DSPy's default tracing would record full prompts, generated code, tool arguments, and provider responses.
+`src/fleet_rlm/observability/mlflow_runtime.py`
+owns one app lifespan's state. `tracing.py` configures the selected URI and
+experiment, installs DSPy autologging, and flushes asynchronous export.
+`turn_tracing.py` opens one `fleet_turn` root span per live Turn when the
+runtime is active and adds bounded nested preparation/execution/settlement
+phases. A trace setup or close failure is logged and suppressed.
 
-At Turn time, `turn_trace` sets the `fleet.run_id` and `fleet.session_id` tags plus the session metadata on the trace, then yields a `TraceHandle`. All attached values stay bounded: strings are sanitized and capped at 1000 characters, and mappings and sequences keep at most 32 entries (`_trace_value` in `turn_tracing.py`). Phase spans gate on a context flag so tracing-disabled Turns never import MLflow. All annotation failures log at debug or warning level and continue; tracing exceptions must not turn into Turn failures.
+The root span carries a local-safe user marker, Session/Run correlation tags,
+application version, bounded request/response previews, and terminal status.
+Runtime Events are not copied into one span per event: the SSE/TUI path already
+owns that high-volume evidence. Standard DSPy module/LM/Tool spans and explicit
+Turn phases provide engineering observability without duplicating the product
+stream.
 
-## traceId exposure policy
+## Sanitization boundary
 
-`current_turn_trace_id()` returns the active trace id only when the profile enables `mlflow.expose_trace_id`. When exposed, `traceId` may appear only in three places:
+Before export, `_sanitize_mlflow_span`:
 
-1. Optional `messageMetadata` on the existing SSE `start` and `finish` chunks (see [SSE stream](api--sse-stream)).
-2. TUI status display.
-3. Durable assistant UI metadata on the committed turn.
+- redacts credential-like keys (`token`, `api_key`, `authorization`, `password`,
+  `secret`, and suffix variants);
+- bounds readable strings to the selected content limit (256–50,000 characters,
+  default 10,000);
+- limits mappings and sequences to 50 entries and nested depth to 8;
+- preserves bounded readable prompts, responses, and operational metadata; and
+- replaces unsupported objects with their type name.
 
-It is never a new `RuntimeEvent` kind and never carried in a credential-bearing payload. Databricks authentication stays outside Fleet secrets: `DATABRICKS_HOST` and `DATABRICKS_TOKEN` environment variables or the databricks-cli keyring, bridged from dotenv values only when absent from the process environment.
+Databricks authentication follows SDK conventions (`DATABRICKS_HOST` and
+`DATABRICKS_TOKEN`, or the Databricks CLI). Fleet only bridges values from the
+already loaded dotenv map when no process export exists. It does not place
+provider credentials into Turn requests, SSE chunks, receipts, or public
+errors.
 
-## Validation script
+Trace ID exposure is policy-controlled. When enabled, the current `fleet_turn`
+identity may appear as optional `messageMetadata.traceId` on existing `start`
+and `finish` SSE chunks. It is not a new Runtime Event and never carries
+credentials or a tracking URL.
 
-`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/scripts/validate_mlflow_tracing.py` checks that the configured tracking server and experiment are reachable and correctly linked, giving a fast preflight before relying on traces for debugging.
+## Failure diagnostics
 
-## Entry points for modification
+`failure_diagnostics.py` converts preparation and provider failures into a
+bounded `FailureDiagnostic` with:
 
-- Change what gets traced per phase: edit the `turn_phase_span` call sites in `chat/turn_coordinator.py` and the bounding rules in `turn_tracing.py`.
-- Change exposure policy: adjust the profile keys read in `tracing.py` and the projection in `api/sse.py`.
-- Classify a new failure source: extend `normalize_turn_failure` in `failure_diagnostics.py`.
+| Field | Meaning |
+| --- | --- |
+| `cause_type` | Closed provider/adapter/child/exception category |
+| `provider_status_category` | `none`, 4xx, 5xx, or another bounded status class |
+| `message` | Sanitized provider message only when the error category allows it |
 
-## Key source files
+Adapter parse failures become `LM response unparseable by <adapter>`.
+Daytona/provider errors use the provider classifier and sanitized message;
+unknown failures expose only the exception class in logs and a closed public
+message such as `Turn is unavailable`. Timeouts and cancellation are classified
+separately for internal metadata. Correlation IDs are logged for operators, not
+returned as raw exception details.
 
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/observability/tracing.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/observability/turn_tracing.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/observability/failure_diagnostics.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/scripts/validate_mlflow_tracing.py`
+The public stream remains typed: preparation failures yield an SSE `error`,
+then `finish` with `finishReason = "error"`, followed by `[DONE]`. Private
+provider URLs, filesystem paths, prompts, generated code, credentials, stack
+traces, and raw exception strings are excluded.
 
-## See also
+## Operator diagnosis
 
-- [SSE stream](api--sse-stream)
-- [Turn pipeline](turn-pipeline/index.md)
-- [Debugging](how-to-contribute--debugging)
+1. Check the structured application log and correlation ID.
+2. Check the selected TOML profile and its named environment references.
+3. Check `MLflowRuntimeState`; `unavailable` is a valid fail-soft state.
+4. For a Run failure, inspect the bounded failure code and claim state through
+   the Session/Run APIs or database operator tooling.
+5. Treat Runtime Events/SSE/TUI as product evidence; use MLflow to correlate
+   phases, model calls, usage, and failure categories.
+
+## Source map
+
+| Concern | Full path |
+| --- | --- |
+| MLflow configuration and sanitization | `src/fleet_rlm/observability/tracing.py` |
+| Lifespan state and flush | `src/fleet_rlm/observability/mlflow_runtime.py` |
+| Per-Turn root/phase spans | `src/fleet_rlm/observability/turn_tracing.py` |
+| Public-safe diagnostics | `src/fleet_rlm/observability/failure_diagnostics.py` |
+| Public error projection tests | `tests/contracts/backend/test_turn_preparation_diagnostics.py` |
+| MLflow lifecycle tests | `tests/contracts/backend/test_mlflow_lifespan.py` |
+
+See [MLflow tracing](features--mlflow-tracing), [How to monitor](how-to-monitor),
+and [configuration](systems--configuration).

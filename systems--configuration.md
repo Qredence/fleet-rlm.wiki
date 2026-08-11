@@ -1,60 +1,108 @@
-# Configuration
+# Configuration and runtime policy
+Active contributors: Zachary BENSALEM
 
-Runtime configuration is a committed TOML policy in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/config/fleet.toml` resolved once at startup into typed `Settings`. Profiles name environment variables that hold secrets; the file itself never contains a secret value. This page covers the internal model; the exhaustive field table lives in the [configuration reference](reference--configuration), and the operator view lives in [Profiles and policy](features--profiles-and-policy).
+Fleet configuration is policy-first and fail-closed. The committed source is
+`config/fleet.toml`; a selected
+profile supplies model roles, runtime limits, Daytona settings, storage
+limits, logging, and optional MLflow policy. Environment variables provide
+values only when the selected policy explicitly names them.
 
-## Purpose
-
-One process resolves exactly one restart-only policy profile. Every runtime subsystem receives the same frozen `Settings` object, so model ids, budgets, storage roots, and Daytona mounts cannot drift mid-process. Resolution is fail closed: anything inconsistent or missing stops startup.
-
-## The policy model
-
-The TOML document has three root tables, enforced by `load_runtime_settings()` in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/config.py`:
-
-- `[config]`: `schema_version = 1` and `default_profile` selecting one profile.
-- `[defaults.*]`, shared base values: `application`, `runtime`, `llm.root`, `llm.sub`, `rlm`, `storage`, `daytona`, and `logging`.
-- `[profiles.<name>.*]`, per-profile tables deep-merged over the defaults.
-
-Committed profiles are `local-deno`, `daytona`, `daytona-managed`, `daytona-bench`, and `daytona-bench-40`. Unknown keys at any level raise `FleetConfigurationError`; the allowed key sets are declared in `_TABLE_KEYS` and `_ROLE_KEYS`.
-
-### Environment references
-
-Secrets and endpoints enter only through uppercase environment variable names written in the policy, such as `api_key_env = "FLEET_DAYTONA_API_KEY"` or `base_url_env = "FLEET_DATABRICKS_AI_GATEWAY_BASE_URL"`. `_resolve_environment_value()` reads the process environment first and falls back to the repo `.env` file. The `Settings` model deliberately never consumes ambient `FLEET_*` variables directly; the deprecated `FLEET_CONFIG_PROFILE` selector is ignored, and retired variables are rejected by `create_app()`.
-
-## Settings resolution
+## Resolution flow
 
 ```mermaid
 flowchart LR
-    TOML[config/fleet.toml] --> Merge[deep merge defaults + profile]
-    Merge --> Validate[strict key validation]
-    Validate --> Resolve[resolve *_env references]
-    Env[process env and .env] --> Resolve
-    Resolve --> Settings[Settings BaseModel]
-    Settings --> App[create_app]
+    T["config/fleet.toml"] --> V["strict TOML validation"]
+    V --> P["config.default_profile"]
+    P --> M["defaults deep-merged with profile"]
+    M --> E["named env/.env values"]
+    E --> S["Settings"]
+    S --> B["composition and model builders"]
 ```
 
-`Settings` in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/config.py` is a Pydantic model covering the app name, LLM roles, RLM budgets (for example `rlm_max_iterations = 20`, `rlm_max_llm_calls = 50`), storage caps, Daytona snapshot and Volume, run liveness (`run_heartbeat_seconds`, `run_stale_after_seconds`), and MLflow tracing flags. Secrets use `SecretStr` so dumps never expose plaintext. Validators sanitize base URLs, validate immutable snapshot names (`-v<integer>` suffix), and require `run_stale_after_seconds` to be at least three times the heartbeat. `llm_role("root" | "sub")` returns one explicit role as `LLMRoleSettings`. Helper functions `active_profile()`, `configure_logging()`, and `redacted_policy_summary()` expose the selected profile, apply logger levels, and produce secret-free diagnostics for `fleet doctor daytona`.
+`load_runtime_settings()` never uses ambient selectors such as
+`FLEET_CONFIG_PROFILE` or `FLEET_RUN_ENVIRONMENT`. It reads the configured
+`default_profile`, validates the entire selected policy, resolves declared
+environment names with process exports taking precedence over repository `.env`,
+and constructs a typed `Settings` model. Unreferenced `FLEET_*` variables are
+ignored; retired variables are rejected by app startup.
 
-## Loopback policy editing
+## Schema and profiles
 
-`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/config_policy.py` owns the `ConfigPolicyService` behind the loopback-only `/api/settings` routes. It edits only non-secret TOML fields enumerated in its `PolicyField` table, using atomic rewrites and revision conflicts (`PolicyConflictError`); it never reads `.env` or the process environment, so the settings API cannot be used to recover a credential. Edits apply on the next backend restart. The TUI `/settings` and `/profiles` commands use the same surface.
+The TOML root allows only `config`, `defaults`, and `profiles`.
+`config.schema_version` must be `1`; multiple profiles require
+`config.default_profile`. Unknown tables, keys, role fields, environment names,
+and conflicting literal/`*_env` pairs fail validation.
 
-## Fail-closed behavior
+The committed profiles are:
 
-- Missing config file, invalid TOML, wrong `schema_version`, unknown keys, or a nonexistent `default_profile` raise `FleetConfigurationError` at load time.
-- A selected profile missing required settings, or the `daytona-managed` profile missing any required environment value, fails before composition starts.
-- Composition installers re-check runtime credentials (`require_daytona_settings()`, `require_deno_settings()`), so no Sandbox, interpreter lease, or LM is created on an incomplete policy.
+| Profile | Purpose | Provider route | Special behavior |
+| --- | --- | --- | --- |
+| `daytona` | Interactive product path | OpenCode Go gateway | Native Daytona, MLflow local server, recursion off |
+| `daytona-recursive` | Default interactive path | OpenCode Go gateway | Enables bounded native child RLM calls |
+| `daytona-managed` | Managed deployment | Databricks AI Gateway | Requires Lakebase URL and managed MLflow references |
+| `daytona-bench` | Oolong/benchmark tooling | Databricks AI Gateway | Cache and MLflow disabled |
+| `daytona-bench-40` | Longer benchmark tooling | Databricks AI Gateway | Cache and MLflow disabled, 40 root iterations |
 
-## Key source files
+Every committed profile uses `deepseek-v4-flash` for Root and Sub roles.
+Interactive roles use `FLEET_OPENCODE_GO_API_KEY` and
+`FLEET_OPENCODE_GO_BASE_URL`; managed and benchmark roles use
+`DATABRICKS_TOKEN` and `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL`. Daytona always
+uses the policy's `FLEET_DAYTONA_API_KEY` reference.
 
-| File | Responsibility |
+## Policy groups
+
+| TOML group | Representative keys | Runtime effect |
+| --- | --- | --- |
+| `[runtime]` | `environment`, `live_enabled`, `turn_timeout_seconds`, `heartbeat_seconds`, `stale_after_seconds` | Product profile and Run liveness |
+| `[llm.root]`, `[llm.sub]` | `model`, `model_provider_service`, `api_key_env`, `base_url_env`, `max_tokens`, `temperature`, `cache`, `num_retries` | Explicit Root/Sub model roles |
+| `[rlm]` | iteration/call/output limits, execution timeout, recursion bounds, verbose | Native RLM and child budgets |
+| `[storage]` | `data_root`, upload/URL/Artifact byte limits, `database_url_env` | Local bytes and database reference |
+| `[daytona]` | API-key env, immutable Snapshot, organization, Volume name/mount | Provider resources |
+| `[logging]` | `level` | Fleet and DSPy logger levels |
+| `[mlflow]` | enablement, destination, sampling, content bound, async export | Opt-in engineering observability |
+
+Important default limits are 1,800 seconds per Turn, at most 8 active Daytona
+leases, 10-second heartbeats with a 60-second stale threshold, 20 root
+iterations, 50 root LM calls, 10,000 output characters, 4,000 execution-output
+characters, and a 120-second interpreter execution timeout. The stale threshold
+must be at least three times the heartbeat interval. Recursive children default
+to disabled, four calls, a 50,000-character prompt bound, eight iterations,
+12 LM calls, and 4,000 output characters.
+
+## Secrets and policy editing
+
+`SecretStr` protects resolved Daytona and LM key values in `Settings` dumps.
+The configuration loader returns only non-secret environment names in profile
+contracts. The loopback-only Settings API uses
+`ConfigPolicyService` to edit non-secret TOML values, preserves comments with
+TOMLKit, validates every profile before writing, and uses a SHA-256 revision
+for optimistic concurrency. Updates apply on the next restart; the service
+never reads `.env` or process environment values and never reports
+`environment_overridden = true`.
+
+`runtime.live_enabled` is the repository-wide fail-closed switch for explicitly
+invoked credentialed scripts. It does not itself launch a live command; the
+operator must still invoke the verifier, benchmark, or optimization script.
+
+## MLflow policy
+
+The committed defaults enable tracing, expose trace IDs, use asynchronous
+logging, sample at `1.0`, and bound readable trace content at 10,000
+characters. `daytona` and `daytona-recursive` override the destination to
+`http://127.0.0.1:5001` and experiment `fleet-rlm`. `daytona-managed` uses
+`databricks` and declares environment references for the experiment, Unity
+Catalog trace location, and SQL warehouse. Benchmark profiles explicitly
+disable tracing.
+
+## Source map
+
+| Concern | Full path |
 | --- | --- |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/config/fleet.toml` | Committed policy: defaults and profiles |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/config.py` | TOML parsing, validation, `Settings`, logging, redacted summary |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/config_policy.py` | Loopback-only non-secret policy editor for the settings API |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/routes/settings.py` | HTTP surface for `ConfigPolicyService` |
+| Typed settings and policy resolver | `src/fleet_rlm/config.py` |
+| Loopback policy editor | `src/fleet_rlm/config_policy.py` |
+| Committed policy | `config/fleet.toml` |
+| Policy tests | `tests/unit/backend/test_config.py` and `tests/unit/backend/test_config_policy.py` |
 
-## Related pages
-
-- [Profiles and policy](features--profiles-and-policy)
-- [Configuration reference](reference--configuration)
-- [Composition](systems--composition)
+See [Profiles and policy](features--profiles-and-policy),
+[Configuration reference](reference--configuration), and
+[Composition](systems--composition).

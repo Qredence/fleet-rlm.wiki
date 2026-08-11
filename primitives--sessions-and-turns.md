@@ -1,29 +1,60 @@
 # Sessions and turns
+Active contributors: Zachary BENSALEM
 
-A Session is the durable conversation container, and a Turn is one user request plus its result. The frozen `CommittedTurn` is the only authoritative record of what a successful Run produced.
+## Purpose
 
-## Session
+A **Session** is the durable conversation namespace inside a Workspace. A
+**Turn** is one user message processed to a terminal outcome. The pair
+separates ordered, replayable conversation history from the transient Run that
+attempts to produce it.
 
-The domain type `SessionRecord` in `src/fleet_rlm/sessions/models.py` carries an id, owning user and workspace, status, title, and a monotonically increasing `checkpoint_version`. The checkpoint version is the Session's commit counter: a Turn Commit raises it by one, so Sessions serialize successful writes. On disk, `SessionRow` in `src/fleet_rlm/persistence/models.py` (table `fleet_sessions`) mirrors the record and is indexed by workspace and update time for paged browsing through the Session Catalog.
+## Domain values
 
-## Turn input
+- `SessionRecord` identifies the User and Workspace, carries title/status, and
+  tracks a monotonic checkpoint version.
+- `TurnInput` is the versioned input envelope: non-blank text, up to 32 unique
+  Attachment IDs, and up to four unique version-pinned Skill selections.
+- `SessionHistory` contains ordered user/assistant messages. Full history stays
+  host-side; each Run receives only a bounded context projection.
+- `CommittedTurn` is the canonical durable assistant aggregate. It is the only
+  replay source and is distinct from live SSE chunks.
+- `SequenceCursor` is an append-only sequence cursor, not an offset. History
+  pagination advances by actual Turn sequence.
 
-`TurnInput` in `src/fleet_rlm/sessions/models.py` is the version-2 user payload: stripped non-blank text capped at 100,000 characters, up to 32 unique Attachment ids, and up to 4 unique `SkillSelectionRef` selections. Validation failures raise `TurnInputValidationError`. The input's `canonical_json` is stable, sorted JSON, and its `fingerprint` is the SHA-256 of that JSON. The fingerprint binds an idempotency key to one exact input, and `acceptable_fingerprints` also accepts a legacy schema-version-1 fingerprint for inputs without Skill selections so durable baseline rows still replay. `TurnInputCodec` encodes and strictly decodes v1 and v2 payloads for the durable store.
+## Invariants
 
-## Committed turn
+1. Session and Turn access is checked against the deterministic User and
+   Workspace scope.
+2. Turn input is canonicalized as versioned JSON and bound to a SHA-256
+   fingerprint for idempotency and replay.
+3. A successful Turn must commit atomically with its Session checkpoint.
+   Failed, cancelled, timed-out, or settlement-failed Runs do not append a
+   successful assistant result.
+4. A Committed Turn has strict, ordered Assistant Parts: execution evidence,
+   Artifacts, usage, optional structured result, and exactly one final text
+   part.
+5. Cancellation is an authorized action against a specific Run. After
+   settlement, its bounded tombstone may remain in committed history, but it
+   is not a successful answer.
+6. History reads use bounded projections; the fixed aggregate message budget
+   prevents an unbounded replay payload.
 
-`CommittedTurn` in `src/fleet_rlm/sessions/committed_turn.py` is a schema-version-1 aggregate of twelve frozen part kinds: `step`, `reasoning`, `code`, `output`, `tool_call`, `skill`, `attachment`, `warning`, `artifact`, `usage`, `structured_result`, and `text`. Its invariants, checked in `__post_init__`:
+## Key abstractions and source files
 
-- Parts follow a canonical band order: execution parts first, then artifact usage marker, then exactly one `usage` part, then at most one `structured_result`, and exactly one final `text` part as the last element.
-- Tool calls must be internally consistent: a `completed` call has no error and a `failed` call requires one; inputs and outputs are deep-frozen into immutable JSON values.
-- Artifact parts carry kind, media type, byte size, and a 64-character lowercase hex SHA-256 checksum.
+| Abstraction | Source | Responsibility |
+| --- | --- | --- |
+| `TurnInput`, `SessionHistory`, records | `src/fleet_rlm/sessions/models.py` | Immutable conversation values and canonical input fingerprint |
+| `CommittedTurn` and codec | `src/fleet_rlm/sessions/committed_turn.py` | Strict durable assistant aggregate |
+| Session catalog and cursors | `src/fleet_rlm/sessions/catalog.py` | Ownership-aware listing and sequence pagination contracts |
+| Turn coordination | `src/fleet_rlm/chat/turn_coordinator.py` | Stream ordering, replay, heartbeats, and cleanup |
+| History projection | `src/fleet_rlm/sessions/history_tools.py` | Bounded host-mediated history reads |
+| Session persistence | `src/fleet_rlm/persistence/repositories/session_catalog.py` | SQL Session and history catalog |
+| Durable Turn persistence | `src/fleet_rlm/persistence/repositories/turns.py` | Turn rows and committed payloads |
 
-`CommittedTurnCodec` is the strict JSON codec with exact field sets per part type. `assistant text` is always the last TextPart via the lazy `CommittedTurn.text` property, and `structured_result` thaws back to plain Python values. A successful Daytona Run may also retain a private commit-gated `result.json` derivative from `src/fleet_rlm/result_snapshot.py`, but that derivative is not an Artifact and is not an API resource; the CommittedTurn remains the sole replay source.
+## Related pages
 
-## Turn records and rows
-
-A Turn writes two rows through `TurnRow` (table `fleet_turns`): a user row holding `user_input_json` and an assistant row holding `committed_turn_json`. A SQL check constraint enforces the role shape, a unique constraint orders rows by `(session_id, sequence)`, and another pins both roles to one `run_id`. The domain views are `UserTurnRecord`, `AssistantTurnRecord`, and the read-only `HistoryMessage`/`SessionHistory` projection in `src/fleet_rlm/sessions/models.py`. History reads run through the Session-scoped `read_session_history` Tool with a fixed 256 KiB aggregate budget, using whole-message omission and continuation metadata.
-
-## Lifecycle
-
-Submitting `POST /api/sessions/{session_id}/turns` with an `Idempotency-Key` creates the [Run](primitives--runs-and-claims) claim, executes the RLM, streams evidence, and commits atomically; a successful commit writes the Turn rows and promotes Artifacts. For deeper mechanics see [Sessions and history](systems--sessions-history) and the [Turn pipeline](systems--turn-pipeline).
+- [Turn pipeline](systems--turn-pipeline)
+- [Session history system](systems--sessions-history)
+- [Turn execution](features--turn-execution)
+- [Idempotency and cancellation](features--idempotency-cancellation)
+- [Native streaming](features--native-streaming)

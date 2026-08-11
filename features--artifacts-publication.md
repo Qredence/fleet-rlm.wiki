@@ -1,24 +1,96 @@
 # Artifact publication
+Active contributors: Zachary BENSALEM
 
-Artifacts are the durable, verified outputs of a Turn: text, markdown, or JSON files the RLM declares during a Daytona Run. They move from private Candidates to committed resources only inside the atomic Turn Commit, and downloads are integrity-checked. Internals live in [Artifacts internals](systems--artifacts).
+Artifacts are committed, integrity-checked generated outputs. The model does
+not create a public Artifact directly: it creates a private Artifact Candidate
+whose visibility is gated by successful Turn Commit.
 
-## Candidate to committed lifecycle
+## Create or publish
 
-During a Run the RLM publishes output through the `create_artifact` host tool (or direct Session Workspace publication), which stages bytes privately and records an `ArtifactCandidate` (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/artifacts/promotion.py`, `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/tools.py`). At `TurnLifecycle.finish()`, the backend validates the whole candidate batch (ownership, unique locations, size within the 10 MiB `max_artifact_bytes` default, SHA-256 checksum format), re-reads each staged file and verifies its bytes against the declared size and checksum, then writes durable copies and commits them with the Turn atomically (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/chat/turn_lifecycle.py`).
+Use `create_artifact(kind, content, title)` for generated text, Markdown, or
+JSON. Use `publish_workspace_artifact(path, kind, title, expected_sha256)` to
+stage an existing Session Workspace text file. Both operations:
 
-A failed Turn rolls back staging and commits nothing: no Artifact is published. On success the stream emits `artifact.created` events before the single `run.completed`, so operators see the resources exactly when they become durable.
+1. validate the kind and UTF-8 content;
+2. enforce the configured maximum size;
+3. sanitize the title;
+4. compute byte size and SHA-256;
+5. write bytes under the current Run's private staging directory; and
+6. return candidate metadata, not a public download URL.
 
-## Verification and download integrity
+The workspace publication form optionally compares a supplied checksum before
+staging, preventing an edit/write race from publishing an older revision.
 
-Each Artifact carries `byte_size` and `checksum_sha256` metadata, retrievable through `GET /api/artifacts/{id}` and downloaded via `GET /api/artifacts/{id}/content` (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/routes/artifacts.py`). The download response sets a sanitized filename by kind (`.txt`, `.md`, `.json`), an `ETag` equal to the SHA-256 checksum, and `X-Content-Type-Options: nosniff`. The CLI and TUI download paths verify both content length and SHA-256 against that metadata before accepting a file.
+## Commit gate
 
-## Daytona-only gating
+At `RunLifecycle.finish()` Fleet validates the complete candidate batch:
+ownership must match the claimed Run, IDs and logical locations must be unique,
+staging and durable paths must be distinct and safe, sizes must be within
+limits, and checksums must have the required shape. It then reads every staged
+candidate and verifies exact bytes and checksum before writing durable blobs.
 
-Publication requires a Run Artifact sink, which only the Daytona Run Environment provides. In the Deno Runtime there is no sink and the workspace/artifact surface is advertised as unavailable; a `create_artifact` attempt surfaces a public error rather than a promoted Artifact. Deno Runs can still read Attachments and produce text answers; they simply have no durable output channel. See [Turn execution](features--turn-execution) for the shared streamed-evidence path.
+The successful path is:
 
-## Related pages
+```mermaid
+sequenceDiagram
+    participant R as RLM Run
+    participant V as Volume staging
+    participant L as RunLifecycle
+    participant DB as Turn store
+    participant U as Client
+    R->>V: create candidate
+    R->>L: finish(outcome)
+    L->>V: read + verify candidate bytes
+    L->>V: write durable artifact blob
+    L->>DB: commit Turn and Artifact metadata atomically
+    DB-->>U: committed result includes Artifact part
+    U->>V: GET /api/artifacts/{id}/content
+```
 
-- [Artifacts internals](systems--artifacts)
-- [Turn execution](features--turn-execution)
-- [REST endpoints](api--rest-endpoints)
-- [Workspace files and memory](features--workspace-files-memory)
+If any validation, read, provider write, claim, or database commit step fails,
+Fleet removes durable writes, staging bytes, and private result snapshots
+best-effort and settles the Run as a closed commit failure. After the Turn is
+committed, the optional `result.json` snapshot and post-commit Memory Candidate
+promotion are fail-soft side effects; neither can undo the committed Turn.
+
+## Download
+
+`GET /api/artifacts/{id}` returns metadata. The committed assistant projection
+may include an Artifact part containing ID, kind, title, media type, byte size,
+and checksum. `GET /api/artifacts/{id}/content` reads through the ownership
+catalog and verifies the stored blob again before returning bytes.
+
+The response uses the kind media type, `Content-Length`, quoted SHA-256 ETag,
+safe attachment filename, and `X-Content-Type-Options: nosniff`. Corrupt or
+missing bytes are reported as not found rather than exposing storage details.
+There is no public create endpoint; publication stays coupled to a successful
+Run.
+
+| Kind | Media type | Extension |
+| --- | --- | --- |
+| `text` | `text/plain` | `.txt` |
+| `markdown` | `text/markdown` | `.md` |
+| `json` | `application/json` | `.json` |
+
+## User-facing pattern
+
+Use Session Workspace for drafts and intermediate files. When the result is
+ready, either call `create_artifact` with the final body or read back a
+Workspace file and call `publish_workspace_artifact`. Wait for the Turn's
+finish event before presenting the Artifact ID as durable. Download it through
+the Artifact endpoint; do not infer or expose Volume paths.
+
+## Source map
+
+| Responsibility | Source |
+| --- | --- |
+| Artifact and candidate values | `src/fleet_rlm/artifacts/models.py` |
+| Candidate validation | `src/fleet_rlm/artifacts/promotion.py` |
+| Candidate Tools | `src/fleet_rlm/files/tools.py` |
+| Commit and rollback | `src/fleet_rlm/chat/run_lifecycle.py` |
+| Verified reader | `src/fleet_rlm/artifacts/reader.py` |
+| HTTP route | `src/fleet_rlm/api/routes/artifacts.py` |
+| Tests | `tests/unit/backend/test_artifact_reader_and_promotion.py` and `tests/contracts/backend/test_artifacts_api.py` |
+
+See [Artifacts and Attachments storage](systems--artifacts) and [Turn
+lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit).

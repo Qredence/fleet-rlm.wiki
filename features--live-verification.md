@@ -1,29 +1,67 @@
-# Live verification
+# Live Daytona verification
+Active contributors: Zachary BENSALEM
 
-Live verification is the opt-in, credentialed lane that proves the Daytona runtime against real infrastructure. Credentialed promotion requires a passing verification receipt tied to the exact candidate commit SHA.
+Live verification is an explicitly invoked, credentialed proof lane. It is not
+the product runtime's health check and it does not promote a candidate by
+itself. The selected TOML policy, a clean non-main candidate, approved model
+roles, and canonical provider environment names are checked before a live
+pytest scenario starts.
 
-## Doctor probe
+## Proof layers
 
-`uv run fleet doctor daytona` (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/daytona/diagnostics.py`) runs a disposable probe of the provider, database, Volume mount, and interpreter. It is the first diagnostic step before investigating a failing Turn. It creates and tears down its own Sandbox and does not touch Session data.
+| Layer | Script | Boundary proved |
+| --- | --- | --- |
+| Phase 1 stream canary | `scripts/live_phase1_stream_verify.py` | Native Turn, Attachment access, single/batched semantic Tools, live reasoning/code evidence, typed submit, terminal ordering, cleanup |
+| Phase 2 recursive canary | `scripts/live_phase2_recursive_verify.py` | Dedicated child Sandbox, sibling Volume scope, no Root marker/capability, typed child/root submit, strict cleanup, no grandchild |
+| MVP/release proof | `scripts/live_daytona_verify.py` | Full FastAPI/DSPy/Daytona flow, stateful iterations, replacement context, workspace/history durability, Artifact durability, secret audit, cleanup |
 
-## MVP proof receipt
+All three lanes use `python-dotenv` with `override=False`, so explicit process
+exports win. They reject `main`/`master`, require a clean tracked candidate,
+load only the profile-declared provider environment names, and omit model
+selector variables from child environments. Failure receipts use the closed
+categories `precondition_failed`, `proof_failed`, `cleanup_failed`,
+`receipt_invalid`, or `interrupted`.
 
-`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/scripts/live_daytona_verify.py` is the end-to-end MVP proof. It runs only with explicit `FLEET_LIVE=1`, loads the repo `.env` through python-dotenv with `override=False` (so existing shell exports win), and produces a bounded JSON receipt describing what was verified. Credentials stay on the host and are never sent into Sandboxes. The receipt is the artifact a promotion decision cites, and it must be produced from the exact candidate SHA being promoted.
+## Receipt boundaries
 
-## Live test lane
+Receipts are schema-versioned and allowlisted. They may contain candidate SHA
+and branch, dependency/lockfile fingerprints, policy identifiers, timestamps,
+bounded counts and durations, checksums, boolean assertions, and limited
+resource facts. They do not contain prompts, answers, generated code, model
+messages, credentials, broker addresses, raw provider errors, filesystem
+paths, or unbounded stdout.
 
-`tests/live/backend/` holds the credentialed backend tests. They are excluded from the default `make check` lane, which masks local live credentials and installs a private deterministic composition instead. The live lane runs only when `FLEET_LIVE=1` is set explicitly, keeping accidental credential use out of ordinary development and CI.
+The broad MVP verifier runs the attachment/artifact durability lane first. Only
+if it passes does it run the FastAPI/DSPy/Daytona lane. It validates the
+resulting receipt against the exact candidate SHA, approved Root/Sub model
+pair, dependency versions, lockfile checksum, assertion set, and cleanup
+facts. Cleanup failure invalidates an otherwise successful run. Release
+promotion still needs matching CI, local release, and human evidence.
 
-## Benchmarks
+## Development canaries versus strict optimization proof
 
-`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/scripts/benchmarks/run_official_oolong.py` (driven by `make benchmark-oolong`) runs the official Oolong benchmark against a Daytona benchmark profile (`daytona-bench` or `daytona-bench-40`). The workflow `.github/workflows/live-benchmark.yml` runs it in CI on demand.
+The development Daytona egress canary and synthetic GEPA smoke are separate
+tools. They produce sanitized development evidence and cannot be converted
+into `ValidatedStrictDaytonaProof`. Production GEPA remains blocked until a
+stable trusted gateway domain policy, trusted judges, sealed evidence, and an
+exact live proof authorize it.
 
-## Promotion gate
+Live verification should therefore be read as evidence of one exact candidate
+and policy, not as a general statement that every later source revision or
+profile is safe.
 
-A change is promotable to a credentialed environment only when the live proof receipt passes for the exact candidate SHA. A receipt from an older or neighboring commit does not count; re-run `scripts/live_daytona_verify.py` after any change that touches runtime, persistence, or provider code.
+## Source map
 
-## Related pages
+| Concern | Full path |
+| --- | --- |
+| Broad MVP verifier | `scripts/live_daytona_verify.py` |
+| Phase 1 verifier | `scripts/live_phase1_stream_verify.py` |
+| Phase 2 verifier | `scripts/live_phase2_recursive_verify.py` |
+| Broad live scenario | `tests/live/backend/test_fleet_rlm_daytona_mvp.py` |
+| Durability lane | `tests/live/backend/test_attachment_artifact_durability.py` |
+| Phase 1 scenario | `tests/live/backend/test_phase1_daytona_stream.py` |
+| Phase 2 scenario | `tests/live/backend/test_phase2_daytona_recursive.py` |
+| Receipt/evidence tests | `tests/unit/scripts/` |
 
-- [How to contribute: testing](how-to-contribute--testing)
-- [Glossary](overview--glossary)
-- [Profiles and policy](features--profiles-and-policy)
+See [routing evaluation](features--routing-evaluation), [optimization](systems--optimization),
+and [testing strategy](how-to-contribute--testing).

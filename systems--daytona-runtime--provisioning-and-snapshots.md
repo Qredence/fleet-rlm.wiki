@@ -1,79 +1,139 @@
-# Provisioning and snapshots
+# Provisioning, Snapshots, and diagnostics
+Active contributors: Zachary BENSALEM
 
-`SandboxProvisioner` in `src/fleet_rlm/daytona/provisioning.py` is the one strict async boundary for Sandbox creation, provenance verification, Volume mounts, and directory layout. Snapshots are immutable named images built from a pinned dependency contract, and `fleet doctor daytona` runs a disposable end-to-end credential probe.
+Daytona provisioning is a fixed, verified contract rather than an
+environment-discovery path. Fleet creates Sandboxes from one explicitly
+configured immutable Snapshot, mounts one validated Workspace subpath, and
+checks provenance before a Run can execute. A Snapshot mismatch is an
+unrecoverable Sandbox condition: the manager replaces compute while
+preserving the Volume.
 
-## Key abstractions
+## Fixed Snapshot contract
 
-| Abstraction | File | Role |
-| --- | --- | --- |
-| `DaytonaSandboxSpec` | `src/fleet_rlm/daytona/provisioning.py` | Frozen image contract: snapshot name, Python 3.13.13 base image, fixed 2 CPU / 4 GiB memory / 8 GiB disk |
-| `VolumeConfig` | `src/fleet_rlm/daytona/provisioning.py` | Server-owned Volume name (default `rlm-volume-dspy`) and mount path, with path-character validation |
-| `ExpectedWorkspaceMount` | `src/fleet_rlm/daytona/provisioning.py` | The exact `(volume_id, subpath, mount_path, workspace_id)` a Sandbox must have |
-| `SandboxProvisioner` | `src/fleet_rlm/daytona/provisioning.py` | `create()`, `verify()` (mount + snapshot), `verify_run_layout()` |
-| `sandbox_spec_from_settings` / `volume_config_from_settings` | `src/fleet_rlm/daytona/provisioning.py` | Build specs from the resolved TOML profile; `FLEET_DAYTONA_SNAPSHOT` is required |
-| `validate_snapshot_name` | `src/fleet_rlm/snapshot_contract.py` | Provider-independent naming policy: immutable, lowercase, must end in `-v<positive integer>` |
+The default Snapshot name is `fleet-rlm-python313-v5`; production settings must
+provide a versioned Snapshot name and cannot use `latest` or an unversioned
+name. `DaytonaSandboxSpec` fixes:
 
-## Snapshot contract
+| Property | Value |
+| --- | --- |
+| Python | `3.13.13` |
+| Base image | `python:3.13.13-slim-bookworm@sha256:f576b530293e74140ea91d262232648d5c4f45640a95ec447757701bfcacf034` |
+| Resources | 2 CPU, 4 GiB memory, 8 GiB disk |
+| OS user | `daytona`, UID/GID 1000 |
+| Working directory | `/home/daytona` |
+| System packages | `git`, `ca-certificates` |
+| Exact generated-code packages | `mpmath==1.4.1`, `numpy==2.5.1`, `pandas==3.0.5`, `beautifulsoup4==4.15.0` |
 
-Snapshot names are immutable by policy: `validate_snapshot_name()` in `src/fleet_rlm/snapshot_contract.py` requires the name to match `^[a-z0-9][a-z0-9-]*-v[1-9][0-9]*$` and rejects mutable aliases (`latest`, `stable`, `lts`). The current default is `fleet-rlm-python313-v4` (`DEFAULT_SNAPSHOT_NAME` in `src/fleet_rlm/daytona/provisioning.py`), and every spec is pinned to the same digest-addressed `python:3.13.13-slim-bookworm` base image and fixed resource envelope; construction raises if CPU, memory, or disk deviate from 2/4/8.
+The generated image sets `PYTHONUNBUFFERED=1` and
+`FLEET_SNAPSHOT_DEPENDENCIES_SHA256` over the exact dependency list. The
+runtime intentionally does not bake DSPy into this image; DSPy runs on the
+Fleet host and uses the Daytona interpreter port.
 
-`build_snapshot_image()` composes the image declaratively:
+`verify_sandbox_spec()` compares the provider-reported Snapshot name with the
+configured exact value. The doctor additionally checks Python version, non-root
+execution, working directory, `git`, and each pinned distribution's import
+name/version (`beautifulsoup4` imports as `bs4`). Mount verification checks
+Volume ID, mount path, exact Workspace subpath, and any Workspace label.
 
-- creates the `daytona` user (uid/gid 1000) and home directory,
-- installs the packages in `src/fleet_rlm/daytona/snapshot-requirements.txt` exactly — every line must be a single `==` pin,
-- bakes `FLEET_SNAPSHOT_DEPENDENCIES_SHA256` into the environment, the sha256 of the canonical dependency list (`snapshot_dependency_sha256()`), so a running Sandbox can be checked against the code that expected it,
-- runs as `USER daytona` out of `/home/daytona`.
-
-Changes to `snapshot-requirements.txt` require a new `-v<int>` name and a rebuild. `scripts/daytona_snapshot.py` is the create/inspect CLI: it creates the snapshot via the SDK and validates an existing snapshot's generated Dockerfile against `build_snapshot_image(spec).dockerfile()`. Release flow is covered in [Deployment](deployment).
-
-## Provisioning flow
+## Creation and layout sequence
 
 ```mermaid
-flowchart TD
-    C[create expected mount] --> V[require_scoped_volume_subpath]
-    V --> P[platform.create with VolumeMount]
-    P --> Q[verify: workspace label + mounts match expected]
-    Q --> S[verify: sandbox.snapshot == spec.snapshot]
-    S --> L[ensure_volume_layout]
-    L --> D[shared + session + run directories exist]
+sequenceDiagram
+    participant M as SessionManager / Gateway
+    participant V as Daytona Volume
+    participant P as LiveDaytonaPlatform
+    participant S as SandboxProvisioner
+    participant F as Sandbox filesystem
+
+    M->>V: get(name, create=true)
+    V-->>M: ready Volume ID
+    M->>S: expected mount + fixed spec
+    S->>P: create(snapshot, labels, scoped mount)
+    P-->>S: Sandbox
+    S->>S: verify Snapshot + mount metadata
+    S->>F: ensure mount + shared/session/run directories
+    F-->>S: layout ready
+    S-->>M: verified Sandbox
 ```
 
-- `volume_mount_spec()` assembles `{volume_id, mount_path, subpath}`; `get_or_create_volume_id()` resolves the Volume id by name, creating it if needed.
-- `verify_sandbox_workspace_mount()` tolerates provider shape drift: it reads `volumes` or `mounts`, falls back to flat sandbox attributes, and matches on volume id, mount path, and subpath. A workspace label that disagrees with the lease fails as `WorkspaceMountMismatch`.
-- `verify_sandbox_spec()` rejects Sandboxes on the wrong Snapshot as `SandboxSnapshotMismatch`; the session manager treats both mismatches as `SandboxUnrecoverable`-class and replaces the Sandbox while keeping the Volume identity (see [Sandboxes and leases](systems--daytona-runtime--sandboxes-and-leases)).
-- Layout helpers (`ensure_shared_volume_layout`, `ensure_volume_layout`) require the mount point to exist but create the directory tree themselves with mode `700`, detecting conflicts where a file sits on a directory path (`VolumeLayoutConflict`).
+The live platform constructs `CreateSandboxFromSnapshotParams` with
+`language="python"`, `os_user="daytona"`, labels, and one `VolumeMount`.
+Root Run Sandboxes are non-ephemeral and may be retained for idle stop.
+Workspace I/O and recursive-child Sandboxes are ephemeral. The provider
+adapter also supports explicit `network_block_all`, network allow-list, and
+domain allow-list controls for disposable operations.
 
-## Error mapping and sanitization
+Volume creation waits through bounded readiness retries and fails if the
+provider reports `deleting`, `deleted`, or `error`. A new Sandbox is deleted
+when initial layout verification fails. Provider failures are mapped to
+sanitized `DaytonaAdapterError`/`ProviderRequestError` values; only explicit
+not-found is considered missing.
 
-All provider exceptions funnel through `src/fleet_rlm/daytona/errors.py`. `map_provider_error()` wraps SDK exceptions into `DaytonaAdapterError` (explicit not-found) or `ProviderRequestError` (everything else), preserving `cause_type` and HTTP status. `classify_provider_error()` buckets failures into `auth`, `quota`, `network`, `timeout`, `provider_5xx`, `request_validation`, `mount_mismatch`, `interpreter`, or `unknown`; only network, timeout, and provider-5xx classes count as `is_safe_pre_creation_retry()`. `sanitize_provider_message()` strips API keys, bearer tokens, and private absolute paths with regex redaction, which is why broker, interpreter, and lease errors are safe to surface in closed public Turn messages.
+## Composition and startup recovery
 
-## Doctor diagnostics
+`build_daytona_composition()` creates one process-scoped `AsyncDaytona`,
+provider adapters, binding repository, Session manager, mounted Workspace
+gateway, Run preparation, lifecycle, and coordinator. It first checks database
+compatibility, then reconciles stale settling Runs by fencing their bound
+Sessions within a bounded startup budget. Readiness is published only after a
+complete `RuntimeInventory` is installed.
 
-`run_daytona_doctor()` in `src/fleet_rlm/daytona/diagnostics.py` backs `fleet doctor daytona`. It is opt-in and disposable: it never creates Fleet domain rows or Sandbox bindings, and every external call sits behind the injectable `DaytonaDoctorDependencies` protocol so unit tests stay credential-free. The production implementation reuses the canonical adapters (`build_daytona_client`, `LiveDaytonaPlatform`, `LiveDaytonaVolumeClient`).
+The post-readiness orphan sweep is intentionally deferred because its ephemeral
+Sandbox cold start must not delay application readiness. It scans bounded
+Artifact and Session Run roots, keeps committed Artifact references, active
+Run files, and completed result snapshots, and removes only stale candidates
+after the grace period. Empty fresh storage does not trigger an unnecessary
+provider mount.
 
-Steps run in fixed order and produce one `DaytonaDoctorStep` each: `settings`, `database`, `provider` (resolve the Volume), `rlm` (LLM readiness), `sandbox` (create one ephemeral labelled Sandbox), `interpreter` (execute code inside it), and `cleanup` (always-attempted deletion of the disposable Sandbox). Results return as `DaytonaDoctorResult` with a single `failure_category` derived from `classify_provider_error()`, so CLI output stays user-displayable without leaking credentials.
+Shutdown cancels the sweep, drains the cleanup supervisor, disposes provider
+resources and mounted gateway, closes the database, and clears the sync bridge
+only after Daytona SDK work is finished.
 
-Live credentialed proof beyond the doctor lives in `tests/live/backend/` and requires explicit `FLEET_LIVE=1`.
+## Opt-in Daytona doctor
 
-## Integration points
+`uv run fleet doctor daytona` is disposable diagnostics, not normal startup.
+The doctor does not create Fleet domain rows or Sandbox bindings. Its ordered
+steps are:
 
-- Composition pins the spec from settings once per process in `src/fleet_rlm/composition/daytona.py`.
-- Ephemeral I/O Sandboxes from the gateway go through the same provisioner; see [Volumes and workspace](systems--daytona-runtime--volumes-and-workspace).
-- Naming validation applies wherever a snapshot name enters the system, including doctor and session-manager paths.
+1. validate required settings and fixed Snapshot/Volume configuration;
+2. check database connectivity and Alembic compatibility;
+3. authenticate and resolve the configured Volume;
+4. probe the configured Root LM's pinned DSPy action contract;
+5. create and verify an ephemeral scoped Sandbox;
+6. execute the Snapshot/interpreter diagnostic and require
+   `fleet-doctor-ok`;
+7. delete the disposable Sandbox and close the provider client.
 
-## Entry points for modification
+Failures are mapped to bounded categories such as `auth`, `quota`,
+`network_timeout`, `provider_5xx`, `request_validation`, `mount_mismatch`,
+`rlm_provider`, `interpreter`, or `cleanup`. Output messages remain safe and
+do not include provider credentials, raw exceptions, or private paths. The
+doctor always attempts cleanup, including when the primary check fails.
 
-- Image contents or resources: `DaytonaSandboxSpec`, `build_snapshot_image()`, and `snapshot-requirements.txt`, then bump the `-v<int>` suffix and rebuild with `scripts/daytona_snapshot.py`.
-- Mount identity rules: `require_scoped_volume_subpath()` and `verify_sandbox_workspace_mount()`.
-- Retry and classification policy: `classify_provider_error()` and `is_safe_pre_creation_retry()` in `src/fleet_rlm/daytona/errors.py`.
-- Doctor steps: add a `DoctorStepName` and dependency method in `src/fleet_rlm/daytona/diagnostics.py`, keeping external work behind the protocol.
+## Provenance and failure matrix
 
-## Key source files
+| Condition | Action | Why |
+| --- | --- | --- |
+| Explicit Sandbox 404 | Treat binding as missing; create/rebind | Absence is the only provider condition that permits this path |
+| Stopped/paused/archived state | Start and re-fetch, then verify | Retain compute identity when it remains valid |
+| Snapshot mismatch | Replace Sandbox, preserve Volume/subpath | Provider compute is not trusted provenance |
+| Mount or Workspace label mismatch | Fail closed or replace unrecoverable binding | Prevent cross-Workspace access |
+| Auth/network/timeout/quota/5xx | Return typed failure; do not replace | These may affect every provider resource |
+| Layout conflict with a file | Fail closed | Never reinterpret an existing file as a directory |
+| Volume not ready or failed | Return Volume lifecycle failure | Do not create a Sandbox on unready storage |
+| Shutdown/delete exceeds bounded grace | Cancel/record cleanup failure | No untracked task may outlive composition ownership |
 
-| File | What to read first |
-| --- | --- |
-| `src/fleet_rlm/daytona/provisioning.py` | `SandboxProvisioner.verify_run_layout()`, layout helpers |
-| `src/fleet_rlm/snapshot_contract.py` | `validate_snapshot_name()` |
-| `scripts/daytona_snapshot.py` | Create/validate CLI flow |
-| `src/fleet_rlm/daytona/errors.py` | `map_provider_error()`, `sanitize_provider_message()` |
-| `src/fleet_rlm/daytona/diagnostics.py` | `run_daytona_doctor()` step sequence |
+## Source and test map
+
+| Concern | Full repository-root source path | Focused evidence |
+| --- | --- | --- |
+| Snapshot spec, image, exact dependencies, mount/layout verification | `src/fleet_rlm/daytona/provisioning.py` | `tests/unit/backend/daytona/test_sandbox_spec.py` |
+| Live Daytona client, Volume readiness, provider state/error boundary | `src/fleet_rlm/daytona/platform.py` and `src/fleet_rlm/daytona/errors.py` | `tests/unit/backend/test_sandbox_lifecycle.py` |
+| Runtime resource composition and startup recovery | `src/fleet_rlm/composition/daytona.py` | `tests/contracts/backend/test_daytona_import_boundary.py` |
+| Disposable doctor and failure categories | `src/fleet_rlm/daytona/diagnostics.py` | `tests/unit/backend/test_daytona_diagnostics.py`, `tests/unit/scripts/test_live_daytona_verify.py` |
+| Root Run environment and deferred cleanup inputs | `src/fleet_rlm/daytona/run_environment.py` and `src/fleet_rlm/daytona/workspace_gateway.py` | `tests/unit/backend/test_daytona_result_snapshot.py` |
+| Private deterministic composition | `src/fleet_rlm/composition/testing.py` | `tests/contracts/backend/test_workspace_turn_flow.py` |
+
+The fixed Snapshot and provider proof are Daytona contracts. The deterministic
+private composition uses no Snapshot, no provider client, and no doctor; it
+must remain explicit rather than documented as a production fallback.

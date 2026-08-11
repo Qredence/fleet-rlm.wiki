@@ -1,99 +1,131 @@
-# Coordination
+# Turn coordination
+Active contributors: Zachary BENSALEM
 
-`TurnCoordinator` in `src/fleet_rlm/chat/turn_coordinator.py` is the Turn use case: it owns public delivery ordering while domain modules own state and resources. It sequences begin, prepare, execute, settle, and close, and it emits the single terminal `RuntimeEvent` of every Run.
+`TurnCoordinator` owns the public lifecycle of a stream without owning the
+database commit or Artifact publication. It joins the lifecycle, preparation,
+runner, and cleanup modules and enforces the externally visible ordering.
 
-## Purpose
+Source of truth:
+`src/fleet_rlm/chat/turn_coordinator.py`.
+The post-preparation execution state machine is in
+`src/fleet_rlm/chat/run_execution.py`.
 
-The coordinator is the only component that both touches the live event stream and decides what the client sees at the end of a Turn. The runner (`RLMRunner` via the `TurnRunner` protocol) emits non-terminal typed events only; if a runner ever emits a terminal detail, the coordinator raises a hard error. Final receipts from the lifecycle (`CommittedTurnReceipt` or `FailedRunReceipt`) are translated by the private `_terminal()` helper into exactly one of `RunCompleted`, `RunCancelled`, `RunTimedOut`, or `RunFailed`.
+## Open and replay
 
-## Key abstractions
+`open(command)` first checks that detached cleanup capacity exists and creates
+one absolute deadline from the configured Turn timeout. It then calls
+`RunLifecycle.begin()` before returning an `OpenedTurnStream`.
 
-| Type | Role |
-| --- | --- |
-| `TurnCoordinator` | Orchestrates one Turn end to end; no durable state of its own |
-| `TurnRunner` (Protocol) | `stream(context) -> TurnEventStream`; implemented by `RLMRunner` |
-| `TurnEventStream` (Protocol) | Async iterator of non-terminal `RuntimeEvent` plus `outcome`, `aclose()`, `wait_owned()` |
-| `OpenedTurnStream` | Returned to routes after claim + preparation; `aclose()` shields settlement via `_shield_cleanup` |
-| `_ClaimHeartbeat` | Background task pair (task, lost-event) that maintains and watches the claim |
-| `CommittedTurnEventProjector` | Replay and live-suffix projection from `src/fleet_rlm/chat/committed_turn_events.py` |
+The begin result has two forms:
 
-## How it works
+- `CommittedRunReplay`: the idempotency key and acceptable input fingerprint
+  identify a completed Run. Preparation, heartbeat, and runner are bypassed.
+  `_replay()` records `run.started(delivery="replay")`, a replay status,
+  projects the committed Turn, and emits one `run.completed` terminal event.
+- `ClaimedRun`: the Run is new and must be prepared and executed. The
+  coordinator starts claim heartbeat supervision before preparation, so the
+  claim remains live while environment acquisition and capability preparation
+  are waiting.
+
+The route can emit a transient preparation prelude while `open()` is gated;
+the coordinator itself does not turn that prelude into a durable Runtime Event.
+Once an `OpenedTurnStream` exists, all subsequent evidence comes from the
+coordinator's execution generator.
+
+## Live stream ordering
 
 ```mermaid
 sequenceDiagram
-    participant R as Route
     participant C as TurnCoordinator
-    participant L as TurnLifecycle
-    participant P as TurnPreparation
-    participant RU as TurnRunner
-    participant CL as TurnCleanupSupervisor
+    participant H as claim heartbeat
+    participant P as RunPreparation
+    participant E as RunExecutionDriver
+    participant L as RunLifecycle
+    participant K as cleanup supervisor
 
-    R->>C: open(OpenTurnCommand)
-    C->>L: begin(BeginTurn) within deadline
-    alt ReplayTurn
-        C-->>R: replay stream (RunStarted replay -> projected parts -> RunCompleted replay)
-    else ExecuteTurn
-        C->>C: start claim heartbeat
-        C->>P: prepare() racing heartbeat loss
-        C->>RU: stream(prepared.execution)
-        loop each event
-            RU-->>C: non-terminal RuntimeEvent (raced vs heartbeat loss)
-            C-->>R: forwarded with optional trace_id
-        end
-        C->>L: finish() or settle()
-        C-->>R: artifact/usage/text suffix then one terminal event
-        C->>CL: submit detached cleanup (stream close, lease release, complete_settling)
-    end
+    C->>L: begin
+    C->>H: start
+    C->>P: prepare
+    P-->>C: PreparedRun
+    C->>E: stream
+    E-->>C: non-terminal Runtime Events
+    E->>L: finish or settle
+    L-->>E: receipt
+    E-->>C: committed suffix or failure
+    C-->>C: exactly one terminal event
+    C->>K: detached cleanup when needed
+    K-->>C: close stream, resources, heartbeat
 ```
 
-### Stream lifecycle
+The runner is forbidden from yielding a terminal detail. The driver records
+incoming sequence continuity, forwards non-terminal events, and then:
 
-1. `open()` first checks `TurnCleanupSupervisor` capacity, then computes a wall-clock deadline from `turn_timeout_seconds` (default 1800) and calls `TurnLifecycle.begin()` inside `asyncio.timeout_at`. A claim/create timeout becomes `TurnPreparationTimeoutError`, which the route turns into an ordinary HTTP error.
-2. A `ReplayTurn` short-circuits: the coordinator replays `RunStarted(delivery="replay")`, a `Status("replay", ...)` marker, every projected part, and `RunCompleted(delivery="replay")` with the stored checkpoint version.
-3. An `ExecuteTurn` gets a heartbeat before preparation starts. Preparation races heartbeat loss with `asyncio.wait(FIRST_COMPLETED)`; a lost claim cancels preparation, submits claim-loss cleanup, and raises `TurnLifecycleUnavailableError`.
-4. `_execute_traced()` iterates the runner stream. Each `anext` is raced against heartbeat loss. Runner events pass through `_with_trace_id`, which attaches the MLflow trace id only to `RunStarted`/`RunCompleted` details when tracing policy allows it.
-5. After the stream ends, `stream.outcome` decides the settlement path. Timeout or cancelled outcomes go through `lifecycle.settle()`; success, failure, and unknown outcomes go through `lifecycle.finish()` in a shielded finalization task raced against heartbeat loss and the remaining execution deadline.
-6. On a `CommittedTurnReceipt`, the projector's `live_suffix` mode re-emits only `ArtifactPart`, `UsagePart`, `StructuredResultPart`, and `TextPart` before the terminal event, so the client sees `artifact.created*` then exactly one `run.completed`.
+1. settles a timeout or cancellation directly;
+2. waits for `RunLifecycle.finish()` for a completed outcome; or
+3. records a safe failure if execution raises.
 
-### Failure and cancellation paths
+For a committed live Run, `CommittedTurnEventProjector` emits only the durable
+suffix not already represented by live evidence. The coordinator then emits
+exactly one `run.completed`. A failure produces one of `run.failed`,
+`run.cancelled`, or `run.timed_out`, and never a second terminal event.
 
-- Preparation cancellation, timeout, or generic failure: the coordinator stops the heartbeat and settles the claim itself with `lifecycle.finish(start, TurnFailure(...))` inside `_shield_cleanup`, which completes owned side effects even through repeated caller cancellation.
-- Client disconnect (`GeneratorExit`/`CancelledError`) mid-stream: settle as `cancelled`, hand cleanup to the supervisor, and re-raise.
-- Mid-stream exception: settle via `_finish_with_trace()` with code `execution_failed` and yield the terminal; if even settlement fails, fall back to `RunFailed(code="unavailable", message="Turn failed")`.
+## Heartbeats and claim loss
 
-### Terminal event sanitization
+The heartbeat task uses the lifecycle's `heartbeat_seconds` interval and a
+stale window of at least three intervals. It retries transient persistence
+failures until an authority deadline. A successful heartbeat advances the
+deadline; a lifecycle/state error or exhausted retry window revokes the in
+memory `RunAuthority` and sets the loss event.
 
-`_terminal()` maps receipts to public messages without leaking internals. Only these messages survive: `"Turn could not be prepared"` (`preparation_failed`), `"Turn could not be committed"` (`commit_failed`), `"Turn output is too large"`, `"Turn output is invalid"`, and the default `"Turn failed"`. Everything else is folded into `execution_failed` with `"Turn failed"`.
+The loss waiter covers both preparation and execution:
 
-## Heartbeat and claim loss
+- During preparation, the preparation task is cancelled, a bounded detached
+  cleanup revokes the claim, optionally fences the Session's provider work,
+  completes settlement, and stops the heartbeat.
+- During execution, pending event delivery is cancelled, the provider stream
+  is closed, and cleanup is handed off. The driver emits a safe unavailable
+  failure without exposing provider details.
+- During finalization, claim loss wins unless the finalization task has already
+  completed. Cleanup revokes the claim and prevents stale commit; a racing
+  successful commit wins and makes revocation a benign no-op.
 
-`_start_heartbeat()` refreshes the durable claim through `lifecycle.heartbeat()` every `heartbeat_seconds`, with a stale window of `max(3 * interval, stale_after_seconds)`.
+After a committed Run, a heartbeat seeing `RunAlreadyCompletedError` stops
+without marking the stream failed. This is the explicit commit-wins rule.
 
-- A `TurnLifecycleUnavailableError` or `TurnStateError` from heartbeat immediately revokes `RunAuthority` (`src/fleet_rlm/chat/run_authority.py`) and sets the lost event.
-- Transient persistence errors retry with backoff inside the stale window; expiry revokes authority.
-- On claim loss the coordinator yields `RunFailed(code="unavailable", message="Turn failed")`, submits a detached cleanup job that calls `lifecycle.revoke_claim()` (failure code `stale_claim`), invokes the optional `claim_loss_fence(session_id)`, releases resources, and calls `complete_settling()`.
+## Cleanup ownership
 
-Heartbeats stop in a `finally` block, so they never outlive the stream.
+`RunCleanupSupervisor` is a bounded process-owned inventory of detached jobs.
+`open()` refuses new work when capacity is unavailable. A detached job retains
+strong ownership until it has:
 
-## Cleanup
+1. revoked the claim when required;
+2. fenced provider work when claim authority was lost;
+3. closed the provider stream and waited for its owned worker;
+4. awaited in-flight finalization;
+5. closed `PreparedRun` resources; and
+6. released the durable settling claim.
 
-All non-cancellable work after terminal delivery goes to `TurnCleanupSupervisor` (`src/fleet_rlm/chat/turn_cleanup.py`), a bounded (default 8 jobs) detached owner that keeps strong references until cleanup really finishes. `_submit_cleanup()` closes the runner stream, awaits `wait_owned()`, shields any in-flight finalization, closes prepared resources (interpreter lease release, staged attachment removal), and only then calls `complete_settling()` so the retained claim is released after owned cleanup has completed. Coordination itself always closes `PreparedTurn` resources if cleanup was not handed off.
+Cleanup is idempotent at each boundary. `PreparedRun.aclose()` itself is
+idempotent and closes capabilities before the environment release. Supervisor
+shutdown stops accepting new work and drains for a bounded interval.
 
-## Integration points
+## State ownership
 
-- Inbound: `src/fleet_rlm/api/routes/turns.py` calls `open()` and streams the `OpenedTurnStream` through `src/fleet_rlm/api/sse.py`.
-- Tracing: `turn_trace`, `turn_phase_span`, and `annotate_trace_io` from `src/fleet_rlm/observability/turn_tracing.py` wrap prepare, settlement, and cleanup; a cancelled or failed stream annotates the root span but never alters control flow.
-- Lifecycle: every durable transition is delegated; the coordinator never calls `transition_claim` directly.
+| State | Coordinator behavior | Durable owner |
+| --- | --- | --- |
+| Runtime Event sequence | Records and orders live/replay evidence | None; replay is rebuilt from committed parts |
+| Heartbeat task and `RunAuthority` | Starts, observes, revokes, and stops | Run repository heartbeat and claim state |
+| Provider stream and interpreter lease | Hands off or closes during cleanup | Daytona lease/composition |
+| Completed Turn | Projects suffix before terminal | `RunLifecycle.finish()` and Run state store |
+| Detached cleanup | Owns task lifetime and bounded capacity | Process memory only |
 
-## Entry points for modification
+## Focused tests
 
-- Change event ordering or terminal mapping: `_execute_traced()` and `_terminal()` in `src/fleet_rlm/chat/turn_coordinator.py`.
-- Change heartbeat cadence: `heartbeat_seconds`/`stale_after_seconds` on `TurnLifecycleService` construction.
-- Change cleanup bounds: `TurnCleanupSupervisor(max_jobs=...)` in `src/fleet_rlm/chat/turn_cleanup.py`.
-
-## Related pages
-
-- [Turn pipeline](systems--turn-pipeline), package overview and claim state machine
-- [Lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit), what `finish()` and `settle()` do
-- [Preparation](systems--turn-pipeline--preparation), how `PreparedTurn` is built
-- [Idempotency and cancellation](features--idempotency-cancellation), operator-facing semantics
+| Behavior | Test path |
+| --- | --- |
+| Replay bypasses preparation and runner | `tests/unit/backend/test_turn_coordinator_replay.py` |
+| Preparation heartbeat loss and retry | `tests/unit/backend/test_turn_claim_heartbeat.py` |
+| Claim-loss fencing and commit races | `tests/unit/backend/test_turn_claim_heartbeat.py` |
+| Bounded detached cleanup | `tests/unit/backend/test_turn_cleanup.py` |
+| Cancellation during commit and stream close | `tests/unit/backend/test_turn_coordinator_cancellation.py` |
+| Live suffix before terminal | `tests/unit/backend/test_turn_coordinator_commit.py` |

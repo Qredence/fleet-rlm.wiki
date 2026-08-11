@@ -1,42 +1,113 @@
-# Skill disclosure
+# Skill progressive disclosure
+Active contributors: Zachary BENSALEM
 
-Fleet-RLM ships five bundled Skills that teach the RLM how to work in this environment. Skills are revealed progressively: a bounded card at startup, the full body only when loaded, and resources only on demand. Operators can also pin exact Skill versions to control what a Turn may use.
+Skills let a Turn opt into bounded, versioned workflows without putting every
+instruction and resource body into the initial prompt. Fleet exposes Cards
+first, loads exact Skills only when authorized and relevant, and reads
+individual resources on demand.
 
-## Bundled Skills
+## Discovery and selection
 
-The catalog is static and in-memory, installed by `create_app()` from `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/bundled/`:
+Start with `GET /api/skills`. Cards contain:
 
-| Skill | Version | Purpose |
-| --- | --- | --- |
-| `dspy-rlm` | 1.0.0 | Defines `dspy.RLM` as the Recursive LM / REPL loop (never RAG or `dspy.Retrieve`) |
-| `long-context` | 2.0.0 | Working within long contexts and the history byte budget |
-| `workspace-files` | 1.0.0 | Using Session Workspace files and Workspace Memory |
-| `data-analysis` | 1.0.0 | Data analysis workflow; the only Skill with a custom DSPy Signature |
-| `report-builder` | 1.0.0 | Writing long reports to files and submitting short summaries |
+```text
+id, name, description, scope, version, trust, affordances,
+resources_available
+```
 
-## Progressive disclosure
+The endpoint and optional ranking query never return instructions, Markdown,
+resource bodies, arbitrary Tools, or hidden capability fields. The current
+catalog contains five system-trusted bundles:
+`data-analysis@1.0.0`, `dspy-rlm@1.0.0`, `long-context@2.0.0`,
+`report-builder@1.1.0`, and `workspace-files@1.1.0`.
 
-The disclosure ladder has three rungs:
+For deterministic behavior, include exact
+`skill_selections` in the Turn request:
 
-1. **Skill Cards.** At startup the backend hands the RLM bounded cards: identity, version, and summary only. `GET /api/skills` returns the same card list to clients.
-2. **Full body.** The RLM loads a Skill body with the host tool `load_skill` (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/tools.py`).
-3. **Resources.** Bundled resource files arrive only through the host tool `read_skill_resource`.
+```json
+{
+  "skill_selections": [
+    {
+      "id": "card-uuid",
+      "expected_version": "1.1.0"
+    }
+  ]
+}
+```
 
-Resolution and version matching live in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/skills/resolver.py`.
+At most four unique selections are accepted. The resolver verifies both UUID
+and version, preserves order, and restricts the Turn to the selected Cards.
+Unknown, duplicate, over-limit, or version-mismatched selections produce a
+closed `Invalid Skill selection` failure without reflecting private input.
+With no selections, the full bounded Card set is visible and the model may
+load relevant Skills progressively.
 
-## Selection modes
+## Loading and resources
 
-- **No selection.** The RLM decides on its own and may load up to four Skills per Turn.
-- **Pinned selection.** The operator picks exact name-plus-version pairs (TUI `/skills` and `/skill`). Those versions preload before the Turn starts and the Turn is restricted to them; the RLM cannot load anything outside the selection.
+`load_skill` is a Run-bound Tool. It requires an authorized ID and optional
+exact expected version, admits no more than four loaded Skills, and returns
+the Skill Markdown plus declared resource metadata. It emits activation and
+loaded evidence with only identity, version, trust, and affordances.
 
-## Rules and limits
+`read_skill_resource` requires that the Skill has already loaded and that the
+path is explicitly declared. It returns one UTF-8 body and its media type.
+Resources are also best-effort installed into Session Workspace at
+`skills/<name>/<resource-path>` when Workspace capability is available.
+Installation is idempotent: known successful paths are retained across
+partial failures, later calls retry missing paths, and loading is never
+undone. The direct resource Tool is always the fallback.
 
-- At most one selected Skill may supply a custom validated DSPy Signature. Today that is `data-analysis`; its Signature shapes the RLM call for the Turn.
-- Skill markdown cannot register host tools. A Skill is instructions and resources only; every executable capability comes from the host tool surface.
-- All five Skills are version-pinned packages owned by the host. There is no user-installed Skill path.
+Use the model-facing pattern:
 
-## Related pages
+1. inspect Card description and affordances;
+2. load only a relevant Skill;
+3. read a resource only when its path is relevant;
+4. use host Tools separately from Skill guidance; and
+5. keep temporary files in Session Workspace and publish final outputs as
+   Artifacts.
 
-- [Skill system internals](systems--skills)
-- [Workspace files and memory](features--workspace-files-memory)
-- [Glossary](overview--glossary)
+## Manifest and host boundaries
+
+`SKILL.md` is parsed as a strict manifest. It validates safe names and
+versions, bounded descriptions, compatibility, allowlisted affordances,
+allowed-tool guidance, relative resource paths, declared bodies, and no
+undeclared files. Manifest text supplies discovery and workflow content; it
+does not own executable Signature bindings.
+
+Only the host may bind a custom `dspy.Signature`. The binding must require
+`request`, `session_context`, `skill_cards`, `attachments`, and a required
+string `answer` output. A custom Signature can add JSON-compatible output
+fields; `data-analysis` adds `findings`, `metrics`, and `anomalies`. Fleet
+recomposes operating instructions around the selected output schema, recursion
+availability, interpreter contract, bounded Tools, and exactly one typed
+submission. Selecting two custom-Signature Skills is rejected.
+
+## User-facing examples
+
+**Analyze a supplied dataset.** Upload an Attachment, select
+`data-analysis@1.0.0`, and ask for verified metrics. The Skill's custom
+Signature preserves structured findings while the Attachment remains
+immutable.
+
+**Work with a large document.** Select or load `long-context@2.0.0`, then read
+its declared chunking resources only if the request needs them. Do not expose
+the whole Skill body in the initial request.
+
+**Build a durable report.** Load `report-builder@1.1.0`, draft in Session
+Workspace, read back the exact file, and publish an Artifact Candidate only
+when the report is complete.
+
+## Source map
+
+| Responsibility | Source |
+| --- | --- |
+| Manifest parsing | `src/fleet_rlm/skills/manifest.py` |
+| Catalog and stable Cards | `src/fleet_rlm/skills/catalog.py` and `src/fleet_rlm/skills/models.py` |
+| Progressive Tools and Workspace installation | `src/fleet_rlm/skills/tools.py` |
+| Exact selection and custom Signature binding | `src/fleet_rlm/skills/resolver.py` and `src/fleet_rlm/skills/signatures.py` |
+| Discovery route and Turn request schema | `src/fleet_rlm/api/routes/skills.py` and `src/fleet_rlm/api/schemas.py` |
+| Catalog/manifest behavior | `tests/unit/backend/test_skill_manifest.py` and `tests/unit/backend/test_skill_catalog.py` |
+| Selection/Signature behavior | `tests/unit/backend/test_skill_resolver.py`, `tests/unit/backend/test_skill_signatures.py`, and `tests/contracts/backend/test_turn_skill_selections_api.py` |
+
+See [Skills system](systems--skills), [Skills and profiles](primitives--skills-and-profiles),
+and [Attachments](features--attachments).

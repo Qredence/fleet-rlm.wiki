@@ -1,33 +1,61 @@
 # Runs and claims
+Active contributors: Zachary BENSALEM
 
-A Run is one execution authority for a Turn: it owns the sandbox work, the streamed evidence, and the right to commit. A durable Claim state machine keeps that authority exclusive, recoverable after crashes, and cancellable from the API.
+## Purpose
 
-## Run
+A **Run** is one execution attempt for a Turn. Its claim is the fencing
+authority that prevents duplicate workers from committing the same Turn. Run
+state covers preparation, execution, cancellation, settlement, and cleanup;
+it is not conversation history.
 
-`RunRow` (table `fleet_runs`) in `src/fleet_rlm/persistence/models.py` is the durable record. It binds a Session, an idempotency key, the SHA-256 `input_fingerprint` of the exact [TurnInput](primitives--sessions-and-turns), the base and commit checkpoint versions, claim ownership fields (`claim_owner`, `claim_heartbeat_at`), and terminal metadata (`failure_code`, a sanitized public message, and `terminal_intent`). Database constraints do real work here: a partial unique index allows at most one live idempotency key per Session, another guarantees at most one running or settling Run per Session, and a check constraint enforces the shape of each status (for example, `completed` carries a commit checkpoint and no claim owner).
+## Key abstractions
 
-## Claim state machine
+| Abstraction | Responsibility |
+| --- | --- |
+| `RunClaim` | Binds Session, `TurnAccess`, canonical `TurnInput`, idempotency key, and proposed Run identity. |
+| `ClaimedRun` | Run-scoped execution lease with bounded history, checkpoint, cancellation probe, and claim authority. |
+| `ClaimState` / `ClaimCommand` | Closed pure state machine for running, settling, terminal failure, heartbeat, and completion decisions. |
+| `RunLifecycleService` | Coordinates claim begin, candidate validation, commit, failure settlement, cancellation, and cleanup handoff. |
+| `CommittedRunReplay` | Idempotent replay of an already committed Run without re-executing the model. |
 
-The pure transition policy lives in `decide_claim_transition` in `src/fleet_rlm/chat/turn_claim.py`. Statuses are `running`, `settling`, `completed`, `failed`, `cancelled`, and `timeout`; the last three are terminal. Commands are `FailClaim`, `BeginSettlement`, `RevokeClaim`, `CompleteSettlement`, and `HeartbeatClaim`. The policy performs no I/O; the in-memory and SQL stores (SQLite and Postgres) share one `transition_claim` operation, and `TurnLifecycleService` translates execution outcomes into commands.
+## Invariants
 
-```mermaid
-stateDiagram-v2
-    [*] --> running : BeginTurn / ExecuteTurn
-    running --> settling : BeginSettlement (records terminal intent)
-    running --> failed : FailClaim
-    running --> cancelled : FailClaim
-    running --> timeout : FailClaim
-    settling --> settling : heartbeat / repeated settlement
-    settling --> failed : CompleteSettlement applies recorded intent
-    settling --> cancelled : CompleteSettlement applies recorded intent
-    settling --> timeout : CompleteSettlement applies recorded intent
-    completed --> completed : terminal
-```
+- A claim is scoped to the deterministic User and Workspace and a specific
+  Session; ownership failures are not alternate identities.
+- The canonical Turn input fingerprint binds an idempotency key to the exact
+  ordered request. A matching committed claim replays; a conflicting active or
+  completed claim does not execute again.
+- Only `running` or `settling` claims accept heartbeats. A completed Run cannot
+  be failed, settled, or revoked.
+- Settlement is two-phase when cleanup must retain ownership: the claim first
+  becomes `settling`, then reaches its terminal failure state after cleanup.
+  Cancellation and timeout are terminal outcomes, not successful answers.
+- `RunLifecycle.finish()` validates the successful outcome, promotes private
+  Artifact Candidates, and atomically commits the Turn and checkpoint. Any
+  commit failure records a closed public failure and publishes no Artifact
+  identity.
+- The interpreter lease and provider resources remain owned through
+  finalization; `TurnCoordinator` releases them only during final cleanup.
+  Optional result snapshots and post-commit memory promotion never become the
+  replay source.
 
-The settlement band is the key design point. `BeginSettlement` from `running` stores the terminal intent (for example `cancelled` or `timeout` derived from a client cancellation or wall-clock bound) without finalizing; `CompleteSettlement` later applies that recorded intent exactly once. A `RevokeClaim` used after a host crash treats a running claim as `stale_claim`: it moves through settling and completes to `failed` with code `stale_claim`, so a restarted process can wipe out an orphaned execution. Heartbeats are accepted only in `running` and `settling`, which keeps liveness checks honest. A committed Run is immutable: `FailClaim`, `BeginSettlement`, and `RevokeClaim` on `completed` all raise `InvalidClaimTransitionError`.
+## Related pages
 
-## Authority, receipts, and cancellation
+- [Domain primitives](primitives)
+- [Sessions and Turns](primitives--sessions-and-turns)
+- [Artifacts and Attachments](primitives--artifacts-and-attachments)
+- [Turn pipeline](systems--turn-pipeline)
+- [Lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit)
+- [Turn execution](features--turn-execution)
+- [Idempotency and cancellation](features--idempotency-cancellation)
 
-`RunAuthority` in `src/fleet_rlm/chat/run_authority.py` is the in-process gate: commit and Host-Mediated Tool effects check it, and losing the durable claim revokes it immediately so the stale worker cannot publish anything after the fact. Successful settlement produces a committed receipt and failure settlement produces a failure receipt; clients observe outcomes through SSE terminal frames. Operators cancel a live Turn with `PUT /api/runs/{run_id}/cancellation`, which feeds `cancel_requested_at` and drives the settlement path above.
+## Key source files
 
-Idempotent replay is fingerprint-bound: resubmitting the same key with the same input fingerprint replays the stored outcome instead of executing again. See the [Turn pipeline](systems--turn-pipeline) for execution internals and [Persistence](systems--persistence) for the shared store transition.
+| Source | Role |
+| --- | --- |
+| `src/fleet_rlm/chat/run_lifecycle.py` | Public lifecycle facade, claim ownership, settlement, Artifact promotion, and Turn Commit boundary. |
+| `src/fleet_rlm/chat/run_claim.py` | Pure claim transition policy and closed command/status vocabulary. |
+| `src/fleet_rlm/chat/turn_coordinator.py` | Stream orchestration, replay, terminal ordering, heartbeat coordination, and cleanup. |
+| `src/fleet_rlm/chat/run_preparation.py` | Ordered preparation and rollback before execution. |
+| `src/fleet_rlm/persistence/repositories/turns.py` | SQL-backed Run state facade applying atomic claim and final-state operations. |
+| `tests/unit/backend/chat/test_run_execution.py` | Run execution, failure, and settlement behavior coverage. |

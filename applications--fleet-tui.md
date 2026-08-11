@@ -1,90 +1,121 @@
 # Fleet TUI
+Active contributors: Zachary BENSALEM
 
-Fleet TUI (`@qredence/fleet-tui`, private) is the maintained terminal client for fleet-rlm: a TypeScript ESM Node application under `tools/fleet-tui/` built on `@earendil-works/pi-tui` 0.82.0. It owns no model, provider key, or Sandbox; it consumes the HTTP and SSE contract of the [backend service](applications--backend-service) and renders a monochrome operator timeline in native terminal scrollback, with no mouse capture and no transcript viewport.
+Fleet TUI is the maintained Node 22+ operator client for Fleet RLM. It is a
+standalone pi-tui process under
+`tools/fleet-tui/`. It
+connects to the Python service over HTTP and the AI SDK UI v1 SSE stream; it
+does not run a model, hold provider credentials, or own Daytona resources.
 
-## Purpose
+See the [application map](applications), [system
+architecture](overview--architecture), and [native streaming
+feature](features--native-streaming).
 
-The client connects to a running Fleet API (default `http://127.0.0.1:8000`, overridable with `--api-url` or `FLEET_API_URL`), creates or resumes a Session, submits Turn prompts, streams the resulting chunks over SSE, and projects them into a store-rendered timeline. The same store also renders durable history reloaded on resume, so a live Turn and a replayed Turn look identical.
+## Startup and application lifecycle
 
-## Directory layout
+The executable entry point in
+`tools/fleet-tui/src/cli.ts`
+performs two distinct jobs:
 
-| Path | Role |
-| --- | --- |
-| `tools/fleet-tui/src/cli.ts` | Executable entry point, TTY checks, session create/resume |
-| `tools/fleet-tui/src/cli-core.ts` | `parseArgs`, `createFleetClient`, artifact download with integrity checks |
-| `tools/fleet-tui/src/fleet-api-client.ts` | `FleetApiClient` REST and SSE transport, `FleetApiError` |
-| `tools/fleet-tui/src/fleet-turn-stream.ts` | `streamFleetTurn` strict-ordering stream generator |
-| `tools/fleet-tui/src/sse.ts` | `parseSSE` frame splitter, `parseUIChunk` type guard |
-| `tools/fleet-tui/src/generated/openapi.ts` | Generated contract types (`make api-sync`); never hand-edited |
-| `tools/fleet-tui/src/tui/` | Store, projection, runner, screen, renderer, commands, theme |
-| `tools/fleet-tui/src/tests/`, `tools/fleet-tui/src/tui/tests/` | 18 Vitest suites beside their source level |
+1. It handles the `artifact <uuid> --output <path>` batch path before requiring
+   an interactive terminal.
+2. It creates a `FleetApiClient`, creates or fetches a Session, projects
+   committed Turns when resuming, prints the Session ID, and starts the
+   pi-tui application.
 
-## Key abstractions
+`createFleetTui()` constructs one renderer-independent
+`ConversationStore`, a `RunController`, pi-tui `Editor`, `FleetScreen`, and
+autocomplete provider. It hydrates the store before the screen is attached,
+then focuses the editor when `start()` calls `TuiMainScreen.start()`.
 
-| Abstraction | File | Responsibility |
-| --- | --- | --- |
-| `FleetApiClient` | `tools/fleet-tui/src/fleet-api-client.ts` | Typed REST calls plus SSE turn stream open; validates the `x-vercel-ai-ui-message-stream: v1` header |
-| `FleetApiError` | `tools/fleet-tui/src/fleet-api-client.ts` | Error with `status`, `correlationId` (from `x-request-id`), and `code`; status 0 means unreachable API |
-| `streamFleetTurn` | `tools/fleet-tui/src/fleet-turn-stream.ts` | Async generator that enforces stream lifecycle invariants |
-| `ConversationStore` | `tools/fleet-tui/src/tui/store.ts` | Renderer-independent source of truth; all state changes go through `dispatch` and the pure `reduce` |
-| `LiveTurnProjector` | `tools/fleet-tui/src/tui/projection.ts` | Converts live chunks into store events; `projectDurableTurns` does the same for durable history |
-| `RunController` | `tools/fleet-tui/src/tui/runner.ts` | Owns the in-flight Turn: submit, stream loop, cancel, error policy |
-| `FleetTuiApplication` | `tools/fleet-tui/src/tui/application.ts` | Wires pi-tui `TUI`, `Editor`, keybindings, screen, and the run controller |
-| `FleetScreen` | `tools/fleet-tui/src/tui/screen.ts` | Layout: transcript, activity loader, editor, footer |
+During startup, the application:
 
-## How it works
+- installs Fleet keybindings and slash-command autocomplete;
+- subscribes to store changes so submit state, terminal progress, and redraws
+  follow the reducer state;
+- starts pi-tui and queries the terminal color scheme unless disabled for a
+  test terminal;
+- handles suspend, interrupt, clear-or-exit, and empty-editor exit input.
 
-The entry point `run()` in `tools/fleet-tui/src/cli.ts` first tries a one-shot artifact download (`artifact <uuid> --output <path>`), then requires interactive stdin and stdout TTYs. It creates or resumes a Session, projects durable turns with `projectDurableTurns`, prints the session id, and starts the pi-tui application.
+During shutdown, `stop()` first requests cancellation and waits up to one
+second when a Run is active. It then unsubscribes, disposes the activity
+loader, clears terminal progress, stops pi-tui, drains pending input, and
+resolves the application promise. A second stop request shares the same
+in-flight promise.
 
-```mermaid
-flowchart LR
-    cli["cli.ts run()"] --> client["FleetApiClient"]
-    cli --> app["createFleetTui (application.ts)"]
-    app --> store["ConversationStore"]
-    app --> runner["RunController"]
-    runner --> stream["streamFleetTurn"]
-    stream --> sse["parseSSE / parseUIChunk"]
-    sse --> client
-    stream --> proj["LiveTurnProjector"]
-    proj --> store
-    store --> screen["FleetScreen / TranscriptComponent"]
-    screen --> renderer["message-renderer.ts + theme.ts"]
+## One Turn through the client
+
+```text
+editor submit
+  -> parseInput
+  -> RunController.start
+  -> ConversationStore: user/submit
+  -> FleetApiClient.streamTurn
+  -> parseSSE + parseUIChunk
+  -> StreamLifecycle.accept
+  -> LiveTurnProjector.push
+  -> ConversationStore.dispatch
+  -> FleetScreen / TranscriptComponent render
 ```
 
-Every state mutation flows through `store.dispatch`; subscribers repaint the screen. During a Turn, `RunController` feeds each validated chunk into `LiveTurnProjector.push()`, which returns store events that are dispatched in order.
+The controller passes a stable idempotency key to the API, forwards up to four
+pending Skill selections, records the Run ID from the response header as an
+early cancellation fallback, and replaces it with the authoritative
+`start.messageId` when that chunk arrives. Each validated chunk becomes one or
+more store events. Live and durable replay use the same `Message` union and
+the same terminal renderers.
 
-## Integration points
+The backend owns the durable Turn and commit boundary. If the client receives
+an interrupted stream after headers opened, it marks the local Run
+`interrupted` and tells the operator to reload committed history with
+`/resume`; it does not replay the prompt automatically. A pre-stream failure
+restores the editor draft and reports the API error with its correlation ID
+when available.
 
-- Backend HTTP/SSE contract: [sse-pipeline.md](applications--fleet-tui--sse-pipeline) and [../../api/sse-stream.md](api--sse-stream).
-- Generated types come from the root OpenAPI document via `make api-sync`; regenerate rather than editing `tools/fleet-tui/src/generated/openapi.ts`.
-- Runtime requirements: Node 22.19.0 or newer and pnpm. Scripts: `pnpm start` (tsx), `pnpm test`, `pnpm typecheck`, `pnpm lint`, plus the composite `make tui-check` lane.
+## Operator timeline
 
-## Entry points for modification
+The screen is a monochrome-friendly, white-and-gray execution timeline. It
+keeps messages chronologically complete, statically expanded, and suitable for
+native terminal scrollback. It does not capture the mouse, clip old messages,
+or maintain an internal transcript viewport.
 
-- New slash command: register in `tools/fleet-tui/src/tui/commands.ts`, add overlay support in `command-presenter.ts` if interactive. See [commands.md](applications--fleet-tui--commands).
-- New chunk variant: extend the backend contract, rerun `make api-sync`, then update `sse.ts` guards, `projection.ts`, and `message-renderer.ts`.
-- New evidence rendering: extend `renderMessage` in `tools/fleet-tui/src/tui/message-renderer.ts` and the `Message` type in `store.ts`. See [rendering.md](applications--fleet-tui--rendering).
+The timeline can show:
 
-## Pages
+- user, assistant, and system Markdown;
+- live reasoning, RLM code, and interpreter output;
+- Tool input/output and pending, running, success, or error status;
+- Skill activation/loading, Attachments, warnings, structured Results,
+  Artifacts, usage, and errors;
+- an activity loader for preparation, RLM steps, Tool execution, replay, and
+  cancellation;
+- a footer with observed token counts, execution metrics, outcome, and replay
+  state.
 
-- [SSE pipeline](applications--fleet-tui--sse-pipeline), transport, frame parsing, stream invariants
-- [Rendering](applications--fleet-tui--rendering), store, projection, screen, transcript, theme
-- [Commands](applications--fleet-tui--commands), slash commands, presenters, autocomplete, artifact download
+Provider telemetry is evidence, not an estimate: absent input or output
+tokens render as `—`. Terminal-bound text is sanitized before rendering, and
+Tool/structured values are redacted for credential-like keys.
+
+## Source ownership
+
+| Concern | Full repository-root source path |
+| --- | --- |
+| CLI parsing, Session bootstrap, and Artifact batch path | `tools/fleet-tui/src/cli.ts`, `tools/fleet-tui/src/cli-core.ts` |
+| HTTP API client and typed API aliases | `tools/fleet-tui/src/fleet-api-client.ts` |
+| Stream opening, retry, and lifecycle grammar | `tools/fleet-tui/src/fleet-turn-stream.ts` |
+| SSE framing and UI chunk validation | `tools/fleet-tui/src/sse.ts` |
+| pi-tui lifecycle and input routing | `tools/fleet-tui/src/tui/application.ts` |
+| Run cancellation and projection dispatch | `tools/fleet-tui/src/tui/runner.ts` |
+| State and pure reducer | `tools/fleet-tui/src/tui/store.ts` |
+| Live/reload projection | `tools/fleet-tui/src/tui/projection.ts` |
+| Timeline, activity, and footer | `tools/fleet-tui/src/tui/screen.ts`, `tools/fleet-tui/src/tui/transcript.ts` |
+| Message renderers and command overlays | `tools/fleet-tui/src/tui/message-renderer.ts`, `tools/fleet-tui/src/tui/command-presenter.ts` |
+| Slash commands and policy editing | `tools/fleet-tui/src/tui/commands.ts` |
 
 ## Related pages
 
-- [Architecture](overview--architecture)
-- [Getting started](overview--getting-started)
-- [Backend service](applications--backend-service)
-- [Turn execution](features--turn-execution)
-- [SSE stream contract](api--sse-stream)
-
-## Key source files
-
-| File | Notes |
-| --- | --- |
-| `tools/fleet-tui/src/cli.ts` | Entry point and TTY guard |
-| `tools/fleet-tui/src/tui/application.ts` | Pi-tui wiring and keybinding handlers |
-| `tools/fleet-tui/src/tui/store.ts` | State types and reducer |
-| `tools/fleet-tui/package.json` | Dependencies; pi-tui 0.82.0 only |
-| `tools/fleet-tui/AGENTS.md` | Ownership and validation rules |
+- [SSE pipeline](applications--fleet-tui--sse-pipeline)
+- [Rendering and state projection](applications--fleet-tui--rendering)
+- [Commands and operator controls](applications--fleet-tui--commands)
+- [API SSE contract](api--sse-stream)
+- [Skills](systems--skills)
+- [Artifacts](systems--artifacts)

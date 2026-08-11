@@ -1,85 +1,119 @@
-# Architecture
+# System architecture
 
-Fleet RLM is one repository with two deployable pieces: a Python FastAPI backend (`src/fleet_rlm/`) and a TypeScript terminal client (`tools/fleet-tui/`). The backend owns all models, provider keys, Sandboxes, and durable state; the terminal owns only presentation and consumes the HTTP/SSE contract.
+Fleet RLM separates HTTP translation, Turn coordination, native DSPy
+execution, Daytona resources, durable persistence, and terminal rendering.
+The separation keeps live evidence, durable replay, and provider state on
+different contracts.
 
-## Turn flow
-
-Every execution is a Turn on a Session. One Turn flows through preparation, native RLM execution, event projection, and atomic settlement:
-
-```mermaid
-sequenceDiagram
-    participant Client as pi-tui client
-    participant API as FastAPI routes (api/)
-    participant Coord as TurnCoordinator (chat/)
-    participant Prep as DefaultTurnPreparer (chat/)
-    participant RLM as RLMRunner (rlm/)
-    participant Life as TurnLifecycle (chat/)
-    participant DB as persistence/
-
-    Client->>API: POST /api/sessions/{id}/turns + Idempotency-Key
-    API->>Coord: open turn stream (SSE)
-    Coord->>Life: begin(), replay or atomic Run claim
-    Life-->>Coord: claimed Run
-    Coord->>Prep: prepare(): context, tools, environment
-    Prep-->>Coord: PreparedTurn (RLMExecutionSpec)
-    Coord->>RLM: execute one fresh native dspy.RLM
-    RLM-->>Client: RuntimeEvents projected as SSE chunks
-    RLM-->>Coord: RLMOutcome (no terminal event)
-    Coord->>Life: finish()
-    Life->>DB: validate result, promote Artifacts (Daytona), atomic commit
-    Coord-->>Client: artifact.created* then exactly one run.completed
-    Coord->>Coord: cleanup, release Interpreter Lease
-```
-
-Preparation failures are ordinary HTTP errors. Failures after SSE headers emit exactly one sanitized terminal event. A failed commit advances no Session history and publishes no Artifact. The detailed contract lives in `docs/architecture.md`.
-
-## Component ownership
+## Component map
 
 ```mermaid
 graph LR
-    subgraph Client process
-        TUI[tools/fleet-tui]
-    end
-    subgraph Backend process
-        APP[app.py create_app] --> API[api/ routers + SSE]
-        APP --> COMP[composition/ lifespan runtime]
-        API --> CHAT[chat/ turn pipeline]
-        CHAT --> RLM[rlm/ dspy.RLM contract]
-        CHAT --> DAY[daytona/ sandbox boundary]
-        CHAT --> SESS[sessions/ artifacts/ files/ skills/]
-        CHAT --> PERS[persistence/ SQLAlchemy + Alembic]
-        OBS[observability/ MLflow tracing] -.fail-soft.-> CHAT
-    end
-    TUI -->|HTTP/SSE| API
+    TUI["tools/fleet-tui<br/>pi-tui"] -->|HTTP + SSE UI v1| API["src/fleet_rlm/api"]
+    API -->|dependency aliases| APP["create_app + lifespan"]
+    APP -->|RuntimeInventory| COMP["src/fleet_rlm/composition"]
+    API -->|Turn command| COORD["TurnCoordinator"]
+    COORD --> PREP["Run preparation"]
+    PREP --> RLM["RLMRunner<br/>fresh dspy.RLM"]
+    RLM --> DAYTONA["Daytona Sandbox<br/>Interpreter Lease"]
+    COORD --> LIFE["RunLifecycle.finish"]
+    LIFE --> DB["SQLAlchemy + Alembic"]
+    LIFE --> VOL["Workspace Volume<br/>Artifacts + files + memory"]
+    RLM --> EVENTS["Runtime Events"]
+    EVENTS --> API
+    API --> TUI
 ```
 
-Module rules enforced by `scripts/check_codebase_tree.py`:
+The application shell in `src/fleet_rlm/app.py` installs routers, error
+handlers, OpenAPI generation, the immutable bundled Skill catalog, and the
+FastAPI lifespan. The lifespan, not module import or route construction, owns
+runtime repositories, database engines, model resources, MLflow lifecycle, and
+Daytona composition. `src/fleet_rlm/api/dependencies.py` exposes those modules
+to route handlers through dependency aliases.
 
-- Daytona SDK imports are confined to `src/fleet_rlm/daytona/`.
-- DSPy private-protocol knowledge is confined to `src/fleet_rlm/rlm/dspy_contract.py` and `src/fleet_rlm/rlm/dspy_interpreter_contract.py`.
-- Routes stay thin HTTP translators; they retrieve composed runtime modules through `src/fleet_rlm/api/dependencies.py`.
-- `src/fleet_rlm/sessions/committed_turn.py` is the sole serialization for Turn replay.
+`src/fleet_rlm/composition/inventory.py` defines the route-facing
+`RuntimeInventory`. `src/fleet_rlm/composition/daytona.py` installs the
+production inventory, while `src/fleet_rlm/composition/testing.py` provides
+deterministic private-test wiring. The application has no public fallback
+runtime profile.
 
-## Runtime environments
+## Turn lifecycle
 
-The FastAPI lifespan installs exactly one complete runtime inventory, selected by the active profile in `config/fleet.toml`:
+```mermaid
+sequenceDiagram
+    participant Client as pi-tui or HTTP client
+    participant API as turns route + SSE
+    participant C as TurnCoordinator
+    participant P as RunPreparer
+    participant R as RLMRunner
+    participant L as RunLifecycle
+    participant Store as Run state + Volume
 
-| | Deno | Daytona |
-| --- | --- | --- |
-| Interpreter | DSPy default Deno/Pyodide | Fresh interpreter per Turn on a Daytona Sandbox |
-| Durable files | Attachments only | Workspace Volume Scope: Attachments, Artifacts, Session Workspace, Workspace Memory, result snapshots |
-| Artifact promotion | No | Yes, gated by Turn Commit |
-| Composition | `src/fleet_rlm/composition/deno.py` | `src/fleet_rlm/composition/daytona.py` |
+    Client->>API: POST turn + Idempotency-Key
+    API-->>Client: preparation heartbeat
+    API->>C: open Turn
+    C->>Store: claim or replay
+    alt replay
+        Store-->>C: committed Turn
+        C-->>API: replay Runtime Events
+    else new Run
+        C->>P: validate and prepare
+        P->>R: execution spec + interpreter
+        R-->>API: Runtime Events
+        R->>L: immutable outcome
+        L->>Store: promote and commit
+        Store-->>L: committed Turn
+        L-->>C: terminal settlement
+        C-->>API: terminal event
+    end
+    API-->>Client: typed UI chunks + [DONE]
+```
 
-Within one Run, interpreter calls reuse one context so Python state persists across RLM iterations; every later Run gets a fresh context. Replacing a Sandbox remounts the Workspace Volume but does not preserve Python globals.
+`src/fleet_rlm/chat/turn_coordinator.py` owns stream orchestration, heartbeat
+coordination, terminal ordering, and final cleanup. It does not own artifact
+publication or the atomic database commit. `src/fleet_rlm/chat/run_lifecycle.py`
+owns result validation, Artifact Candidate promotion, optional private
+`result.json` snapshots, durable Turn creation, and success or failure
+settlement. `src/fleet_rlm/chat/run_execution.py` drains execution events and
+maps cancellation, timeout, and claim-loss outcomes into lifecycle commands.
 
-## Language breakdown
+## Runtime and durable boundaries
 
-The backend is Python (managed by `uv`, pinned `dspy==3.3.0b1`, FastAPI, SQLAlchemy async, Alembic). The terminal client is TypeScript ESM (Node 22.19+, pnpm, pi-tui renderer). See [By the numbers](by-the-numbers) for measured counts.
+`src/fleet_rlm/rlm/events.py` defines the closed Runtime Event vocabulary.
+`src/fleet_rlm/rlm/runner.py` combines callback reasoning, interpreter-bound
+code/output, host Tool views, and the final DSPy trajectory. The runner
+reconciles corrections so the live stream does not duplicate an observation.
 
-## Related pages
+`src/fleet_rlm/api/ui_stream.py` defines the typed public UI chunk union.
+`src/fleet_rlm/api/sse.py` validates projected chunks before serialization.
+`src/fleet_rlm/sessions/assistant_parts.py` defines the separate durable
+Pydantic union used by `src/fleet_rlm/sessions/committed_turn.py`. Durable replay
+never treats an SSE frame as the storage schema.
 
-- [Turn pipeline](systems--turn-pipeline), coordination, lifecycle, and the claim state machine
-- [RLM runtime](systems--rlm-runtime), the DSPy contract and event emission
-- [Daytona runtime](systems--daytona-runtime), sandboxes, volumes, and the interpreter lease
-- [SSE stream contract](api--sse-stream), the public chunk protocol
+Daytona SDK imports are confined to `src/fleet_rlm/daytona/`. The Daytona
+composition creates one process-scoped client and a resource graph. Each Run
+gets a fresh Interpreter Lease, while the Workspace Volume preserves files,
+Attachments, Artifacts, and Memory across Sandbox replacement. The
+`src/fleet_rlm/daytona/workspace_gateway.py` mounts only a validated Workspace
+subpath for grouped file operations.
+
+## Source layout
+
+| Path | Ownership |
+| --- | --- |
+| `src/fleet_rlm/api/` | HTTP routes, local scope, OpenAPI, SSE, UI reload projection |
+| `src/fleet_rlm/chat/` | Turn and Run coordination, preparation, execution, commit |
+| `src/fleet_rlm/rlm/` | DSPy contract, signatures, runner, events, recursion |
+| `src/fleet_rlm/daytona/` | Daytona SDK boundary, Sandboxes, interpreters, Volume gateways |
+| `src/fleet_rlm/files/` | Workspace files, Memory values/tools, safe paths |
+| `src/fleet_rlm/artifacts/` | Attachment/Artifact lifecycle and readers |
+| `src/fleet_rlm/persistence/` | SQLAlchemy models, repositories, claim/liveness helpers |
+| `src/fleet_rlm/skills/` | Bundled manifest catalog and progressive loading |
+| `src/fleet_rlm/observability/` | MLflow lifecycle, Turn tracing, sanitized diagnostics |
+| `tools/fleet-tui/src/` | API client, stream parser, reducer, projection, rendering |
+
+For the developer-facing ownership rules, see [patterns and
+conventions](how-to-contribute--patterns-and-conventions). The
+[Turn pipeline](systems--turn-pipeline) and [RLM
+runtime](systems--rlm-runtime) pages follow the two central backend
+paths in more detail.

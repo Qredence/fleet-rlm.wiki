@@ -1,17 +1,45 @@
-# Reference
+# Reference map
 
-Reference pages collect the exact, version-pinned facts of the project: the committed TOML policy schema, the durable data shapes, and the pinned dependency set. Use them when you need a field name, a default, or a constraint rather than a narrative.
+Active contributors: Zachary BENSALEM
 
-## Pages
+Use this section for stable names, paths, configuration keys, data contracts,
+and dependency ownership. Product behavior is described in
+[features](features); system ownership is described in
+[systems](systems).
 
-| Page | Scope |
+## Reference pages
+
+| Page | Use it for |
 | --- | --- |
-| [configuration.md](reference--configuration) | Exhaustive `config/fleet.toml` reference: sections, fields, defaults, environment references, and profile overrides |
-| [data-models.md](reference--data-models) | ORM tables, migration baseline, `CommittedTurn` parts, the `RuntimeEvent` union, and the result snapshot schema |
-| [dependencies.md](reference--dependencies) | Core, optional, and TUI dependencies with pin policy, CVE overrides, and external services |
+| [Configuration](reference--configuration) | TOML schema, profile selection, named environment references, limits, and MLflow policy |
+| [Data models](reference--data-models) | SQL tables, domain records, JSON codecs, claims, and durable payload boundaries |
+| [Dependencies](reference--dependencies) | Runtime, development, optional, and deliberately isolated dependencies |
 
-## Related pages
+## Related maps
 
-- [Configuration architecture](systems--configuration) for how policy loading works
-- [Persistence internals](systems--persistence) for engine and repository behavior
-- [Getting started](overview--getting-started) for the fast path to a running backend
+| Topic | Page |
+| --- | --- |
+| API routes and SSE | [API index](api) and [SSE stream](api--sse-stream) |
+| Backend source ownership | [Backend service](applications--backend-service) |
+| Profiles and non-secret editing | [Profiles and policy](features--profiles-and-policy) |
+| Runtime composition | [Composition](systems--composition) |
+| Persistence and migrations | [Persistence](systems--persistence) |
+| MLflow and failure categories | [Observability](systems--observability) |
+| Tests and validation lanes | [Testing strategy](how-to-contribute--testing) |
+
+## Canonical source roots
+
+| Root | Responsibility |
+| --- | --- |
+| `src/fleet_rlm/api/` | HTTP translation, OpenAPI, SSE |
+| `src/fleet_rlm/chat/` | Turn coordination, preparation, lifecycle, commit |
+| `src/fleet_rlm/rlm/` | DSPy contract, native RLM, events, routing |
+| `src/fleet_rlm/daytona/` | Daytona SDK boundary and runtime resources |
+| `src/fleet_rlm/persistence/` | SQLAlchemy models, repositories, claim/recovery helpers |
+| `src/fleet_rlm/observability/` | MLflow lifecycle and safe diagnostics |
+| `src/fleet_rlm/optimization/` | Evaluator contracts and write-once evidence |
+| `migrations/` | Live schema evolution |
+| `tools/fleet-tui/` | Maintained terminal client |
+
+Generated OpenAPI and TUI HTTP types are owned by `make api-sync`; do not edit
+those generated files by hand.

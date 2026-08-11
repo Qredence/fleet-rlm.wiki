@@ -1,59 +1,123 @@
 # DSPy contract
+Active contributors: Zachary BENSALEM
 
-`src/fleet_rlm/rlm/dspy_contract.py` is the single seam where Fleet constructs and observes native `dspy.RLM`. It pins `dspy==3.3.0b1`, builds RLMs with the exact public constructor spelling, attaches per-run `BaseCallback` observers for live reasoning and LM tracing, and strictly normalizes predictions, trajectories, and usage before anything crosses to the rest of the backend.
+Fleet targets the released DSPy 3.3.x line. The dependency range is declared
+in `pyproject.toml`, and
+`assert_dspy_version()` rejects other minors and 3.3 prereleases before
+composition starts. This page describes only the surfaces locked by Fleet's
+source and contract tests.
 
-## Purpose
+## Constructor and invocation
 
-DSPy's public API moves between releases, so every Fleet assumption about it is written down once here with line references to the installed package (for example `dspy/predict/rlm.py`, `dspy/utils/callback.py`, `dspy/clients/base_lm.py`). Builders outside this module, such as `RLMFactory` in `src/fleet_rlm/rlm/factory.py` and `RecursiveRLMExecutor`, call into this seam rather than touching `dspy.RLM` directly.
+`src/fleet_rlm/rlm/dspy_contract.py`
+constructs the native module with the DSPy 3.3.x names:
 
-## Key abstractions
-
-| Abstraction | Kind | Contract |
-|---|---|---|
-| `DSPY_VERSION = "3.3.0b1"` | Constant | `assert_dspy_version()` fails composition before resources start on any other version |
-| `RLMOptions` | Frozen dataclass | The three execution limits owned by native RLM: `max_iterations` (default 20), `max_llm_calls` (50), `max_output_chars` (10000); positive integers only |
-| `build_native_rlm` | Function | Calls `dspy.RLM(signature, max_iterations=..., max_llm_calls=...)` with tools, `sub_lm`, and interpreter; nothing else |
-| `bind_native_rlm_observer` | Function | Attaches one run-local `_RLMReasoningCallback` to `rlm.generate_action`; requires exactly `dspy.RLM` |
-| `_RLMReasoningCallback` | `BaseCallback` | Emits a bounded `RLMReasoning` event per completed action iteration; never mutates predictions |
-| `_RLMTraceCallback` | `BaseCallback` | Opens fail-soft turn spans around each root/sub LM call, recording call index, context sizes, and per-call usage |
-| `TrajectoryStep`, `normalize_prediction_trajectory` | Dataclass + function | Validate the native trajectory as a sequence of mappings with string `reasoning`/`code`/`output`, indexed from 1 |
-| `PredictionResult`, `prediction_result` | Dataclass + function | Encode declared signature outputs through their annotations into strict JSON; requires a non-blank `answer` |
-| `RLMUsage`, `validate_rlm_usage`, `observed_usage` | TypedDict + functions | Closed usage shape (`iterations`, `observed_lm_usage`, `duration_ms`) filtered to an allowlist of token/cost keys |
-| `PredictionOutputError` / `PredictionOutputTooLargeError` | Exceptions | Sanitized failures: "Turn output is invalid" / "Turn output is too large" |
-
-## How it works
-
-```mermaid
-flowchart TD
-    OPT[RLMOptions] --> BUILD[build_native_rlm]
-    BUILD --> RLM[dspy.RLM]
-    BIND[bind_native_rlm_observer] --> CB[_RLMReasoningCallback]
-    CB --> RLM
-    RLM --> PRED[dspy.Prediction]
-    PRED --> TRAJ[normalize_prediction_trajectory]
-    PRED --> PR[prediction_result]
-    PRED --> US[observed_usage]
+```python
+dspy.RLM(
+    signature,
+    max_iters=options.max_iterations,
+    max_llm_calls=options.max_llm_calls,
+    max_output_chars=options.max_output_chars,
+    verbose=verbose,
+    tools=list(tools) if tools is not None else None,
+    sub_lm=sub_lm,
+    interpreter_factory=_missing_caller_owned_interpreter,
+)
 ```
 
-Key behaviors:
+Fleet deliberately does not pass `max_iterations` to DSPy, and the constructor
+does not receive an interpreter. The returned module is invoked with the
+caller-owned interpreter as the first positional argument:
 
-- **Version pin.** `assert_dspy_version()` runs during composition; a mismatched install raises `RuntimeError` before any sandbox or LM is created.
-- **Reasoning observation.** `_RLMReasoningCallback.on_module_end` accepts only `dspy.Prediction` outputs with non-blank `reasoning`, increments a private iteration counter, truncates text through `truncate_public_text`, and calls the run-local observer with an `RLMReasoning` event. All failures inside callbacks are swallowed (fail-soft observability).
-- **LM tracing.** `_RLMTraceCallback` keys spans by `id(instance)` for the root and sub LMs, profiles inputs as sizes only (`prompt_chars`, `message_count`, `context_chars`; never bodies), and reads per-call usage from `BaseLM.history` because `Prediction.get_lm_usage` aggregates across calls. Usage keys are filtered through `_SAFE_USAGE_KEYS` / `_SAFE_USAGE_DETAIL_KEYS`.
-- **Declared outputs.** `prediction_result` validates each declared output field with a Pydantic `TypeAdapter` from `field.rebuild_annotation()`, dumps to JSON mode, then `_strict_json` rejects non-string mapping keys and non-finite floats and freezes the result. Output is rejected when the JSON form exceeds `max_output_chars` or when `validate_declared_public_value` finds private material.
-- **Usage.** `observed_usage` counts iterations from trajectory length, suppresses provider usage errors, filters unknown keys, and validates through `validate_rlm_usage` so downstream stores see exactly one closed shape.
+```python
+kwargs = build_rlm_input_kwargs(...)
+prediction = await rlm.acall(interpreter, **kwargs)
+```
 
-## Integration points
+`src/fleet_rlm/rlm/runner.py`
+uses this native call for production execution. The private
+`_missing_caller_owned_interpreter` factory fails closed if a caller omits the
+interpreter rather than silently creating a DSPy default.
 
-- `src/fleet_rlm/rlm/runner.py` uses `bind_native_rlm_observer`, `normalize_prediction_trajectory`, `prediction_result`, and `observed_usage` per Turn.
-- `src/fleet_rlm/rlm/recursive_calls.py` builds child RLMs through `build_native_rlm` and traces them with `_RLMTraceCallback` at `recursive_depth + 1`.
-- `src/fleet_rlm/rlm/events.py` imports `RLMUsage` and `validate_rlm_usage` to freeze `Usage` events (the import direction is annotated in code to avoid a cycle).
-- Composition calls `assert_dspy_version()` before installing runtime inventories.
+`RLMOptions` owns three positive limits: `max_iterations` (default 20),
+`max_llm_calls` (default 50), and `max_output_chars` (default 10,000).
+Recursive children receive a separate, smaller option set; see
+[recursive calls](systems--rlm-runtime--recursive-calls).
 
-## Entry points for modification
+## Signature inputs and instructions
 
-- New execution limits: extend `RLMOptions`, not the `dspy.RLM` call list.
-- New usage telemetry: add keys to `_SAFE_USAGE_KEYS` / `_SAFE_USAGE_DETAIL_KEYS` explicitly; unknown keys are dropped (or raise under `validate_rlm_usage`).
-- DSPy upgrade: bump `DSPY_VERSION` and re-verify every documented line reference in this module before unpinning.
+The default
+`src/fleet_rlm/rlm/signature.py`
+declares:
 
-Related: [RLM runtime](systems--rlm-runtime), [Events and tools](systems--rlm-runtime--events-and-tools), [Language models](systems--rlm-runtime--language-models).
+| Field | Direction | Contract |
+| --- | --- | --- |
+| `request` | input | Current non-empty request, bounded to 100,000 characters by input preparation |
+| `session_context` | input | Strict bounded Session metadata, recent previews, workspace capability, and optional Memory tail |
+| `skill_cards` | input | Authorized Skill metadata only |
+| `attachments` | input | Authorized immutable Attachment metadata, or the host-created context capsule |
+| `answer` | output | Non-empty user-facing text within the configured output budget |
+
+`src/fleet_rlm/rlm/inputs.py`
+builds these values once. Pydantic DTOs in
+`src/fleet_rlm/rlm/input_models.py`
+are strict, frozen, and reject extra fields before JSON serialization. The
+current `workspace_memory` injection is a bounded, untrusted tail; full
+history and Memory remain host Tool surfaces.
+
+`src/fleet_rlm/rlm/instructions.py`
+composes plain instruction fragments. They establish that this RLM is a
+REPL/code agent, not a retrieval module; use deterministic Python first; use
+semantic LLM Tools only for bounded judgments; verify; and issue one typed
+`SUBMIT` with keyword arguments. Recursive guidance is appended only when the
+prepared execution spec exposes `rlm_query`.
+
+Custom Skill Signatures may change declared fields and output schema, but they
+retain JSON-compatible common inputs and the host's declared output contract.
+`root_signature_for_recursion()` adds Fleet operating instructions without
+mutating the original Signature.
+
+## Native history and prediction
+
+For each `RLM.acall`/`RLM.forward` invocation, native DSPy owns one
+`REPLHistory`. The interpreter owns Python execution state; it must not create a
+second history, mirror DSPy entries, or reset the history between action
+iterations. The next action receives the accumulated native history, including
+prior reasoning, code, and output.
+
+On completion, DSPy exposes the interaction list as
+`Prediction.trajectory`. Fleet strictly normalizes each mapping into
+`TrajectoryStep(index, reasoning, code, output)` without mutating the
+`Prediction`. Missing fields are treated as empty strings only when the
+trajectory entry is otherwise a valid mapping; malformed shapes fail the
+prediction contract.
+
+The declared outputs are validated through their Pydantic annotations by
+`prediction_result()`. The result freezes JSON-compatible values, requires a
+non-empty `answer`, preserves the schema ID/version, and rejects oversized or
+publicly unsafe values. A valid prediction is therefore not yet a committed
+Turn: `RunLifecycle.finish()` still owns commit and Artifact promotion.
+
+## Termination modes
+
+The normal path is a typed `SUBMIT(answer=...)`, represented in DSPy's
+prediction trajectory as a final interaction. If the native RLM exhausts its
+action budget without a typed submission, DSPy's extraction path may produce a
+typed result from the accumulated REPL history. Fleet records that case when
+`prediction.final_reasoning == "Extract forced final output"` as
+`native_extraction_fallback`; it does not invent a second execution grammar.
+
+The pinned JSON adapter is installed in the runner's DSPy context. Fleet does
+not use provider-native token streaming as a second action protocol; complete
+trajectory rows are reconciled with interpreter observations after the call.
+
+## Key tests
+
+- `tests/contracts/backend/test_dspy_rlm_constructor.py`
+- `tests/contracts/backend/test_native_rlm_tracer.py`
+- `tests/unit/backend/rlm/test_dspy_contract.py`
+- `tests/unit/backend/rlm/test_trajectory_projection.py`
+
+For the interpreter side of this seam, see
+[interpreter contract](systems--rlm-runtime--interpreter-contract). For live and durable
+projection, see [events and Tools](systems--rlm-runtime--events-and-tools).

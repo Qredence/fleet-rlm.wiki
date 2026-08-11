@@ -1,96 +1,169 @@
-# Preparation
+# Run preparation
+Active contributors: Zachary BENSALEM
 
-Preparation turns one claimed `ExecuteTurn` into an immutable `RLMExecutionContext` before any SSE header is sent. `DefaultTurnPreparer` in `src/fleet_rlm/chat/turn_preparation.py` owns the exact prepare-before-stream boundary: acquire the Run environment, stage Attachments, build capabilities, and assemble the execution context with all resources attached.
+Run preparation is the prepare-before-stream boundary. A Run is not handed to
+the execution stream until the environment, staged Attachments, host
+capabilities, bounded context, and cleanup ownership have all been assembled.
+This keeps late provider or authorization failures from appearing as malformed
+HTTP responses after a stream has already promised execution.
 
-## Purpose
+Source of truth:
+`src/fleet_rlm/chat/run_preparation.py`.
+Shared capability construction is in
+`src/fleet_rlm/chat/capability_preparation.py`.
+Daytona wiring supplies the concrete environment through
+`src/fleet_rlm/daytona/run_environment.py`.
 
-The boundary matters because of the error contract: preparation failures are ordinary HTTP errors, while failures after the stream starts are sanitized terminal events. `TurnCoordinator.open()` completes preparation before handing the route an `OpenedTurnStream`, so everything in this page happens pre-headers.
+## Ordered preparation
 
-## Key abstractions
-
-| Type | Role |
-| --- | --- |
-| `DefaultTurnPreparer` | Environment-neutral preparation pipeline |
-| `PreparedTurn` | `RLMExecutionContext` + artifact sink + resource handle + optional result snapshot sink |
-| `RunEnvironment` | Interpreter, attachment sink, artifact sink, release callback, optional snapshot sink and child interpreter factory |
-| `RunEnvironmentProvider` (Protocol) | Acquires one environment per Turn (Deno in-process, Daytona sandbox lease) |
-| `RunAttachmentPreparer` (Protocol) | Stages selected Attachments into the Run's sink |
-| `CapabilityPreparer` (Protocol) | Builds `PreparedCapabilities` (tools, skills, event views) |
-| `_PreparedTurnResources` | Idempotent async close over environment release, capability close, staged removal |
-
-## How it works
+`DefaultRunPreparer.prepare()` receives a claimed Run and one absolute
+deadline. Its order is intentional:
 
 ```mermaid
 flowchart TD
-    P[prepare ExecuteTurn deadline] --> C0{cancellation requested?}
-    C0 -->|yes| CE[TurnPreparationCancelledError]
-    C0 -->|no| AC[acquire RunEnvironment]
-    AC --> ST[stage attachments into sink]
-    ST --> CP[prepare capabilities with poll loop]
-    CP --> C1{cancellation / deadline?}
-    C1 -->|yes| RB[release env, close capabilities, remove staged] --> EX[raise typed error]
-    C1 -->|no| CX[build RLMExecutionContext]
-    CX --> PT[PreparedTurn + resources]
+    A["Probe cancellation"] --> B["Acquire RunEnvironment"]
+    B --> C["Stage authorized Attachments"]
+    C --> D["Resolve host capabilities"]
+    D --> E["Probe cancellation again"]
+    E --> F["Check deadline"]
+    F --> G["Build bounded SessionView"]
+    G --> H["Return PreparedRun"]
+    B -. failure .-> R["Reverse rollback"]
+    C -. failure .-> R
+    D -. failure .-> R
+    E -. failure .-> R
 ```
 
-### Steps
+1. **Initial cancellation probe.** A cancelled Run stops before provider
+   acquisition. Database, filesystem, and SQLAlchemy failures while reading
+   cancellation state become `RunPreparationUnavailableError`.
+2. **Environment acquisition.** The provider returns an interpreter (or
+   `None` in a private composition), Attachment and Artifact sinks, an
+   environment release callback, and optional result-snapshot and child-runtime
+   capabilities. Daytona acquisition is deadline-bound and owns the Interpreter
+   Lease until `PreparedRun.aclose()`.
+3. **Attachment staging.** `RunAttachmentPreparer.prepare_run()` authorizes
+   Attachment IDs against the claimed User/Workspace, verifies metadata and
+   bytes, and stages each selected Attachment into the Run-private sink.
+4. **Capability preparation.** The capability factory resolves exact Skill
+   selections, creates history and Skill Tools, configures Workspace/Memory
+   Tools when available, and returns a `PreparedCapabilities` object with an
+   immutable `RLMExecutionSpec`.
+5. **Post-capability probes.** Cancellation and deadline are checked again
+   before any execution context is returned.
+6. **Context assembly.** `RLMExecutionContext` combines Run identity,
+   bounded SessionView, model/options, interpreter, cancellation probe,
+   deadline, capabilities, and recursive-child policy.
 
-1. **Cancellation probe.** Checked before and after the work block. Persistence-flavored failures (`DatabaseConnectionError`, `OSError`, `SQLAlchemyError`) become `TurnPreparationUnavailableError` with closed messages like `"Turn cancellation status is unavailable"`.
-2. **Environment acquire.** Any provider failure is wrapped as `TurnPreparationUnavailableError("Turn environment is unavailable")`. The phase span records whether an interpreter and a snapshot sink exist.
-3. **Attachment staging.** `RunAttachmentPreparer.prepare_run()` copies selected Attachments into the environment's sink under the Run scope; all persistence errors collapse into `TurnPreparationUnavailableError`.
-4. **Capability build.** `_prepare_capabilities()` runs the `CapabilityPreparer` task with a 50 ms poll loop so a cancellation request or the deadline interrupts promptly (`TurnPreparationCancelledError` / `TurnPreparationTimeoutError`); it never waits on a stuck capability task.
-5. **Error rollback.** Any failure releases the environment, closes capabilities, and removes staged attachments through a shielded, reversed cleanup chain.
-6. **Context assembly.** The `RLMExecutionContext` carries request text, the session context manifest, model bundle, options, deadline, interpreter, prepared Attachment metadata, capabilities, preparation notices, `RunAuthority`, the selected-Skill count, the child interpreter factory, and recursive RLM options.
+Capability preparation is polled in short intervals so cancellation and the
+absolute deadline can interrupt a slow capability provider. The task is
+cancelled and awaited before the preparation error is raised.
 
-Preparation errors are typed and closed (`TurnPreparationError` family: cancelled, timeout, validation, integrity, unavailable), which is what lets the coordinator classify them as `preparation_failed`.
+## Context supplied to the native RLM
 
-## Session context manifest
+Every Signature receives the request plus bounded metadata:
 
-`src/fleet_rlm/chat/session_context.py` projects the complete committed history into a bounded `SessionContextManifest`: `session_id`, `checkpoint_version`, `message_count`, and at most 6 recent messages truncated to 320 characters each (`TurnPreview` with ordinal and role). The full history stays behind the Session-scoped `read_session_history` tool; the manifest is the only context injected into every Signature.
-
-## Capability preparation
-
-`prepare_host_capabilities()` in `src/fleet_rlm/chat/capability_preparation.py` is shared by Deno and Daytona:
-
-- It always registers the `SessionHistoryToolHost` tools on top of the environment's base tools and merges their event views.
-- It resolves 0 to 4 exact Skill selections against the bundled catalog (`resolve_selected_skills`), builds a `SkillToolHost` restricted to those ids, and marks resolved Skills as preloaded.
-- When the catalog is unavailable, any selection raises `InvalidSkillSelectionError`; otherwise the turn proceeds with an `EmptySkillHost` and a `skills_unavailable` `PreparationNotice`.
-- `PreparedHostCapabilities` drains public `AttachmentRead`, `SkillActivated`, and `SkillLoaded` details and, on Daytona, Artifact candidates; `aclose()` closes the file host only when the environment owns it.
-
-## Deno vs Daytona
-
-| Aspect | Deno | Daytona |
-| --- | --- | --- |
-| Environment provider | `DenoRunEnvironmentProvider` (`src/fleet_rlm/chat/deno_run_environment.py`) | Daytona composition (`src/fleet_rlm/composition/daytona.py`) |
-| Interpreter | `None` (DSPy default Deno/Pyodide) | Fresh interpreter per Turn on a Sandbox via Interpreter Lease |
-| Sinks | `DenoRunSink`: one in-memory dict doubling as attachment and artifact sink | Workspace Volume Scope sinks |
-| Result snapshot | No sink | Private commit-gated `result.json` |
-| Workspace capability | `DENO_WORKSPACE_CAPABILITY` (workspace advertised unavailable) | Full workspace list/stat/read/write/append tools |
-| Artifact tools | `create_artifact` / `publish_workspace_artifact` filtered out | Registered; candidates promote at commit |
-| Preparation class | `DenoTurnPreparation` wraps `DefaultTurnPreparer` with the Deno provider and `_DenoCapabilityPreparer` | Daytona wires the same `DefaultTurnPreparer` with its own provider |
-
-The Deno path still uses real `dspy.LM` models (root and sub) and the real Skill system; only durable storage is absent. `_DenoVolumeFsAdapter` exposes the async sink's underlying dict through the synchronous `VolumeBlobFs` protocol because `FileToolHost` calls it synchronously during preparation. Deno file tools close over the run id, but nothing staged survives the process.
-
-## Entry points for modification
-
-- Add a preparation step: `DefaultTurnPreparer.prepare()` in `src/fleet_rlm/chat/turn_preparation.py` (keep the rollback chain in the `except` block in sync).
-- Change Deno behavior: `src/fleet_rlm/chat/deno_run_environment.py` (`DenoRunSink`, `_DenoCapabilityPreparer`, `DenoTurnPreparation`).
-- Change context size limits: `_MAX_RECENT_PREVIEWS` and `_MAX_PREVIEW_CHARS` in `src/fleet_rlm/chat/session_context.py` (host constants, not `FLEET_*` settings).
-- Change Skill/history wiring: `prepare_host_capabilities()` in `src/fleet_rlm/chat/capability_preparation.py`.
-
-## Key source files
-
-| File | Role |
+| Context field | Source and bound |
 | --- | --- |
-| `src/fleet_rlm/chat/turn_preparation.py` | `DefaultTurnPreparer`, `PreparedTurn`, environment and capability protocols |
-| `src/fleet_rlm/chat/capability_preparation.py` | Shared host tool/Skill preparation and public detail draining |
-| `src/fleet_rlm/chat/deno_run_environment.py` | Deno sink, provider, capability preparer, `DenoTurnPreparation` |
-| `src/fleet_rlm/chat/session_context.py` | Bounded `SessionContextManifest` |
+| Request text | `TurnInput.text`, validated before the pipeline |
+| Session context | `build_session_context_manifest()` with Session ID, checkpoint version, message count, and at most six recent previews of 320 characters |
+| Attachments | Authorized `PreparedAttachment` metadata; full bytes remain behind `read_attachment` |
+| Attachment context | Optional validated sandbox paths under the configured mount root |
+| Skill cards | Resolved bounded cards; full Skill bodies/resources load progressively |
+| Preparation notices | Safe metadata such as unavailable Skills |
+| Workspace Memory digest | Defensive UTF-8 tail bounded to `WORKSPACE_MEMORY_INJECTION_TAIL_BYTES` (4 KiB) |
 
-## Related pages
+Older committed messages are not copied wholesale into the model input. The
+Session-scoped `read_session_history` Tool provides bounded retrieval when the
+RLM needs more history. Workspace Memory is immediate Workspace state and is
+injected as a bounded digest; it is not Session History and is not a Turn
+Commit.
 
-- [Turn pipeline](systems--turn-pipeline), package overview
-- [Coordination](systems--turn-pipeline--coordination), how `open()` calls preparation and classes its errors
-- [Lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit), how the prepared sinks are consumed at finish
-- [RLM runtime](systems--rlm-runtime), the `RLMExecutionContext` consumer
-- [Daytona runtime](systems--daytona-runtime), the Daytona `RunEnvironmentProvider`
+`AttachmentContextCapsule` validates that staged paths stay beneath the
+environment's configured context mount. A path outside that mount fails closed
+and triggers complete resource rollback.
+
+## Host-owned Tools and capabilities
+
+Skill Markdown never registers executable host Tools. Preparation composes
+trusted host-owned `dspy.Tool` objects into `RLMExecutionSpec`, together with
+allowlisted `ToolEventView` definitions.
+
+The live Daytona preparation test certifies this core surface:
+
+| Tool group | Tool names |
+| --- | --- |
+| History and Attachments | `read_session_history`, `read_attachment` |
+| Skills | `load_skill`, `read_skill_resource` |
+| Artifacts | `create_artifact`, `publish_workspace_artifact` |
+| Session Workspace | `list_workspace_files`, `stat_workspace_file`, `read_workspace_text`, `write_workspace_text`, `append_workspace_text`, `edit_workspace_text`, `delete_workspace_path` |
+| Projects | `list_project_files`, `stat_project_file`, `read_project_text`, `write_project_text`, `edit_project_text`, `delete_project_path` |
+| Workspace Memory | `read_workspace_memory`, `remember`, `list_memories`, `search_memories`, `edit_memory`, `forget`, `update_workspace_memory` |
+| Network | `fetch_url` |
+
+The exact set depends on the selected runtime capabilities. Private
+deterministic composition can expose an unavailable Workspace capability, while
+the public Daytona composition owns the Volume gateway and result sinks.
+Tool views project bounded metadata only. A Tool without a declared view
+exposes identity/status and a fixed failure message, never raw arguments,
+results, provider paths, or credentials.
+
+The resolved Skill set is checked against the immutable catalog. HTTP input can
+select only exact Skill identity/version pairs, and at most one selected Skill
+can provide a validated custom DSPy Signature. Selected Skills are preloaded;
+unselected Skill bodies and resources remain progressive.
+
+## Resource ownership and rollback
+
+`PreparedRun` owns a `_PreparedRunResources` bundle with an idempotent close
+lock. On normal close it runs cleanups in reverse acquisition order:
+
+1. remove staged Attachment bytes;
+2. close host capabilities;
+3. release the Run environment and Interpreter Lease.
+
+If staging, capability construction, capsule validation, cancellation, timeout,
+or a provider operation fails, preparation shields the same reverse cleanup
+before re-raising. It removes only Run-private staged bytes. Session Workspace
+files, Projects, Workspace Memory, and other immediate Volume state are not
+rolled back because they are not preparation-owned staging.
+
+This distinction matters for Daytona: replacing a Sandbox can discard Python
+globals and still remount the Workspace Volume. Preparation therefore owns the
+fresh interpreter lease, while Volume state is owned by its file/memory
+gateways.
+
+## Error boundary
+
+| Condition | Preparation result | Public stream behavior |
+| --- | --- | --- |
+| Cancellation before or during preparation | `RunPreparationCancelledError` | Typed abort/settlement; no RLM execution |
+| Deadline exceeded | `RunPreparationTimeoutError` | `Turn preparation timed out` |
+| Provider/database/capability unavailable | `RunPreparationUnavailableError` | `Turn is unavailable`; raw cause is logged only as sanitized metadata |
+| Invalid Attachment, Skill, or mount path | Validation/integrity error | Safe preparation failure and complete rollback |
+| Claim heartbeat lost | Coordinator revokes claim and fences provider work | Safe unavailable failure; replacement waits for cleanup |
+
+The route converts these failures into stream-safe AI SDK UI chunks after the
+preparation prelude. Provider secrets, raw exception text, stack traces, and
+Daytona internals never cross the API boundary.
+
+## Live, durable, and private state
+
+| State | Classification | Lifetime |
+| --- | --- | --- |
+| `PreparedRun`, interpreter globals, cancellation task | Private | One Run; released by `PreparedRun.aclose()` |
+| Staged Attachment bytes | Private Run derivative | Until success cleanup or failure rollback |
+| `SessionView` and `RLMExecutionSpec` | Private bounded execution input | One native RLM invocation |
+| Attachment catalog metadata | Durable | Workspace-owned and referenced by the Turn |
+| Session Workspace and Workspace Memory writes | Immediate durable Volume state | Survive failed Runs and Sandbox replacement |
+| Skill cards and Tool event views | Live bounded projection | Reconstructed for each Run |
+
+## Focused tests
+
+| Behavior | Test path |
+| --- | --- |
+| Validation order, context bounds, and reverse cleanup | `tests/unit/backend/test_turn_preparation.py` |
+| Database and cancellation probe failures | `tests/unit/backend/test_turn_preparation_database_failures.py` |
+| Stream prelude and disconnect cancellation | `tests/unit/backend/test_turn_preparation.py` |
+| Safe preparation diagnostics | `tests/contracts/backend/test_turn_preparation_diagnostics.py` |
+| Daytona tools, memory digest, snapshots, and attachment cleanup | `tests/unit/backend/test_live_turn_preparation.py` |

@@ -1,45 +1,103 @@
 # Patterns and conventions
 
-The conventions below are enforced by lint, tests, or `scripts/check_codebase_tree.py`, not just by review. The canonical rules live in `AGENTS.md` and `src/fleet_rlm/AGENTS.md`.
+Fleet's boundaries are part of the implementation contract. New code should
+fit the ownership map in `docs/reference/codebase-map.md` and the narrower
+guides in `src/fleet_rlm/AGENTS.md` and `tools/fleet-tui/AGENTS.md`.
 
-## Module boundaries
+## Backend ownership
 
-- The Daytona SDK is imported only inside `src/fleet_rlm/daytona/`. Everywhere else talks to Protocols and value types.
-- DSPy private-protocol knowledge stays behind `src/fleet_rlm/rlm/dspy_contract.py` (construction/usage) and `src/fleet_rlm/rlm/dspy_interpreter_contract.py` (inject/`FinalOutput`). Routes and chat modules never touch `dspy.RLM` internals.
-- Scripts import the installed `fleet_rlm` package; the package never imports scripts.
-- `create_app()` in `src/fleet_rlm/app.py` is the only place that wires handlers, routers, the Skill catalog, and lifespan composition.
+| Concern | Owner | Do not move it into |
+| --- | --- | --- |
+| FastAPI app shell and lifespan | `src/fleet_rlm/app.py` | route modules |
+| Runtime module lookup | `src/fleet_rlm/api/dependencies.py` | route constructors |
+| HTTP translation | `src/fleet_rlm/api/routes/` | domain services |
+| Runtime Event projection | `src/fleet_rlm/api/sse.py` | RLM or TUI code |
+| UI chunk models/OpenAPI shapes | `src/fleet_rlm/api/ui_stream.py` | hand-written client types |
+| Turn orchestration and cleanup | `src/fleet_rlm/chat/turn_coordinator.py` | lifecycle commit code |
+| Artifact publication and Turn Commit | `src/fleet_rlm/chat/run_lifecycle.py` | coordinator or route |
+| Native RLM execution | `src/fleet_rlm/rlm/runner.py` | API or persistence |
+| Daytona SDK access | `src/fleet_rlm/daytona/` | any other package |
+| Live database schema | `migrations/` | startup `create_all` |
+| Generated HTTP contracts | `make api-sync` | manual edits |
 
-## LLM access
+Routes should validate or translate HTTP input, then retrieve composed services
+through dependency aliases. They should not construct a database engine,
+provider client, model, repository, or Daytona object.
 
-- Reach LLM providers through `dspy.LM` only; never import `litellm` in application code (`tests/unit/test_litellm_invariant.py` guards this).
-- Provider interfaces use wire-protocol Literal unions: `openai_responses`, `openai_chat_completion`, `anthropic_messages` (see `src/fleet_rlm/rlm/lm_factory.py`). Do not add vendor-flavored or `_compatible` enum members.
-- LLM profiles stay flat: profile name, provider type, base endpoint, API key env var. No abstraction towers.
-- `dspy==3.3.0b1` is pinned exactly; RLM uses `max_iterations` (not `max_iters`). A daily CI job (`.github/workflows/check-dspy-pin.yml`) verifies the pin stays installable.
+## Runtime and durable contracts
 
-## Persistence
+Keep `src/fleet_rlm/rlm/events.py` transport-neutral. Public SSE details belong
+in `src/fleet_rlm/api/sse.py`, and durable assistant content belongs in
+`src/fleet_rlm/sessions/assistant_parts.py` and
+`src/fleet_rlm/sessions/committed_turn.py`. Do not make the storage schema a
+copy of a live wire frame.
 
-- Alembic owns the live schema through one canonical baseline in `migrations/versions/`. Runtime startup never calls `create_all` against live PostgreSQL; `create_tables` in `src/fleet_rlm/persistence/database.py` is restricted to explicit SQLite test helpers.
-- The in-memory and SQL Turn stores share one pure claim state machine, `transition_claim` in `src/fleet_rlm/chat/turn_claim.py`. Add claim behavior in the pure policy, not per-store.
+`RunLifecycle.finish()` is the only owner of successful Artifact promotion and
+atomic Turn Commit. `TurnCoordinator` owns stream settlement, terminal ordering,
+heartbeats, and cleanup. A failed commit must not publish a Turn or Artifact
+identity. Cancellation uses a bounded durable tombstone rather than pretending
+that no attempt happened.
 
-## Error handling and sanitization
+The native DSPy contract is isolated in
+`src/fleet_rlm/rlm/dspy_contract.py` and
+`src/fleet_rlm/rlm/dspy_interpreter_contract.py`. Fleet invokes
+`await rlm.acall(interpreter, **named_inputs)` with the caller-owned interpreter
+positionally, creates a fresh native RLM per Turn, and owns shutdown for the
+interpreter. Do not add direct `litellm` calls to application code.
 
-- Client-facing errors are closed, sanitized messages. Never expose `str(exc)`, stack traces, credentials, or Daytona/provider internals through the API; use `src/fleet_rlm/rlm/sanitize.py` helpers.
-- Preparation failures before SSE headers are ordinary HTTP errors. Failures after headers produce exactly one sanitized terminal event.
+## Configuration and secrets
 
-## Day-to-day style
+`config/fleet.toml` is the policy source. `[config] default_profile` selects
+one profile. Only environment variable names explicitly referenced by that
+profile may supply credentials or endpoints. Ambient selector variables and
+unreferenced `FLEET_*` values are ignored.
 
-- Everything Python runs through `uv run`; line length 120 under ruff with the families selected in `pyproject.toml`; `ty` is the typechecker.
-- Tests use pytest markers (`unit`, `integration`, `contracts`, `db`, `e2e`, `benchmark`, `deno`, `live_llm`, `live_daytona`) with a 30s default timeout; live lanes require explicit `FLEET_LIVE=1`.
-- Credentialed scripts load the repo `.env` via `python-dotenv` with `override=False` so process exports win.
-- Generated artifacts (`openapi.yaml`, `tools/fleet-tui/src/generated/openapi.ts`) are never hand-edited; regenerate with `make api-sync`.
-- The TUI is TypeScript ESM formatted and linted with Biome and tested with Vitest (`make tui-check`).
+Never expose raw provider exceptions, credentials, provider URLs, Sandbox
+paths, or stack traces through API responses. Use the bounded public error
+categories in `src/fleet_rlm/api/errors.py` and
+`src/fleet_rlm/observability/failure_diagnostics.py`.
 
-## Workspace file discipline
+MLflow is engineering observability, not the product evidence transport. Its
+sanitizer in `src/fleet_rlm/observability/tracing.py` must preserve the
+credential and private-path boundary. Trace export failures are fail-soft and
+must not change a Turn outcome.
 
-The Session Workspace is append/update-only: list, stat, paged read, write-with-overwrite, append. There is deliberately no delete Tool, and overwrite falls back to non-atomic replacement on Volume backends that reject `os.replace` (`src/fleet_rlm/daytona/workspace_fs.py`).
+## File safety
 
-## Related pages
+Workspace and Project paths go through the validators in
+`src/fleet_rlm/files/paths.py`, `src/fleet_rlm/files/safety.py`, and
+`src/fleet_rlm/files/workspace_validation.py`. Operations are bounded by
+configured byte limits, do not follow symlinks, and use SHA-256 preconditions
+when the caller supplies them. Delete removes only a regular file or an empty
+directory. Edit requires one unique match.
 
-- [Development workflow](how-to-contribute--development-workflow), branch, test, PR cycle
-- [Testing](how-to-contribute--testing), lanes and markers
-- [Tooling](how-to-contribute--tooling): Make targets, scripts, CI
+Daytona Volume writes must keep compare-and-mutate operations inside the
+mounted agent boundary when provider behavior can create a TOCTOU window.
+Workspace Memory mutations use the sidecar lock and publication fallbacks in
+`src/fleet_rlm/daytona/workspace_memory.py`; preserve the old bytes if a
+fallback publication fails.
+
+## Tests and generated files
+
+Put focused Python tests beside their owning domain under `tests/unit/backend/`;
+stable HTTP and import rules belong under `tests/contracts/backend/`; client
+behavior belongs under `tools/fleet-tui/src/tests/` or
+`tools/fleet-tui/src/tui/tests/`. Mark database, live, benchmark, and
+credentialed tests explicitly.
+
+Use `make api-sync` to regenerate `openapi.yaml`,
+`tools/fleet-tui/src/generated/openapi.ts`, and generated chunk-validation
+tables. Use `make stream-sync` for the TUI stream fixture. Do not hand-edit
+generated outputs.
+
+## Naming and style
+
+Use the repository's domain names consistently: Session, Turn, Run, Sandbox,
+Workspace, Artifact, Attachment, Skill, Runtime Event, and Interpreter Lease.
+Avoid using “request” for a durable Turn or “Workspace” for a Sandbox checkout.
+Python follows Ruff's configured rules and a 120-character line limit. TypeScript
+state changes go through `store.dispatch` and a pure reducer; do not mutate TUI
+state directly.
+
+For the wider workflow, see [development workflow](how-to-contribute--development-workflow),
+[testing](how-to-contribute--testing), and [the codebase map](reference--data-models).

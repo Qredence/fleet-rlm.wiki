@@ -1,98 +1,78 @@
-# By the numbers
+# Fleet RLM by the numbers
 
-*Data collected on 2026-07-30.*
+## Measurement note
 
-fleet-rlm is a backend-first workspace with roughly 54,000 lines of Python and 10,000 lines of TypeScript across two packages: the backend in `src/fleet_rlm/` and the terminal client in `tools/fleet-tui/`. This page summarizes its size, activity, and structure from git history and line counts.
+The measurements on this page were collected on **2026-08-11** from the
+checkout's current `HEAD` (`742a21b2e`) and tracked files. Source measurements
+cover `src/`, `tests/`, `scripts/`, `tools/fleet-tui/`, `config/`, and
+`migrations/`; generated files are included because they are part of the
+tracked repository. Line counts are newline-based and are not a measure of
+executable statements.
 
-## Size
+## Repository shape
 
-Line counts by language for tracked files:
+- 556 tracked files in the checkout.
+- 476 tracked files in the source, test, tooling, client, configuration, and
+  migration roots above.
+- 113,343 lines in those 476 files.
+- 186 files and 38,588 lines under `src/`.
+- 202 files and 49,043 lines under `tests/`.
+- 38 files and 12,019 lines under `scripts/`.
+- 55 files and 13,450 lines under `tools/fleet-tui/`.
+- `config/` contributes 1 file and 202 lines; `migrations/` contributes 8
+  files and 481 lines.
+
+## Language mix
+
+The chart counts lines by language in the measured roots. TypeScript combines
+`.ts` and `.tsx`; YAML combines `.yaml` and `.yml`.
 
 ```mermaid
-xychart-beta horizontal
-    x-axis ["Python", "TypeScript", "Markdown", "TOML/YAML/JSON"]
-    y-axis "Lines of code" 0 --> 55000
-    bar [53774, 10181, 6775, 4890]
+xychart-beta
+    title "Measured lines by language"
+    x-axis ["Python", "TypeScript", "Markdown", "YAML", "TOML", "JSON", "Mako", "Text", "Other"]
+    y-axis "lines" 0 --> 105000
+    bar [98361, 11899, 1430, 1315, 202, 66, 26, 4, 40]
 ```
 
-| Category | Files | Notes |
-| --- | --- | --- |
-| Python source (`src/fleet_rlm/`, `scripts/`, `migrations/`) | 145 | 132 in `src/fleet_rlm/`, 13 in `scripts/` |
-| Python tests (`tests/`) | 139 | More test files than backend source files |
-| TypeScript (`tools/fleet-tui/`) | 42 | 10,181 lines, including 4,013 test lines |
-| Markdown (`docs/`, root, wikis) | 181 | ~6,775 lines of prose |
-| Config (TOML/YAML/JSON/zsh) | 36 | 11 TOML, 9+4 YAML, 9 JSON, 3 zsh |
+Python is 401 files and 98,361 lines. TypeScript is 46 files and 11,899
+lines. The remaining measured files are 17 Markdown files, 2 YAML files, 1
+TOML file, 3 JSON files, 1 JSONL file, 1 Mako file, 1 text file, 2 files
+without an extension, and 1 `.typed` marker.
 
-## Activity
+## Tests and history
 
-Commits per month on `origin/main` since the first commit on 2026-02-06 (1,923 total):
+The repository has 202 tracked test files. The largest current test files are
+`tests/unit/backend/daytona/test_workspace_memory.py` (1,446 lines),
+`tests/live/backend/test_fleet_rlm_daytona_mvp.py` (1,090 lines), and
+`tests/live/backend/test_memory_semantics_live.py` (735 lines).
 
-| Month | Commits |
-| --- | --- |
-| 2026-02 | 466 |
-| 2026-03 | 557 |
-| 2026-04 | 564 |
-| 2026-05 | 80 |
-| 2026-06 | 220 |
-| 2026-07 | 36 |
+The current branch contains 2,365 commits from 2026-02-06 through 2026-08-11.
+The history has one dominant human contributor, so this page intentionally
+does not publish individual contributor rankings. A transparent lower bound
+for automation is 196 commits whose author identity matches a bot or agent
+identity in the current `HEAD` history: 158 Copilot, 20 Dependabot, 8
+CircleCI, 5 Anthropic code agent, 2 CodeRabbit, 1 OpenAI code agent, 1 Droid,
+and 1 Copilot identity. This is an attribution count, not an estimate of
+human effort; commits authored by a human and committed by automation are not
+reclassified.
 
-The median month sees on the order of 500 commits; May 2026 is a visible lull between the 0.5 series and the 0.6 work.
+## Largest tracked files
 
-Most-churned paths in the last 90 days (since 2026-05-01):
+The largest current files by line count are:
 
-| Path | Touches |
-| --- | --- |
-| `pyproject.toml` | 30 |
-| `src/fleet_rlm/runtime/modules/factory.py` | 29 |
-| `uv.lock` | 27 |
-| `AGENTS.md` | 26 |
-| `openapi.yaml` | 21 |
-| `src/fleet_rlm/api/config.py` | 20 |
-| `CHANGELOG.md` | 19 |
+| Lines | Path |
+| ---: | --- |
+| 1,873 | `tools/fleet-tui/src/generated/openapi.ts` |
+| 1,446 | `tests/unit/backend/daytona/test_workspace_memory.py` |
+| 1,311 | `tools/fleet-tui/pnpm-lock.yaml` |
+| 1,297 | `src/fleet_rlm/daytona/workspace_agent.py` |
+| 1,090 | `tests/live/backend/test_fleet_rlm_daytona_mvp.py` |
+| 1,086 | `scripts/benchmarks/run_rlm_latency.py` |
+| 1,030 | `src/fleet_rlm/daytona/interpreter.py` |
+| 1,021 | `scripts/live_daytona_tunnel_probe.py` |
+| 1,017 | `src/fleet_rlm/rlm/runner.py` |
+| 981 | `src/fleet_rlm/daytona/workspace_fs.py` |
 
-Directory-level churn over the same window is dominated by `src/` (2,792 file-touches) and `tests/` (862), with `docs/` a distant third (203).
-
-## Bot-attributed commits
-
-From `git shortlog -sn origin/main`:
-
-| Bot | Commits |
-| --- | --- |
-| copilot-swe-agent[bot] | 150 |
-| dependabot[bot] | 20 |
-| circleci-app[bot] | 8 |
-| anthropic-code-agent[bot] | 5 |
-| openai-code-agent[bot] | 1 |
-| Copilot / Cursor Agent accounts | 2 |
-| **Total bot-attributed** | **186 (~9.7% of 1,923)** |
-
-This is a lower bound: inline AI coding tools (IDE assistants, interactive sessions) leave no trace in commit authorship, so the share of AI-assisted work is larger than the bot numbers suggest.
-
-## Complexity
-
-| Area | Files | Lines | Avg lines/file |
-| --- | --- | --- | --- |
-| `src/fleet_rlm/` | 132 | 23,600 | ~179 |
-| `tests/` | 139 | 26,399 | ~190 |
-| `scripts/` | 13 | 3,324 | ~256 |
-| `tools/fleet-tui/src/` | 42 | 10,181 | ~242 |
-| `docs/` + root Markdown | 181 | 6,775 | ~37 |
-
-Largest source files:
-
-| File | Lines |
-| --- | --- |
-| `tools/fleet-tui/src/generated/openapi.ts` (generated) | 1,537 |
-| `src/fleet_rlm/persistence/repositories/turns.py` | 809 |
-| `src/fleet_rlm/daytona/session_manager.py` | 735 |
-| `src/fleet_rlm/rlm/runner.py` | 695 |
-| `src/fleet_rlm/daytona/workspace_agent.py` | 689 |
-
-Test-to-code ratio:
-
-| Package | Code lines | Test lines | Ratio |
-| --- | --- | --- | --- |
-| Backend (`src/fleet_rlm/` vs `tests/`) | 23,600 | 26,399 | ~1.12 test lines per code line |
-| TUI (`tools/fleet-tui/src/` non-test vs tests) | 6,168 | 4,013 | ~0.65 |
-
-The backend ships more test code than production code, which matches the contract-characterization strategy adopted for the `src/fleet_rlm/` cutover.
+These are maintenance signals, not automatic refactoring targets. See
+[complexity hotspots](cleanup-opportunities--complexity-hotspots).

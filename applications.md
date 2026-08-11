@@ -1,32 +1,47 @@
 # Applications
+Active contributors: Zachary BENSALEM
 
-fleet-rlm ships two deployable surfaces: a FastAPI backend service that runs the Recurrent Language Model (RLM) workbench over HTTP and SSE, and a pi-tui terminal client that connects to it. The backend lives under `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/`; the terminal client lives under `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/tools/fleet-tui/`.
+Fleet RLM has two maintained application surfaces:
 
-## The two surfaces
+1. The Python FastAPI service in `src/fleet_rlm/`.
+2. The pi-tui terminal in `tools/fleet-tui/`.
 
-| Application | Location | Role |
-| --- | --- | --- |
-| Backend service | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/` | FastAPI app exposing Sessions, Turns, Attachments, Artifacts, Skills, workspace files, and settings over HTTP and SSE |
-| Terminal client | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/tools/fleet-tui/` | pi-tui based TUI that streams Turns from the backend over SSE |
+The service is the runtime boundary. It loads the selected TOML policy, owns
+the application lifespan, composes the Daytona inventory, persists domain state,
+and exposes the HTTP and SSE contracts. The terminal is an operator client: it
+connects to the service and does not contain a model, provider credentials, or
+Daytona runtime.
 
-## How they start
+## Choose an application surface
 
-The CLI entry points are defined in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/cli/main.py`:
+| Need | Start here |
+| --- | --- |
+| Run the HTTP API or understand ASGI startup | [Backend service](applications--backend-service) |
+| Start the backend and terminal together | [Fleet CLI](applications--fleet-cli) |
+| Understand terminal stream validation and rendering | [Fleet TUI](fleet-tui/index.md) |
+| Follow a Turn across preparation, execution, and commit | [Turn execution](features--turn-execution) |
+| Inspect public routes and stream contracts | [API index](api) |
 
-- `uv run fleet cli` starts the Daytona backend and the pi-tui client under one supervisor.
-- `uv run fleet deno` starts the Deno backend and the pi-tui client under one supervisor.
-- `uv run fleet web` starts only the backend, using the profile selected in `config/fleet.toml`.
-- `uv run fleet-rlm serve-api` starts only the backend, the same as `fleet web`.
-- `uv run fleet doctor daytona` runs opt-in provider diagnostics and exits.
+## Local commands
 
-Supervised modes launch uvicorn against the ASGI target `fleet_rlm.main:app` from `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/main.py`, wait for readiness, then launch the TUI. Backend logs are written under `.fleet_rlm/logs/`, and the supervisor stops the backend when the TUI exits.
+```bash
+uv run fleet web
+uv run fleet cli
+uv run fleet doctor daytona
+uv run fleet-rlm serve-api
+```
 
-## Pages
+`fleet web` and `fleet-rlm serve-api` run only the backend. `fleet cli` starts
+the Daytona backend and the pi-tui client under one local supervisor. The
+Daytona doctor is an explicit, disposable provider diagnostic; it is not part
+of normal application startup.
 
-- [Backend service](applications--backend-service) — app factory, router installation, lifespan composition, and bind safety
-- [Fleet-TUI](fleet-tui/index.md) — terminal client
+## Source map
 
-## Related pages
-
-- [Architecture](overview--architecture)
-- [Getting started](overview--getting-started)
+| Application concern | Full repository-root source path |
+| --- | --- |
+| FastAPI factory and lifespan | `src/fleet_rlm/app.py` |
+| ASGI module-level app | `src/fleet_rlm/main.py` |
+| CLI entrypoints | `src/fleet_rlm/cli/main.py` |
+| Backend/TUI supervisor | `src/fleet_rlm/cli/supervisor.py` |
+| Terminal application | `tools/fleet-tui/src/` |

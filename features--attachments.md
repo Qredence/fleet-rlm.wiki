@@ -1,29 +1,74 @@
-# Attachments
+# Attachment workflows
+Active contributors: Zachary BENSALEM
 
-Attachments are files an operator uploads before a Turn and passes in by ID. The backend owns integrity and staging; the RLM reads them through a host tool, and durability differs per Run Environment. Internals live in [Files and workspace internals](systems--files-workspace).
+Attachments are immutable user-provided inputs owned by the current local
+User and Workspace. They are uploaded once, selected by opaque ID for a Turn,
+and copied into the Run only after authorization and integrity checks.
 
-## Upload
+## Upload and select
 
-Uploads go through `POST /api/attachments` before the Turn starts (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/routes/attachments.py`). `AttachmentLifecycleService.upload()` streams the body in 64 KiB chunks, rejects anything over the 10 MiB `max_upload_bytes` default, computes a SHA-256 checksum, and stores the blob plus catalog entry with rollback on partial failure (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/lifecycle.py`, defaults in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/config.py`). The response returns an opaque `attachment_id` with filename, content type, byte size, and checksum. `GET /api/attachments/{attachment_id}` returns the same metadata later.
+Upload a file with `POST /api/attachments` as multipart form data. Fleet
+sanitizes the filename, streams bounded chunks, rejects content over the
+configured Attachment limit, and returns:
 
-## Turn-time staging
+```json
+{
+  "id": "opaque-uuid",
+  "filename": "report.txt",
+  "content_type": "text/plain",
+  "byte_size": 6,
+  "checksum_sha256": "..."
+}
+```
 
-A Turn references attachment IDs, not paths. During preparation, `prepare_run()` re-reads every selected blob, verifies byte size and SHA-256 against the catalog, and stages it privately for that Run (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/lifecycle.py`). Duplicate selections are rejected, and failed verification fails preparation before any streaming begins. Bounded attachment metadata also enters the RLM context directly.
+The catalog records ownership and an opaque storage reference. A catalog
+failure rolls back the already-written blob. `GET /api/attachments/{id}`
+returns metadata only and enforces the same User/Workspace scope.
 
-## Read tools
+Include up to 32 unique IDs in the Turn request. Turn preparation fetches the
+catalog rows as one authorized batch, preserves request order, reads each blob,
+and compares both byte size and SHA-256 against metadata. Missing, cross-scope,
+duplicate, or corrupt selections fail closed before native execution.
 
-The RLM reads attachment content one ID at a time through the `read_attachment` host tool (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/tools.py`). The host re-authorizes the ID against the Turn's prepared attachment set on every call, so an invented or cross-Session ID fails. The public `attachment.read` event records the read but omits the body.
+## Read during a Run
 
-## Per-environment behavior
+Preparation stages verified bytes under the Run-private path
+`sessions/{session_id}/runs/{run_id}/attachments/{attachment_id}/{filename}`.
+The model receives bounded Attachment metadata, not the full body. It may call
+`read_attachment(attachment_id)` when the body is relevant. Every call checks
+the opaque ID against the authorized and staged maps.
 
-- **Daytona**: attachments are staged into the Sandbox and persisted durably under the Workspace Volume Scope; the RLM can also publish Artifacts derived from them.
-- **Deno**: attachments are prepared and readable by the RLM for that Turn, but nothing is persisted durably and there is no Artifact promotion channel.
+UTF-8 data is returned as text unless it contains a NUL; binary data is
+base64-encoded. Public evidence records Attachment ID, filename, size, and
+encoding only. Body content and storage paths stay private. If a later stage
+fails, previously staged copies are removed.
 
-The difference shows up only at durability and publication: the upload endpoint, validation, and `read_attachment` tool behave the same in both Run Environments. See [Artifact publication](features--artifacts-publication) for the output side.
+## User-facing pattern
 
-## Related pages
+1. Upload once and retain the returned ID.
+2. Inspect metadata before choosing it for a Turn.
+3. Submit the Turn with the IDs and an idempotency key.
+4. Ask the model to read a specific Attachment when needed rather than
+   exploring all uploads.
+5. Treat the Attachment as immutable input; use Workspace files for edits and
+   Artifacts for published output.
 
-- [Turn execution](features--turn-execution)
-- [Artifact publication](features--artifacts-publication)
-- [Files and workspace internals](systems--files-workspace)
-- [REST endpoints](api--rest-endpoints)
+| Surface | Purpose |
+| --- | --- |
+| `POST /api/attachments` | Create owned immutable input |
+| `GET /api/attachments/{id}` | Read metadata |
+| Turn `attachment_ids` | Select up to 32 IDs |
+| `read_attachment` | Run-scoped body access |
+
+## Source map
+
+| Responsibility | Source |
+| --- | --- |
+| Upload and staging service | `src/fleet_rlm/files/lifecycle.py` |
+| Attachment DTOs | `src/fleet_rlm/files/models.py` |
+| Attachment Tool | `src/fleet_rlm/files/tools.py` |
+| HTTP route | `src/fleet_rlm/api/routes/attachments.py` |
+| Lifecycle tests | `tests/unit/backend/test_attachment_lifecycle.py` |
+
+See [Attachment and Artifact storage](systems--artifacts) and [Turn
+execution](features--turn-execution).

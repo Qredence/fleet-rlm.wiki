@@ -1,84 +1,110 @@
-# Composition
+# Runtime composition and lifespan
+Active contributors: Zachary BENSALEM
 
-Composition assembles the complete runtime inventory for one Run Environment during FastAPI lifespan and tears it down on shutdown. The code lives in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/` and installs exactly one of Deno, Daytona, or an explicitly injected private-test inventory per process.
+Composition turns static application wiring into one complete, typed runtime
+graph. Routes never construct engines, model clients, repositories, or Daytona
+objects; they retrieve services from the `RuntimeInventory` published by the
+FastAPI lifespan.
 
-## Purpose
-
-Routes never construct stores, engines, LMs, or provider clients. Instead the lifespan runs one installer that attaches every adapter to `app.state`, and routes retrieve composed modules through `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/dependencies.py`. Installation is fail closed: any missing credential, snapshot, or executable stops startup before provider resources are created.
-
-## Directory layout
-
-| File | Role |
-| --- | --- |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/common.py` | Shared state fields, local inventory installer, storage adapters, RLM options projection |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/deno.py` | Deno/Pyodide composition installer and `require_deno_settings()` |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/daytona.py` | Daytona composition, `require_daytona_settings()`, disposal, orphan cleanup |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/testing.py` | Credential-free deterministic composition for private tests; never installed by lifespan |
-
-## Key abstractions
-
-| Abstraction | Source | Role |
-| --- | --- | --- |
-| `COMPOSITION_STATE_FIELDS` | `composition/common.py` | The 15 `app.state` attribute names every composition owns |
-| `LocalCompositionHandles` | `composition/common.py` | Process-owned adapters returned by Deno and test installers |
-| `DaytonaCompositionHandles` | `composition/daytona.py` | Daytona resources, gateway, coordinator, and services |
-| `install_local_inventory()` | `composition/common.py` | Shared wiring for session catalog, turn state store, lifecycle, coordinator, cleanup |
-| `clear_composition_state()` | `composition/common.py` | Resets every state field to `None` on shutdown or rollback |
-
-## How it works
+## Inventory publication
 
 ```mermaid
-flowchart TD
-    Lifespan[create_app lifespan] -->|run_environment daytona| ReqD[require_daytona_settings]
-    Lifespan -->|run_environment deno| ReqN[require_deno_settings]
-    ReqD --> InsD[install_daytona_composition]
-    ReqN --> LocalDB[local DB lifespan]
-    LocalDB --> InsN[install_deno_composition]
-    InsD --> State[app.state fields set]
-    InsN --> State
-    State --> Routes[api/dependencies.py]
-    Lifespan -->|shutdown| Dispose[dispose and clear_composition_state]
+sequenceDiagram
+    participant A as FastAPI lifespan
+    participant M as MLflowRuntime
+    participant C as Composition installer
+    participant R as RuntimeInventory
+    participant H as HTTP route
+    A->>M: start (fail-soft)
+    A->>C: build Daytona or injected test graph
+    C->>C: validate DB, provider, resources, recovery
+    C->>R: install complete inventory
+    R-->>H: composition_ready = true
+    H->>R: dependency alias lookup
+    A->>R: clear readiness
+    A->>C: dispose resources and database
+    A->>M: flush and close
 ```
 
-Selection is driven by `settings.run_environment` in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/app.py`. Validation happens first: `require_daytona_settings()` checks the Daytona API key, snapshot, LLM credentials, Databricks base URL, and database URL; `require_deno_settings()` checks LLM credentials and the `deno` executable. Failures raise `CompositionError` before any Sandbox or interpreter lease exists.
+`install_runtime_inventory()` validates all required route-facing services
+before setting `app.state.composition_ready = True`. Shutdown first detaches
+the inventory and marks the app not ready, then drains cleanup and disposes
+provider, Volume, and database resources. A request arriving before readiness
+gets the closed `turn_unavailable` response rather than a partial graph.
 
-### The three installers
+## Production and private compositions
 
-- `install_daytona_composition()` builds the full fleet path: one process-scoped `AsyncDaytona`, the workspace Volume gateway, Attachment and Artifact services, Turn preparation, the `TurnCoordinator`, and a startup reconciliation pass that fences settling Turns with a bounded timeout.
-- `install_deno_composition()` builds the reduced local path: model bundle from `rlm/lm_factory.py`, local Attachment catalog, `DenoTurnPreparation`, and an `RLMFactory`. DSPy then creates its default Deno/Pyodide interpreter per Turn.
-- `composition/testing.py` provides a private deterministic composition (`TestingLM`, `TestingInterpreter`, `TestingRunSink`) that tests inject through the `_composition_installer` parameter of `create_app()`. The lifespan never selects it.
+### Product path: Daytona
 
-### Option projection
+`build_daytona_composition()` validates the selected policy, DSPy version,
+Daytona credentials and immutable Snapshot, model credentials, database URL,
+and managed provider endpoint requirements. It creates one process-scoped
+`AsyncDaytona`, SQL repositories, model bundle, Session manager, Volume
+gateway, attachment/artifact adapters, and Turn services. Startup also:
 
-`rlm_options()` and `recursive_rlm_options()` in `common.py` project `Settings` onto the native DSPy RLM budget contract (`max_iterations`, `max_llm_calls`, `max_output_chars`) and onto the bounded recursive child-RLM contract.
+- verifies the database is at the Alembic head;
+- reconciles stale `running`/`settling` Runs behind bounded provider fencing;
+- publishes readiness after the complete graph exists; and
+- starts deferred orphan cleanup only after readiness, so a cold cleanup
+  Sandbox cannot delay the first request.
 
-## Disposal
+### Private test path: deterministic composition
 
-On shutdown the lifespan drains the `TurnCleanupSupervisor` for up to 30 seconds, calls `clear_composition_state()` to null every state field and set `composition_ready = False`, then disposes the database engine. Daytona runs `dispose_daytona_composition()`, which closes the workspace gateway and the provider resources, re-raising the first disposal error unless errors are suppressed during rollback.
+`install_testing_composition()` is not a public runtime profile. It installs
+credential-free in-memory or explicit SQLite adapters, a deterministic
+`TestingRLMFactory`, cache-only URL behavior, a host Volume mirror, and the
+no-provider recovery fence. Tests inject this graph through the app factory;
+they do not imply that production can run without Daytona or provider
+configuration.
 
-## Integration points
+## Inventory contents
 
-- Lifespan dispatch: `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/app.py`
-- Turn pipeline modules installed here: `TurnCoordinator`, `TurnLifecycleService`, `TurnCleanupSupervisor` from `chat/`
-- Config policy service attached to `app.state.config_policy` for the settings API
-
-## Entry points for modification
-
-- Add a composition-owned adapter: extend `COMPOSITION_STATE_FIELDS` and set it in the installers and `clear_composition_state()`.
-- Add a Run Environment: create an installer module under `composition/` and dispatch it from the lifespan in `app.py`.
-
-## Key source files
-
-| File | Responsibility |
+| Inventory field | Owned service or resource |
 | --- | --- |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/common.py` | State fields, local inventory, option projection |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/deno.py` | Deno composition |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/daytona.py` | Daytona composition and disposal |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/composition/testing.py` | Test-only deterministic composition |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/app.py` | Lifespan that selects and disposes one composition |
+| `turn_coordinator` | Turn stream orchestration, heartbeats, terminal ordering, cleanup |
+| `run_lifecycle` | Claim transitions, result validation, Artifact promotion, Turn commit |
+| `run_preparation` | Attachment staging, bounded context, host capabilities, runtime setup |
+| `run_state_store` | SQL or in-memory Run claims, replay, cancellation, recovery |
+| `session_catalog` | Owned Session CRUD and committed history |
+| `attachment_lifecycle` / `artifact_reader` | Metadata catalogs plus private byte gateways |
+| `workspace_volume_gateway` / `workspace_file_service` | Daytona or host-backed workspace operations |
+| `run_environment_resources` | Process-scoped Daytona client and Session manager |
+| `model_bundle` | Root/Sub DSPy model roles |
+| `database` | Async engine/session factory and disposal policy |
+| `config_policy` | Loopback-editable non-secret TOML policy |
+| `orphan_cleanup_task` | Tracked post-readiness artifact-byte sweep |
 
-## Related pages
+The inventory also exposes provider-neutral Protocols for startup recovery:
+`SettlingRunStateStore`, `RuntimeSessionManager`, and
+`RuntimeProcessResources`. Keeping those seams provider-neutral prevents
+`composition/inventory.py` from importing the Daytona SDK and lets tests
+substitute deterministic resources.
 
-- [Backend service](applications--backend-service)
-- [Configuration](systems--configuration)
-- [Architecture](overview--architecture)
+## Failure and cleanup rules
+
+Partial Daytona initialization is disposed in the exception path. Shutdown
+cancels the orphan task, drains `RunCleanupSupervisor` for up to 30 seconds,
+disposes process resources, closes the Volume gateway and database, and only
+then clears the Daytona interpreter bridge loop. Disposal failures are logged
+or propagated according to whether startup is already failing or shutdown is
+being finalized.
+
+The MLflow lifecycle is separate: it starts before provider composition and
+flushes after composition cleanup. MLflow failure cannot prevent a valid
+deterministic or Daytona graph from serving unless the policy has an explicit
+trace-location configuration error.
+
+## Source map
+
+| Concern | Full path |
+| --- | --- |
+| Inventory type, readiness publication | `src/fleet_rlm/composition/inventory.py` |
+| Shared local adapters and option projection | `src/fleet_rlm/composition/common.py` |
+| Daytona graph and lifecycle | `src/fleet_rlm/composition/daytona.py` |
+| Deterministic private graph | `src/fleet_rlm/composition/testing.py` |
+| App factory and lifespan caller | `src/fleet_rlm/app.py` |
+| Route dependency aliases | `src/fleet_rlm/api/dependencies.py` |
+| Composition contracts | `tests/unit/backend/test_live_composition.py` |
+
+See [Backend service](applications--backend-service),
+[Persistence](systems--persistence), and [Daytona runtime](daytona-runtime/index.md).

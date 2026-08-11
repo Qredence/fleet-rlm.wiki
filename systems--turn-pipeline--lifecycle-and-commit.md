@@ -1,100 +1,158 @@
-# Lifecycle and commit
+# Run lifecycle and commit
+Active contributors: Zachary BENSALEM
 
-`TurnLifecycleService` in `src/fleet_rlm/chat/turn_lifecycle.py` owns the caller-facing lifecycle and the successful commit policy: validation, Artifact publication, the private result snapshot, and the atomic Turn state transition. Everything it does is expressed as typed claim commands against the shared `transition_claim()` operation, so the in-memory and SQL stores behave identically.
+`RunLifecycleService` owns the durable state transition for one Run. It
+translates claim commands into the shared persistence policy, validates
+successful outcomes, promotes Artifact Candidates, writes the optional private
+result snapshot, and performs the atomic Turn Commit. It does not own stream
+ordering, heartbeat task lifetime, or provider cleanup.
 
-## Purpose
+Source of truth:
+`src/fleet_rlm/chat/run_lifecycle.py`.
+Claim policy is shared by the in-memory and SQL stores through
+`src/fleet_rlm/chat/run_claim.py`.
 
-`finish()` is the only path that can turn an executed Turn into durable Session history. Its contract:
+## Claim and idempotency
 
-- On success: validate Artifact candidates, publish them, build the `CommittedTurn`, commit atomically, then reconcile the result snapshot.
-- On failure: rollback every written byte (artifacts, snapshot, staging) and settle the claim with a typed failure code.
-- A failed commit advances no Session history and publishes no Artifact.
+`begin(RunClaim)` is an atomic repository operation. It verifies Session
+ownership and active status, binds the `(session_id, idempotency_key)` pair to
+the input fingerprint, and enforces one active Run per Session.
 
-## Key abstractions
-
-| Type | Role |
+| Prior state for the key | Result |
 | --- | --- |
-| `BeginTurn` | Intent to claim or replay (access, input, idempotency key, proposed run id) |
-| `ExecuteTurn` | Claimed Run carrying history, cancellation probe, claim token, and `RunAuthority` |
-| `ReplayTurn` | Idempotent replay of an existing `CommittedTurn` |
-| `TurnFailure` | Terminal status + `FailureCode` + public message + usage |
-| `CommittedTurnReceipt` / `FailedRunReceipt` | The only outcomes of a finalized Turn |
-| `TurnLifecycle` (Protocol) | The 7-method surface (`begin`, `finish`, `request_cancel`, `heartbeat`, `settle`, `revoke_claim`, `complete_settling`) |
-| `_TurnStateStore` (Protocol) | Store surface: `begin`, `commit`, `transition_claim`, `request_cancel` |
+| No prior Run | Create a fresh `ClaimedRun` with a checkpoint base version and cancellation probe |
+| Same key, different input fingerprint | `RunIdempotencyMismatchError` |
+| Same key, Run `running` or `settling` | `RunInProgressError` |
+| Same key, completed Run | `CommittedRunReplay`; no new model execution |
+| Different key while Session has an active Run | `RunInProgressError` |
 
-## Error taxonomy
+The claimed value includes the Run and Session IDs, access scope, Turn input,
+bounded committed history, cancellation probe, checkpoint version, and a
+`RunAuthority`. The authority can be revoked by claim-loss supervision; all
+commit-gated work checks it before committing.
 
-Lifecycle errors are closed to a small set, all subclasses of `TurnLifecycleError`: `TurnNotFoundError`, `TurnInProgressError`, `TurnIdempotencyMismatchError`, `TurnValidationError`, `TurnStateError`, `TurnIntegrityError`, `TurnLifecycleUnavailableError`. Failure codes (shared with `src/fleet_rlm/chat/turn_claim.py`) are `preparation_failed`, `execution_failed`, `commit_failed`, `cancelled`, `timeout`, and `stale_claim`. `failure_code_for_terminal_status()` maps terminal statuses to codes; `execution_failed` is the default for `failed`.
+The persistence implementation is behind the Run state facade:
+`src/fleet_rlm/persistence/repositories/turns.py`.
+SQL and in-memory stores use the same pure decision policy, while the facade
+owns transactions or locks.
 
-## How finish() works
+## Claim transition protocol
+
+The lifecycle exposes typed operations rather than allowing callers to mutate
+Run rows:
+
+| Operation | Claim command | Meaning |
+| --- | --- | --- |
+| `heartbeat()` | `HeartbeatClaim` | Keep a `running` or `settling` claim alive |
+| `settle()` | `BeginSettlement` | Revoke commit authority but retain the claim while cleanup completes |
+| `revoke_claim()` | `RevokeClaim` | Classify lost authority as `failed/stale_claim` |
+| `complete_settling()` | `CompleteSettlement` | Release a retained claim and make the failure durable |
+| `finish()` failure path | `FailClaim` | Record a terminal failure immediately when no cleanup retention is needed |
+
+Successful commit and cancellation are separate paths. A completed Run rejects
+late failure, settlement, heartbeat, or revocation transitions. A race between
+commit and stale-claim cleanup is resolved in favor of the completed Run.
+
+## Successful finalization
+
+`finish(run, RLMOutcome)` accepts only a successful outcome with a valid
+prediction. Its commit-gated sequence is:
 
 ```mermaid
-flowchart TD
-    F[finish turn resolution] --> A{authority revoked?}
-    A -->|yes| U[TurnLifecycleUnavailableError]
-    A -->|no| R{resolution type}
-    R -->|TurnFailure| FC[FailClaim]
-    R -->|failed RLMOutcome| RB[rollback staged candidates] --> FC
-    R -->|successful outcome| V[ArtifactPromotion.validate]
-    V --> RD[read candidates concurrently + sha256/size integrity]
-    RD --> PB[publish artifacts sequentially]
-    PB --> BT[commit_success builds CommittedTurn]
-    BT --> SN[start result snapshot write task, overlaps commit]
-    SN --> CM[store.commit shielded against cancellation]
-    CM -->|error| RB2[rollback snapshot + written artifacts + staging] --> FCS[FailClaim commit_failed]
-    CM -->|receipt| RS[reconcile snapshot post-commit, best-effort]
-    RS --> SS[settle staging removals]
-    SS --> REC[CommittedTurnReceipt]
+flowchart LR
+    O["RLMOutcome completed"] --> V["Validate Artifact Candidates"]
+    V --> R["Read staged bytes"]
+    R --> I["Check size + SHA-256"]
+    I --> P["Write durable Artifact paths"]
+    P --> A["Build CommittedTurn"]
+    A --> S["Encode/write private result.json"]
+    S --> C["Atomic Run/Turn/Artifact commit"]
+    C --> M["Best-effort memory candidate promotion"]
+    M --> G["Remove staging bytes"]
 ```
 
-Detail points:
+### Artifact Candidates
 
-- Candidate reads run concurrently, but integrity validation (byte size plus lowercase `sha256`) is sequential and ordered, so the first bad candidate fails fast with `TurnIntegrityError`.
-- Candidates without an artifact sink raise `TurnValidationError`; this is how Deno (no durable artifact sink) is protected from artifact claims.
-- The result snapshot write (`src/fleet_rlm/result_snapshot.py`) starts before the database commit so the volume round-trip overlaps the transaction. The snapshot is a read cache never referenced by committed state: post-commit failures are logged and removed best-effort, and never roll back a committed Turn (`_reconcile_snapshot_after_commit`). Only Daytona provides a snapshot sink.
-- All owned side effects (reads, writes, removals, commit) pass through `_settle_owned()`, which shields the awaitable and waits through repeated caller cancellation, converting cancellation requests into `asyncio.CancelledError` only after the side effect finishes.
+`ArtifactPromotion.validate()` checks candidate ownership, Session/Run
+identity, access scope, byte limits, and path/metadata shape. The lifecycle
+reads candidate bytes through the Run Artifact sink, verifies the declared
+byte count and lower-cased SHA-256 checksum, and only then writes the durable
+Artifact path. The committed `ArtifactRef` is included in the durable
+`CommittedTurn`.
 
-## Failure settlement
+Candidate reads run concurrently, but integrity validation stays ordered so
+the first bad candidate fails safely. Candidate staging bytes are removed after
+commit when possible. A failure or cancellation removes staging and any
+already-written durable paths best-effort; no public Artifact row is committed.
 
-The service translates lifecycle intent into claim commands and returns `FailedRunReceipt` for all of them:
+### Result Snapshot
 
-| Method | Command | Meaning |
-| --- | --- | --- |
-| `finish(..., TurnFailure)` | `FailClaim` | Final terminal failure in one step |
-| `settle()` | `BeginSettlement` | Revoke commit authority, retain the claim for owned cleanup |
-| `revoke_claim()` | `RevokeClaim` | Idempotently classify a Run whose claim authority was lost (`stale_claim`) |
-| `complete_settling()` | `CompleteSettlement` | Release the retained claim only after cleanup finished |
-| `heartbeat()` | `HeartbeatClaim` | Refresh liveness; allowed only in `running`/`settling` |
+When Daytona preparation supplies a `ResultSnapshotSink`, the lifecycle derives
+`result.json` from the prediction and bounded usage. The write starts before
+the database commit so Volume latency overlaps the transaction. The commit
+requires the snapshot task to settle before returning, but a snapshot write
+failure after a durable commit is fail-soft: the Turn remains committed and
+partial snapshot bytes are removed best-effort.
 
-Each transition is wrapped in a fail-soft `Turn.claim_transition` MLflow span. A transition that returns no receipt raises `TurnStateError`, which the coordinator's heartbeat treats as immediate claim loss.
+The snapshot is private Run state under the Workspace Volume. It is not an
+Artifact, is not an API resource, and is not a replay source.
 
-Staging cleanup after a successful commit (`_settle_staging`) prefers the `TurnCleanupSupervisor` when available and falls back to inline removal when cleanup capacity is unavailable.
+### Atomic Turn Commit
 
-## Integration points
+The state store receives the `CommittedTurn` and promoted Artifact values in
+one commit operation. A successful receipt contains the committed checkpoint
+version, semantic durable parts, and Artifact references. The coordinator then
+projects the committed suffix into live Runtime Events.
 
-- Stores: `begin`, `commit`, `transition_claim`, and `request_cancel` are implemented in `src/fleet_rlm/persistence/repositories/turns.py` for both store kinds (see [Persistence](systems--persistence)); the claim policy itself lives in `src/fleet_rlm/chat/turn_claim.py`.
-- Artifacts: `ArtifactPromotion` and `RunArtifactSink` come from `src/fleet_rlm/artifacts/promotion.py`; the sinks are supplied by the prepared Run environment.
-- Committed shape: `commit_success()` in `src/fleet_rlm/chat/turn_detail_policy.py` pairs tool starts/terminals, appends `ArtifactPart`, `UsagePart`, optional `StructuredResultPart`, and the final `TextPart`, and stamps `schema_version=1` plus the current trace id.
+The commit boundary does not include immediate Session Workspace or Workspace
+Memory writes. Those are separate Workspace Volume state. Autonomous
+Memory Candidates are also not promoted before commit.
 
-## Entry points for modification
+After a successful commit, optional Run-scoped Memory Candidates are promoted
+on a best-effort basis. Candidate text is not copied into tracing metadata;
+promotion failure logs a bounded warning and never rolls back the Turn.
 
-- Change commit ordering or rollback behavior: `finish()` and the `_rollback`/`_settle_owned` helpers in `src/fleet_rlm/chat/turn_lifecycle.py`.
-- Change which executions are committable: `commit_success()` and its handlers in `src/fleet_rlm/chat/turn_detail_policy.py`.
-- Add a lifecycle command: extend `ClaimCommand` in `src/fleet_rlm/chat/turn_claim.py` and the `_TurnStateStore` protocol plus both stores.
+## Failure, cancellation, and rollback
 
-## Key source files
+For a failed, cancelled, or timed-out `RLMOutcome`, the lifecycle removes any
+Run-local Artifact Candidate staging bytes and sends a typed claim failure. It
+does not create a snapshot or promote an Artifact.
 
-| File | Role |
+For a `RunFailure` from preparation or execution, `finish()` immediately issues
+the corresponding `FailClaim`. For cancellation during execution, the
+coordinator first uses `settle()` to retain the claim while provider workers
+and prepared resources close. `complete_settling()` then makes the outcome
+durable.
+
+Cancellation is not allowed to interrupt owned side effects halfway through:
+`_settle_owned()` shields artifact reads/writes, snapshot writes, commit, and
+rollback until the operation reaches a known result. Repeated caller
+cancellation is remembered and re-raised after cleanup. If commit succeeds,
+the receipt and snapshot survive caller cancellation; if commit fails, written
+snapshot and Artifact paths are removed before the failure is settled.
+
+Cancelled attempts may persist a bounded tombstone containing a status, usage,
+and `Turn cancelled` text. The tombstone is listed as a normal user/assistant
+record only after cleanup completes, remains in Session history for audit, and
+does not contain live evidence or prevent a fresh retry with the same input.
+
+## Durable/private/live separation
+
+| Concern | Live | Durable | Private |
+| --- | --- | --- | --- |
+| Outcome | Runtime Events and terminal event | `CommittedTurn` or failure receipt | Native prediction object |
+| Artifacts | `artifact.created` only after promotion | Artifact metadata and bytes | Candidate staging path |
+| Snapshot | Not streamed as an Artifact | Optional private derivative | `sessions/{session_id}/runs/{run_id}/result.json` |
+| Cancellation | Abort/terminal event | Claim state and optional tombstone | Cancellation probe and task state |
+| Memory candidates | Bounded count/bytes metadata only | Post-commit Workspace Memory record if promotion succeeds | Run-local candidate until commit |
+
+## Focused tests
+
+| Behavior | Test path |
 | --- | --- |
-| `src/fleet_rlm/chat/turn_lifecycle.py` | Service, receipts, commit and rollback policy |
-| `src/fleet_rlm/chat/turn_claim.py` | Pure transition decisions and failure codes |
-| `src/fleet_rlm/chat/turn_detail_policy.py` | Outcome -> `CommittedTurn` normalization |
-| `src/fleet_rlm/persistence/repositories/turns.py` | Store implementations of `transition_claim` |
-| `src/fleet_rlm/result_snapshot.py` | Private commit-gated `result.json` derivative |
-
-## Related pages
-
-- [Turn pipeline](systems--turn-pipeline), claim state machine and package map
-- [Coordination](systems--turn-pipeline--coordination), how receipts become terminal events
-- [Preparation](systems--turn-pipeline--preparation), where artifact and snapshot sinks come from
-- [Persistence](systems--persistence), the SQL claim store
+| Idempotency and claim transitions | `tests/unit/backend/test_turn_claim_policy.py`, `tests/unit/backend/test_in_memory_turn_state.py` |
+| Artifact validation, publication, and atomic commit | `tests/unit/backend/test_turn_lifecycle.py` |
+| Snapshot overlap and post-commit failure | `tests/unit/backend/test_turn_lifecycle_settlement.py`, `tests/contracts/backend/test_result_snapshot_commit.py` |
+| Cancellation shielding and rollback | `tests/unit/backend/test_turn_lifecycle_cancellation.py` |
+| Tombstone durability and replay | `tests/unit/backend/test_turn_lifecycle_cancellation.py` |
+| Memory candidate post-commit behavior | `tests/unit/backend/test_turn_lifecycle.py`, `tests/unit/backend/chat/test_memory_candidate_promotion.py` |

@@ -1,33 +1,95 @@
 # Turn execution
+Active contributors: Zachary BENSALEM
 
-Submitting a Turn starts one streamed Run on a Session: the backend validates the request, claims the Turn atomically, executes one fresh native `dspy.RLM`, and streams typed evidence over SSE until exactly one terminal event. This page describes what the operator observes; pipeline internals live in [Turn pipeline](systems--turn-pipeline).
+A Turn is the durable unit of user work. The HTTP route accepts text and
+bounded capability references; the coordinator claims one Run, prepares
+Daytona resources and context, executes a fresh native DSPy RLM, then commits a
+typed result and any validated Artifacts.
 
-## Submission and validation
+## One Turn
 
-A Turn is submitted with `POST /api/sessions/{session_id}/turns` carrying an `Idempotency-Key` header, request text, attachment IDs, and Skill selections (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/routes/turns.py`). Before any streaming begins, the backend resolves the local workspace scope, validates attachments and zero-to-four exact Skill selections, and claims the Turn through `TurnLifecycle.begin()`. Failures here are ordinary HTTP errors (404, 409, 422, 503, 504); once the SSE `200` headers go out, all later failures appear as one sanitized terminal stream event.
+```mermaid
+flowchart TD
+    A["POST Turn + Idempotency-Key"] --> B["validate body and local scope"]
+    B --> C["claim Run or replay committed Run"]
+    C -->|new| D["prepare history, Attachments, Skills, Tools"]
+    D --> E["fresh dspy.RLM + caller-owned interpreter"]
+    E --> F["Runtime Events"]
+    F --> G["validate output and candidates"]
+    G --> H["promote Artifacts + commit Turn"]
+    H --> I["finish(stop)"]
+    C -->|replay| J["project committed parts"]
+    J --> K["finish(stop, delivery=replay)"]
+```
 
-## Streamed evidence kinds
+### 1. Request and claim
 
-During the Run, `RLMRunner` emits typed `RuntimeEvent` values (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/rlm/events.py`) and `api/sse.py` projects them to AI SDK UI v1 chunks. Operators see:
+FastAPI validates non-empty text (up to 100,000 characters), at most 32
+Attachments, and up to four unique exact Skill selections. `LocalScope`
+provides the process-local User and Workspace. `RunLifecycle.begin()` checks
+the Session, idempotency fingerprint, and active claim. An archived or missing
+Session is not executable.
 
-- Reasoning (`reasoning-start`/`reasoning-delta`) from DSPy callbacks.
-- Code (`data-rlm-code`) and output (`data-rlm-output`) observed at the interpreter boundary.
-- Tool calls (`tool-input-available`, `tool-output-available`, `tool-output-error`) with bounded metadata only.
-- Status, Skill activation (`data-skill`), attachment reads, warnings, Artifact notices, usage (`data-usage`), and the final answer text (`text-delta`).
+### 2. Preparation
 
-Reasoning, code, and output are preserved up to configured bounds; tool views expose only allowlisted fields, and provider failures use closed public messages.
+`TurnCoordinator.open()` starts claim heartbeats and prepares bounded Session
+history, Attachment metadata/context, Skill Cards, Workspace context, and
+host-owned Tools. The route emits transient preparation status while this
+completes. Preparation has the Turn deadline and a cleanup supervisor; a
+timeout records a durable timeout failure instead of leaving a claim behind.
 
-## Terminal outcomes
+### 3. Native execution
 
-Every Run ends with exactly one terminal event: `run.completed` on success, or `run.failed`, `run.cancelled`, or `run.timed_out` with a public failure message. A successful finish validates the typed result, promotes any Artifact Candidates, and commits atomically. A failed commit advances no Session history and publishes no Artifact.
+The runner creates one fresh RLM with the selected Root/Sub models and explicit
+Tools. Daytona supplies a caller-owned Interpreter. DSPy is invoked through
+`await rlm.acall(interpreter, **named_inputs)` for native RLMs. Runtime Events
+capture bounded reasoning, interpreter code/output, Tool activity, Skills,
+Attachment reads, warnings, usage, structured results, and answer text.
 
-## Timeline rendering
+The RLM input contains request text, bounded `session_context`, Skill Cards,
+Attachment metadata/context, Workspace values, and the Workspace Memory digest.
+Older Session messages are accessed through the bounded history Tool rather than
+being copied unboundedly into every prompt.
 
-In the terminal, evidence renders as a monochrome operator timeline in native scrollback (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/tools/fleet-tui/src/tui/projection.ts`). On reload, the durable `CommittedTurn` is the only replay source; the completed native trajectory reconciles any gaps between live observation and committed evidence (`/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/rlm/runner.py`).
+### 4. Finalization
 
-## Related pages
+`RunLifecycle.finish()` validates the typed prediction and output character
+budget, reads and checksum-validates private Artifact Candidates, promotes
+Artifacts, optionally writes a private result snapshot, and atomically commits
+the durable `CommittedTurn`. Optional autonomous Memory Candidate promotion
+happens only after the Turn Commit and cannot uncommit it.
 
-- [Idempotency and cancellation](features--idempotency-cancellation)
-- [Turn pipeline internals](systems--turn-pipeline)
-- [SSE stream contract](api--sse-stream)
-- [Turn sequence diagram](overview--architecture)
+If any commit-stage operation fails, staged Artifacts and snapshots are rolled
+back and the public result is `Turn could not be committed`. No public Turn or
+Artifact identity is exposed for an uncommitted result.
+
+### 5. Delivery and replay
+
+`TurnCoordinator` owns event ordering, heartbeat shutdown, terminal settlement,
+and cleanup. `api/sse.py` projects Runtime Events into typed AI SDK UI chunks.
+The durable `CommittedTurn` owns reload semantics. A retry that resolves to a
+committed Run is projected as `delivery=replay`, bypassing preparation and the
+RLM runner.
+
+## User-visible outcomes
+
+| Outcome | Live terminal | Durable state |
+| --- | --- | --- |
+| Completed | Evidence, answer, `finish(stop)` | Committed Turn and promoted Artifacts |
+| Execution failure | `error`, `finish(error)` | Failed Run state; no successful Turn |
+| Preparation timeout | `error`, `finish(error)` | Timeout failure and released/settled claim |
+| Cancellation | `abort` only | Bounded cancellation tombstone |
+| Idempotent retry | Replay evidence, `finish(stop)` | Existing committed Turn, no rerun |
+
+## Source and tests
+
+| Responsibility | Full repository-root path |
+| --- | --- |
+| Turn route | `src/fleet_rlm/api/routes/turns.py` |
+| Coordination and replay | `src/fleet_rlm/chat/turn_coordinator.py` |
+| Claim/commit lifecycle | `src/fleet_rlm/chat/run_lifecycle.py` |
+| Execution driver | `src/fleet_rlm/chat/run_execution.py` |
+| Native runner | `src/fleet_rlm/rlm/runner.py` |
+| Durable detail normalization | `src/fleet_rlm/chat/turn_detail_policy.py` |
+| Replay test | `tests/unit/backend/test_turn_coordinator_replay.py` |
+| Commit tests | `tests/unit/backend/test_turn_lifecycle.py` |

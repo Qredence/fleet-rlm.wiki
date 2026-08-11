@@ -1,137 +1,101 @@
-# Configuration
+# Configuration reference
 
-This page is the exhaustive field reference for `config/fleet.toml`, the one required, committed runtime policy file. Startup resolves exactly one profile by deep-merging `[defaults]` into `[profiles.<name>]`; unknown keys, missing values, and bad environment references fail startup. For the loading mechanics and the loopback settings editor, see [configuration architecture](systems--configuration).
+Active contributors: Zachary BENSALEM
 
-Sources of truth: `config/fleet.toml`, `src/fleet_rlm/config.py`, `docs/reference/configuration.md`.
+The authoritative policy is
+`config/fleet.toml`.
+`[config].default_profile` selects one profile; defaults are deep-merged with
+that profile. Only environment names written in the selected policy are read.
+Process exports win over `.env`, and ambient selectors or unreferenced
+`FLEET_*` values are ignored.
 
-## Root tables
+## Profiles and environment matrix
 
-| Table | Keys | Purpose |
-| --- | --- | --- |
-| `[config]` | `schema_version` (must be `1`), `default_profile` | Selects the active `[profiles.<name>]`; required when more than one profile exists. If exactly one profile exists, it is used without `default_profile`. |
-| `[defaults]` | application, runtime, llm, rlm, storage, daytona, logging, mlflow | Base policy merged with the selected profile. |
-| `[profiles.<name>]` | same tables as defaults | Per-profile overrides; validated against the same closed key set. |
+| Profile | Root/Sub models | Provider environment names | Other required references |
+| --- | --- | --- | --- |
+| `daytona` | `deepseek-v4-flash` / `deepseek-v4-flash` | `FLEET_DAYTONA_API_KEY`, `FLEET_OPENCODE_GO_API_KEY`, `FLEET_OPENCODE_GO_BASE_URL` | `FLEET_DATABASE_URL` when SQL persistence is configured; local MLflow uses fixed URI/experiment |
+| `daytona-recursive` | `deepseek-v4-flash` / `deepseek-v4-flash` | Same OpenCode Go names | Enables bounded `rlm_query`; default profile |
+| `daytona-managed` | `deepseek-v4-flash` / `deepseek-v4-flash` | `FLEET_DAYTONA_API_KEY`, `DATABRICKS_TOKEN`, `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | `FLEET_DATABASE_URL`, `FLEET_MLFLOW_EXPERIMENT_NAME`, `FLEET_MLFLOW_TRACE_CATALOG`, `FLEET_MLFLOW_TRACE_SCHEMA`, `FLEET_MLFLOW_TRACE_TABLE_PREFIX`, `FLEET_MLFLOW_TRACING_SQL_WAREHOUSE_ID` |
+| `daytona-bench` | `deepseek-v4-flash` / `deepseek-v4-flash` | `FLEET_DAYTONA_API_KEY`, `DATABRICKS_TOKEN`, `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | Benchmark-specific database; MLflow disabled |
+| `daytona-bench-40` | `deepseek-v4-flash` / `deepseek-v4-flash` | Same Databricks names | 40 root iterations; MLflow disabled |
 
-Strict rules enforced by `src/fleet_rlm/config.py`:
+The inherited model provider service is
+`uscentral.default.zencode-oai`. Interactive roles cap both model roles at
+16,000 tokens and disable caching; managed/benchmark roles cap both at 8,000
+tokens. The immutable Daytona Snapshot default is
+`fleet-rlm-python313-v5`.
 
-- Only `config`, `defaults`, and `profiles` are allowed at the document root.
-- `config.schema_version` must equal `1`.
-- Every table key is closed; unknown keys raise `FleetConfigurationError`.
-- Ambient environment variables such as `FLEET_CONFIG_PROFILE` and `FLEET_RUN_ENVIRONMENT` are never consulted. Only variables explicitly named by `*_env` references in the selected profile are read, with process exports winning over `.env` entries.
+## Policy keys
 
-## Sections and fields
-
-### `[defaults.application]`
-
-| Key | Default | Notes |
-| --- | --- | --- |
-| `name` | `"fleet-rlm"` | Application identity surfaced as `app_name`. |
-
-### `[defaults.runtime]`
-
-| Key | Default | Notes |
-| --- | --- | --- |
-| `environment` | `"daytona"` (Settings default) | `"deno"` or `"daytona"`; required per profile in practice. |
-| `turn_timeout_seconds` | `1800` | Wall-clock budget per Turn; must be > 0. |
-| `max_active_daytona_leases` | `8` | Process-wide interpreter lease bound; must be 1..8. |
-| `heartbeat_seconds` | `10` | Run claim heartbeat interval. |
-| `stale_after_seconds` | `60` | Claim staleness cutoff; must be at least 3x `heartbeat_seconds`. |
-
-### `[defaults.llm.root]` and `[defaults.llm.sub]`
-
-Root and Sub model roles with identical shape. A role may set `base_url` or `base_url_env`, never both.
-
-| Key | Default | Notes |
-| --- | --- | --- |
-| `model` | profile-specific | DSPy model id (`provider/model`); required. |
-| `api_key_env` | `"FLEET_LLM_API_KEY"` | Uppercase env var naming the API key; validated against `^[A-Z][A-Z0-9_]*$`. |
-| `base_url` | none | Literal OpenAI-compatible base; must start with `http://` or `https://`. |
-| `base_url_env` | none | Env var naming the base URL (alternative to `base_url`). |
-| `max_tokens` | none | Optional output-token cap, >= 1. |
-| `temperature` | none | Optional sampling temperature. |
-| `reasoning_effort` | none | `none`, `low`, `medium`, or `high`. |
-| `cache` | `true` | DSPy LM cache. |
-| `num_retries` | `3` | Transport retries, >= 0. |
-
-The parent task references vendor-style wire-protocol names (`openai_responses`, `openai_chat_completion`, `anthropic_messages`); in the committed code there is no `interface` field. Provider choice is encoded in the `model` id prefix, and `LLMRoleSettings.extra = "forbid"` rejects unknown keys, so an `interface` key would fail validation.
-
-### `[defaults.rlm]`
-
-| Key | Default | Notes |
-| --- | --- | --- |
-| `max_iterations` | `20` | DSPy `dspy.RLM` iteration cap. |
-| `max_llm_calls` | `50` | Total LM calls per Turn. |
-| `max_output_chars` | `10000` | Final `SUBMIT` output budget. |
-| `max_execution_output_chars` | `4000` | Interpreter stdout/stderr budget per execution. |
-| `execution_timeout_s` | `120` | Per-execution interpreter timeout. |
-| `recursion_max_depth` | `2` | `rlm_query(prompt)` nested depth; locked to `Literal[2]` in Settings. |
-| `recursion_max_calls` | `4` | Nested child call count cap. |
-| `recursion_max_prompt_chars` | `50000` | Nested prompt size budget. |
-| `recursion_child_max_iterations` | `8` | Child iteration cap. |
-| `recursion_child_max_llm_calls` | `12` | Child LM call cap. |
-| `recursion_child_max_output_chars` | `4000` | Child output budget. |
-| `verbose` | `true` | Host logger verbosity for native DSPy only; not SSE projection. |
-
-### `[defaults.storage]`
-
-| Key | Default | Notes |
-| --- | --- | --- |
-| `data_root` | `".fleet_rlm"` | Local data root (SQLite default location, logs). |
-| `max_upload_bytes` | `10485760` (10 MiB) | Attachment upload cap. |
-| `max_artifact_bytes` | `10485760` (10 MiB) | Artifact body cap. |
-| `database_url_env` | `"FLEET_DATABASE_URL"` | Env var naming the async SQLAlchemy URL. |
-
-### `[defaults.daytona]`
-
-| Key | Default | Notes |
-| --- | --- | --- |
-| `api_key_env` | `"FLEET_DAYTONA_API_KEY"` | Env var naming the Daytona key. |
-| `snapshot` | `"fleet-rlm-python313-v4"` | Must be immutable, ending in `-v<positive integer>`. |
-| `org_id` | none | Optional Daytona organization id. |
-| `volume_name` | `"fleet-volume"` | Workspace Volume name. |
-| `volume_mount_path` | `"/home/daytona/fleet"` | Sandbox mount path for the Volume. |
-
-### `[defaults.logging]`
-
-| Key | Default | Notes |
-| --- | --- | --- |
-| `level` | `"INFO"` | One of `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`; applied to `fleet_rlm` and `dspy` loggers. |
-
-### `[*.mlflow]` (optional per profile)
-
-Enable engineering observability; fail-soft and never changes Turn outcomes. For each of `experiment_name`, `trace_catalog`, `trace_schema`, `trace_table_prefix`, and `tracing_sql_warehouse_id`, a profile must set either the literal key or its `*_env` variant, never both.
-
-| Key | Notes |
+| Section | Keys |
 | --- | --- |
-| `tracing_enabled` | Boolean gate for DSPy autolog + tracking. |
-| `tracking_uri` | e.g. `http://127.0.0.1:5001` or `"databricks"`. |
-| `experiment_name` / `experiment_name_env` | Experiment. |
-| `expose_trace_id` | When true, `traceId` may appear on SSE `start`/`finish` metadata. |
-| `trace_catalog[_env]`, `trace_schema[_env]`, `trace_table_prefix[_env]`, `tracing_sql_warehouse_id[_env]` | Managed Unity Catalog trace-table coordinates. |
+| `application` | `name` |
+| `runtime` | `environment`, `live_enabled`, `turn_timeout_seconds`, `max_active_daytona_leases`, `heartbeat_seconds`, `stale_after_seconds` |
+| `llm.<root|sub>` | `model`, `model_provider_service`, `api_key_env`, `base_url` or `base_url_env`, `max_tokens`, `temperature`, `reasoning_effort`, `cache`, `num_retries` |
+| `rlm` | `max_iterations`, `max_llm_calls`, `max_output_chars`, `max_execution_output_chars`, `execution_timeout_s`, recursion limits, `autonomous_memory_categories`, `verbose` |
+| `storage` | `data_root`, `max_upload_bytes`, `max_url_bytes`, `max_artifact_bytes`, `database_url_env` |
+| `daytona` | `api_key_env`, `snapshot`, `org_id`, `volume_name`, `volume_mount_path` |
+| `logging` | `level` |
+| `mlflow` | `tracing_enabled`, `experiment_name`/`experiment_name_env`, `tracking_uri`, `expose_trace_id`, `async_logging`, `trace_sampling_ratio`, `trace_content_max_chars`, trace location values or env references |
 
-There is no `[defaults.observability]` table; observability policy lives under `mlflow`.
+## Default limits
 
-## Profile override mechanics
+| Setting | Default |
+| --- | ---: |
+| Turn timeout | 1,800 seconds |
+| Active Daytona leases | 8 |
+| Run heartbeat / stale threshold | 10 / 60 seconds |
+| Root iterations / LM calls | 20 / 50 |
+| Root output / execution output | 10,000 / 4,000 characters |
+| Interpreter execution timeout | 120 seconds |
+| Upload, URL source, Artifact bytes | 10 MiB each |
+| Recursive calls / prompt bound | 4 / 50,000 characters |
+| Recursive child iterations / LM calls / output | 8 / 12 / 4,000 characters |
+| MLflow readable field bound | 10,000 characters |
 
-Profiles deep-merge over defaults recursively. Any merged profile with missing required fields fails at startup. The `daytona-managed` profile additionally requires every referenced env var (`FLEET_DATABASE_URL`, `FLEET_DAYTONA_API_KEY`, root `DATABRICKS_TOKEN` and base URL, and the five managed MLflow references) to resolve to a non-empty value.
+`run_stale_after_seconds` must be at least three times
+`run_heartbeat_seconds`. Autonomous Memory Candidate categories default to an
+empty tuple, which disables proposals.
 
-| Profile | Env | Notable overrides |
-| --- | --- | --- |
-| `local-deno` | deno | `runtime.environment = "deno"`; inherits default `openai/deepseek-v4-flash-free` models and `FLEET_LLM_API_KEY`. |
-| `daytona` | daytona | Root `uscentral.default.deepseek-v4-flash`, Sub `uscentral.ai_gateway.databricks-qwen35-122b-a10b` (`temperature = 0`, `reasoning_effort = "none"`); `DATABRICKS_TOKEN` + `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL`; `max_tokens = 8000`; MLflow tracing to `http://127.0.0.1:5001`, experiment `fleet-rlm`. |
-| `daytona-managed` | daytona | Same models as `daytona`; `tracking_uri = "databricks"` with all five managed MLflow `*_env` references. |
-| `daytona-bench` | daytona | Both roles `databricks-qwen35-122b-a10b`, `cache = false`; no MLflow. |
-| `daytona-bench-40` | daytona | Same as `daytona-bench` plus `rlm.max_iterations = 40`. |
+## MLflow references
 
-## Environment variable naming
+The default MLflow policy enables tracing, exposes trace IDs, exports
+asynchronously, samples at `1.0`, and bounds readable content at 10,000
+characters. Local interactive profiles use:
 
-- `*_env` values must match `^[A-Z][A-Z0-9_]*$`; references are validated, not renamed.
-- Secret values never appear in TOML; only their variable names do, and `Settings` stores resolved secrets as `SecretStr`.
-- The committed file references: `FLEET_LLM_API_KEY`, `FLEET_DATABASE_URL`, `FLEET_DAYTONA_API_KEY`, `DATABRICKS_TOKEN`, `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL`, and for `daytona-managed` also `FLEET_MLFLOW_EXPERIMENT_NAME`, `FLEET_MLFLOW_TRACE_CATALOG`, `FLEET_MLFLOW_TRACE_SCHEMA`, `FLEET_MLFLOW_TRACE_TABLE_PREFIX`, `FLEET_MLFLOW_TRACING_SQL_WAREHOUSE_ID`.
+```toml
+[profiles.daytona.mlflow]
+tracing_enabled = true
+tracking_uri = "http://127.0.0.1:5001"
+experiment_name = "fleet-rlm"
+```
 
-## Related pages
+Managed profiles use `tracking_uri = "databricks"` and the six
+`FLEET_MLFLOW_*` names in the matrix. Benchmark profiles override
+`tracing_enabled = false`.
 
-- [Configuration architecture](systems--configuration)
-- [Observability](systems--observability)
-- [Data models](reference--data-models)
-- [REST endpoints](api--rest-endpoints)
+## Editing and validation
+
+The loopback Settings API edits only allowlisted non-secret TOML fields. It
+uses a SHA-256 revision, validates all profiles, preserves comments, writes
+atomically, and takes effect after restart. It cannot edit autonomous Memory
+categories through the settings field list and never resolves secret values.
+
+```bash
+uv run python scripts/db_init.py
+uv run alembic check
+make check
+```
+
+## Source map
+
+| Concern | Full path |
+| --- | --- |
+| Policy file | `config/fleet.toml` |
+| Resolver and profile contracts | `src/fleet_rlm/config.py` |
+| Editable policy service | `src/fleet_rlm/config_policy.py` |
+| Configuration tests | `tests/unit/backend/test_config.py` |
+| Policy editor tests | `tests/unit/backend/test_config_policy.py` |
+
+See [Configuration system](systems--configuration) and
+[Profiles and policy](features--profiles-and-policy).

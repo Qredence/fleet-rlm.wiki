@@ -1,49 +1,63 @@
-# Pitfalls
+# Engineering pitfalls
 
-The known ways to break fleet-rlm. Each entry names the trap, the file evidence, and what happens if you ignore it. Most of these are consequences of the rules in [design decisions](background--design-decisions).
+These are recurring failure modes, not hypothetical style warnings. The
+implementation and tests named below are the current guardrails.
 
-## Bumping dspy casually
+## Transport replay is not persistence
 
-`dspy==3.3.0b1` in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/pyproject.toml` is an exact pre-release pin. The inline comment explains: 3.3.0b1 adds `SandboxSerializable` (#9411) used for native RLM large-input handling, and the runtime relies on private RLM internals. Bumping without revalidating `rlm/dspy_contract.py` and `rlm/dspy_interpreter_contract.py` can silently change interpreter behavior. `.github/workflows/check-dspy-pin.yml` runs as a watchdog against accidental drift; there is no reason to fight it.
+SSE chunks can be duplicated, corrected, or observed before commit. Storing
+them as the durable answer would make replay depend on timing. Keep projection
+in `src/fleet_rlm/api/sse.py` and durable semantic parts in
+`src/fleet_rlm/sessions/assistant_parts.py`.
 
-## Writing max_iters instead of max_iterations
+## Stream terminal ordering races with claims
 
-Under pinned DSPy 3.3.0b1 the RLM parameter is `max_iterations`, not `max_iters` (see its use in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/rlm/runner.py` line 627). Code, docs, or prompts using the old name either fail or silently do not bound the loop.
+A heartbeat loss, cancellation, or claim revocation can race a successful
+commit. `src/fleet_rlm/chat/turn_coordinator.py` must settle the stream only
+after `src/fleet_rlm/chat/run_lifecycle.py` has established the committed
+terminal result. Tests in `tests/unit/backend/test_turn_coordinator_failures.py`
+and `tests/unit/backend/test_turn_lifecycle.py` protect this ordering.
 
-## Relying on ambient selector environment variables
+## TOCTOU applies to Volume files
 
-`FLEET_CONFIG_PROFILE` and `FLEET_RUN_ENVIRONMENT` are silently ignored. Only `config/fleet.toml` and `[config] default_profile` select runtime policy, and only environment variables a profile explicitly references supply values. Your export does nothing, the app starts with the TOML profile, and you spend an hour debugging the wrong configuration. This fail-closed behavior is deliberate.
+Stat-then-read and stat-then-write operations can observe a different file or
+inode on a provider-backed Volume. Workspace helpers revalidate identity and
+use expected SHA-256 values where applicable. The relevant boundaries are
+`src/fleet_rlm/daytona/workspace_fs.py`,
+`src/fleet_rlm/daytona/workspace_agent.py`, and
+`src/fleet_rlm/files/workspace_tools.py`.
 
-## Expecting startup to migrate the database
+## WORM-like providers do not behave like local disks
 
-Live PostgreSQL startup never calls `create_all` and never runs migrations. Startup against an unmigrated database fails. Run Alembic upgrades first; `alembic check` against an upgraded empty database is the drift gate.
+Some Volume backends reject atomic `os.replace`, directory recreation, or a
+file-only cleanup assumption. The Volume implementation therefore has a
+non-atomic overwrite fallback and residue-free recreation paths. Do not
+replace those with local-filesystem shortcuts without running
+`tests/unit/backend/files/test_workspace_fs.py`.
 
-## Setting retired FLEET_* variables
+## Stale claims are not proof of failure
 
-`create_app()` in `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/app.py` runs `_reject_retired_environment_variables()`: if any name in `_RETIRED_ENVIRONMENT_VARIABLES` is present in `os.environ`, startup raises `ValueError("retired Fleet environment variable(s): ...")`. Old `.env` files break the process rather than being ignored.
+A stale heartbeat can be detected while the worker is finishing. Claim and
+liveness policy belongs behind the persistence helpers, not in route handlers.
+Commit wins over racing claim revocation; inspect
+`src/fleet_rlm/persistence/` and the Run pipeline tests before changing it.
 
-## Assuming workspace overwrite is atomic
+## Generated contracts drift easily
 
-Daytona volume backends that reject atomic `os.replace` fall back to a non-atomic overwrite: if only the file `fsync` fails after the copy, the new content is kept. A crash mid-write can leave torn state on such backends; readers see whatever was last flushed, and memory appends against torn state fail closed.
+`openapi.yaml` and `tools/fleet-tui/src/generated/openapi.ts` are generated.
+Hand edits hide API drift. Change the source schema, run `make api-sync`, then
+run `make api-check` and the TUI contract lane.
 
-## Assuming memory appends are coordinated across processes
+## Provider details must not cross the API boundary
 
-`MEMORIES.md` append serialization is process-local. Two Fleet processes writing to the same mounted workspace volume are not coordinated, so concurrent cross-process append is not guaranteed. The invariant document notes the live cross-Sandbox, cross-Session proof is gated and has not been run. Running a second Fleet instance against a shared volume risks interleaved or lost memory records.
+Raw exception strings can contain endpoints, credentials, or Daytona internals.
+Use the sanitized error helpers in `src/fleet_rlm/api/errors.py` and the
+startup diagnostics boundary instead of exposing `str(exc)` from a route.
 
-## Leaking str(exc) to clients
+## Recursive execution needs ownership
 
-Sanitize prepare, startup, and provider errors. Returning a raw exception string, stack trace, or Daytona or provider detail through the API leaks credentials and internals, and violates the sanitized-closed-error rule: failure must produce exactly one sanitized terminal event.
-
-## Reaching for litellm directly
-
-Application code goes through `dspy.LM` for provider access. `litellm` exists in the tree only as a DSPy transitive dependency, pinned with a uv override floor (`>=1.87.0`) purely to clear CVEs. Importing it from `src/` adds an unowned second path to providers and bypasses the contract modules.
-
-## Sharing interpreters across Runs
-
-A fresh custom interpreter is constructed per Turn (Daytona) or `interpreter=None` (Deno); the Interpreter Lease is held through finalization and released during coordinator cleanup. Sharing an interpreter across Runs, or across concurrent Turns, leaks state between Sessions and breaks the isolation the Telemetry-free Deno path relies on.
-
-## Related
-
-- [Design decisions](background--design-decisions) for the rules behind each trap
-- [Patterns and conventions](how-to-contribute--patterns-and-conventions) for the safe habits that avoid them
-- [Configuration system](systems--configuration) for the profile model referenced above
+Each child RLM needs a bounded depth and a distinct interpreter lease. The
+caller owns the interpreter positionally, while Fleet or the child lease owns
+shutdown. Changes in `src/fleet_rlm/rlm/runner.py` or
+`src/fleet_rlm/daytona/recursive_child_runtime.py` should preserve those
+ownership rules.

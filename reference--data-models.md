@@ -1,78 +1,92 @@
-# Data models
+# Data models and durable payloads
 
-This page lists the durable shapes of the backend: SQLAlchemy ORM rows, the migration baseline, the `CommittedTurn` part taxonomy, the `RuntimeEvent` union, and the result snapshot contract. Sources: `src/fleet_rlm/persistence/models.py`, `src/fleet_rlm/sessions/committed_turn.py`, `src/fleet_rlm/rlm/events.py`, `src/fleet_rlm/result_snapshot.py`, `migrations/versions/`. For engine, repository, and lifecycle behavior see [persistence internals](systems--persistence).
+Active contributors: Zachary BENSALEM
 
-## ORM tables
+Fleet separates domain values, SQL rows, Volume bytes, and public transport
+chunks. `CommittedTurn` is the replay source; an SSE frame is never the
+storage schema.
 
-All tables use UUID primary keys (client-generated `uuid4`), timezone-aware timestamps, and portable SQLAlchemy `JSON` columns. Foreign keys cascade on delete.
+## SQL row inventory
 
-| Table | Class | Columns of note | Constraints |
-| --- | --- | --- | --- |
-| `fleet_users` | `UserRow` | `id`, `external_subject` (unique, nullable), `created_at` | unique `external_subject` |
-| `fleet_workspaces` | `WorkspaceRow` | `id`, `name` (default `"default"`), `created_at` | none |
-| `fleet_sessions` | `SessionRow` | `user_id` FK, `workspace_id` FK, `status` (default `active`), `title`, `checkpoint_version` | index on `(workspace_id, updated_at)` |
-| `fleet_turns` | `TurnRow` | `session_id` FK, `run_id`, `sequence`, `role` (`user`/`assistant`), `user_input_json`, `committed_turn_json` | unique `(session_id, sequence)`; unique `(run_id, role)`; check: user rows carry input only, assistant rows carry committed turn only; index on `(session_id, sequence)` |
-| `fleet_runs` | `RunRow` | `session_id` FK, `status`, `idempotency_key`, `input_fingerprint`, `base_checkpoint_version`, `commit_checkpoint_version`, `claim_owner`, `claim_heartbeat_at`, `cancel_requested_at`, `failure_code`, `failure_public_message`, `failure_usage_json`, `terminal_intent`, `recovery_metadata_json`, `finished_at` | status in `running/settling/completed/failed/cancelled/timeout`; fingerprint length 64; terminal shape check per status; partial unique index one live Run per session; partial unique idempotency index on `running/settling/completed`; recovery scan index on `(status, claim_heartbeat_at)` |
-| `fleet_sandbox_bindings` | `SandboxBindingRow` | `session_id` FK (unique), `sandbox_id`, `workspace_id`, `volume_id`, `volume_subpath`, `mount_path`, `provider_state`, `last_verified_at` | unique `session_id` |
-| `fleet_attachments` | `AttachmentRow` | `workspace_id` FK, `user_id` FK, `filename`, `content_type`, `byte_size`, `checksum_sha256`, `storage_ref` | `byte_size >= 0`; checksum length 64 |
-| `fleet_artifacts` | `ArtifactRow` | `workspace_id` FK, `user_id` FK, `session_id` FK, `run_id` FK, `kind` (default `text`), `title`, `media_type`, `byte_size`, `checksum_sha256`, `storage_ref` | `byte_size >= 0`; checksum length 64 |
-| `fleet_skills` | `SkillRow` | `workspace_id` FK (nullable), `name`, `version`, `trust`, `visibility`, `metadata_json` | retained row; active bundled catalog is in memory |
-
-## Migration baseline
-
-Alembic owns the live schema; `create_tables` is restricted to explicit SQLite test helpers.
-
-| Revision | File | Change |
+| Row | Main fields | Relationships and constraints |
 | --- | --- | --- |
-| `019f5b3c96bd` | `migrations/versions/019f5b3c96bd_canonical_coordinated_turn_baseline.py` | Fresh canonical coordinated-Turn baseline for all tables above |
-| `019f7950a1b2` | `migrations/versions/019f7950a1b2_add_turn_settling_recovery.py` | Adds the `settling` status and recovery fields for Turn settlement |
-| `019f8c1d2e3f` | `migrations/versions/019f8c1d2e3f_add_run_recovery_scan_index.py` | Adds the `(status, claim_heartbeat_at)` recovery scan index |
+| `UserRow` | UUID, optional `external_subject`, `created_at` | Unique external subject |
+| `WorkspaceRow` | UUID, name, `created_at` | Parent scope |
+| `SessionRow` | UUID, user/workspace IDs, status, title, checkpoint, timestamps | Cascades from User/Workspace; status is active/archived in domain |
+| `TurnRow` | UUID, Session/Run IDs, sequence, role, user JSON or committed JSON | Exactly one JSON body by role; unique sequence and Run role |
+| `RunRow` | UUID, status, idempotency key, input fingerprint, checkpoints, claim/liveness, failure, recovery | Conditional unique indexes enforce one live idempotency key and one active Run |
+| `SandboxBindingRow` | Session, Sandbox, Workspace, Volume, subpath, mount, provider state | One binding per Session |
+| `AttachmentRow` | Scope IDs, filename/type, size, SHA-256, private storage ref | Metadata authorization is SQL; bytes are outside SQL |
+| `ArtifactRow` | User/Workspace/Session/Run IDs, kind/title/type, size, SHA-256, private storage ref | Inserted only in successful Turn commit |
+| `SkillRow` | Optional Workspace, name/version/trust/visibility, metadata JSON | Retained metadata; active bundled catalog is process memory |
 
-## CommittedTurn parts
+## Domain values
 
-`CommittedTurn` (`schema_version = 1`) is the sole durable semantic result of a successful Run, stored in `fleet_turns.committed_turn_json` via `CommittedTurnCodec`. Parts must be in canonical band order: execution parts, then artifacts, then usage, then at most one structured result, then exactly one final text part. Optional aggregate field `trace_id`.
-
-| Part | Type tag | Key fields |
-| --- | --- | --- |
-| `StepPart` | `step` | `state` (`started`/`finished`), `step` >= 1, `duration_ms` |
-| `ReasoningPart` | `reasoning` | `text`, optional `step` |
-| `CodePart` | `code` | `code`, optional `step` |
-| `OutputPart` | `output` | `output`, optional `step` |
-| `ToolCallPart` | `tool_call` | `tool_call_id`, `tool_name`, `state` (`completed`/`failed`), `input`, `output`, `error` (failed requires error; completed forbids it) |
-| `SkillPart` | `skill` | `skill_id`, `name`, `phase` (`activated`/`loaded`), `version`, `trust` (activated requires it; loaded forbids it), `affordances` |
-| `AttachmentPart` | `attachment` | `attachment_id`, `phase` (`selected`/`read`), `filename`, `byte_size` |
-| `WarningPart` | `warning` | `message`, optional `code` |
-| `ArtifactPart` | `artifact` | `artifact_id`, `kind` (`text`/`markdown`/`json`), `title`, `media_type`, `byte_size`, `checksum_sha256` (64 lowercase hex) |
-| `UsagePart` | `usage` | validated `RLMUsage`; exactly one per Turn |
-| `StructuredResultPart` | `structured_result` | `schema_id`, `schema_version`, `value`; at most one per Turn |
-| `TextPart` | `text` | non-blank final `text`; exactly one, always last |
-
-## RuntimeEvent union
-
-`RuntimeEvent` is an immutable envelope (`schema_version = 1`, `event_id`, `run_id`, `session_id`, `sequence`, `timestamp`) wrapping one of 23 closed detail kinds in `src/fleet_rlm/rlm/events.py`. The `EventRecorder` enforces strictly increasing sequences and exactly one terminal detail.
-
-| Category | Kinds |
+| Value | Meaning |
 | --- | --- |
-| Run lifecycle | `run.started`, `run.completed`, `run.failed`, `run.cancelled`, `run.timed_out` (the last four are terminal) |
-| Status and steps | `status`, `step.started`, `step.finished` |
-| RLM observation | `rlm.reasoning`, `rlm.code`, `rlm.output` |
-| Tool activity | `tool.started`, `tool.completed`, `tool.failed` |
-| Skills and attachments | `skill.activated`, `skill.loaded`, `attachment.read` |
-| Result content | `artifact.created`, `usage`, `structured.result`, `text.delta`, `text.completed` |
-| Diagnostic | `warning` |
+| `SessionRecord` | Owned Session catalog projection |
+| `TurnInput` | Request text and bounded input metadata, encoded into `user_input_json` |
+| `CommittedTurn` | Durable assistant text, typed assistant parts, usage and result projection |
+| `HistoryMessage` / `SessionHistory` | Ordered read projection used as bounded RLM context |
+| `RunClaim` / `ClaimedRun` | Input fingerprint, access scope, proposed Run ID, claim token, history, cancellation probe |
+| `CommittedTurnReceipt` | Run ID, checkpoint version, committed Turn, promoted Artifact refs |
+| `ArtifactRef` | Public-safe Artifact identity, media type, size, checksum, and owning Session/Run |
+| `RunFailure` | Terminal status, closed failure code, public message, bounded usage |
+| `ReconciliationSummary` | Candidate, recovered, fence-failure, skipped, and budget-exhausted counts |
 
-`RunFailed.code` is one of `preparation_failed`, `execution_failed`, `commit_failed`, `protocol_error`, `unavailable`, with a closed set of public messages.
+`TurnInputCodec` and `CommittedTurnCodec` validate JSON at the repository
+boundary. Stored role shape is checked both by SQL constraints and by the
+repository decoder. Invalid persisted shape fails closed instead of being
+silently repaired.
 
-## Result snapshot schema
+## Run state model
 
-`encode_result_snapshot` in `src/fleet_rlm/result_snapshot.py` produces the private commit-gated `result.json` derivative, written only by the Daytona environment through a `ResultSnapshotSink`. Schema version 1 fields: `session_id`, `run_id`, `contract_id`, `contract_version` (from the signature `PredictionResult`), `outputs`, and validated `usage`. Encoding is deterministic UTF-8 JSON (sorted keys, no NaN). It is not an Artifact and not an API resource.
+```text
+running --begin settlement--> settling --complete--> completed
+   |                              |                  |
+   |                              +----------------> failed/cancelled/timeout
+   +------------------------------------------------> failed/cancelled/timeout
+```
 
-## API DTOs
+`running` owns a claim and heartbeat. `settling` retains a terminal intent and
+recovery metadata while cleanup/commit settlement finishes. `completed` has a
+checkpoint and durable Turns. Terminal failure releases the claim and retains a
+bounded failure code. Cancellation may write a user row plus assistant
+tombstone so Session history remains truthful.
 
-Request and response DTOs for the HTTP surface live in `src/fleet_rlm/api/schemas.py`; the wire contract is generated into `openapi.yaml` by `make api-sync`. See [REST endpoints](api--rest-endpoints) and [the SSE stream](api--sse-stream).
+## Storage references
 
-## Related pages
+Attachment and Artifact `storage_ref` values point to private Workspace
+Volume or local storage locations. They are not returned as general filesystem
+paths. Artifact metadata becomes visible only after `RunLifecycle.finish()`
+promotes the candidate and commits the SQL rows. Session Workspace and
+Workspace Memory are immediate Volume state and intentionally do not require a
+successful Turn Commit.
 
-- [Persistence internals](systems--persistence)
-- [Configuration reference](reference--configuration)
-- [Glossary](overview--glossary)
+The private successful-run `result.json` snapshot is a derivative for recovery
+or debugging. It is commit-gated, is not an Artifact row, and is not a public
+API resource.
+
+## Public versus durable contracts
+
+`src/fleet_rlm/rlm/events.py` defines transport-neutral Runtime Events.
+`src/fleet_rlm/api/ui_stream.py` defines AI SDK UI v1 chunks. The SSE projector
+serializes those chunks for the client, while
+`src/fleet_rlm/sessions/assistant_parts.py` defines the separate durable
+assistant-part union. The pi-tui reload path hydrates from committed Turns, not
+from captured SSE frames.
+
+## Source map
+
+| Concern | Full path |
+| --- | --- |
+| SQL ORM rows | `src/fleet_rlm/persistence/models.py` |
+| Session/Turn domain records | `src/fleet_rlm/sessions/models.py` |
+| Durable Turn codec | `src/fleet_rlm/sessions/committed_turn.py` |
+| Durable assistant parts | `src/fleet_rlm/sessions/assistant_parts.py` |
+| Run lifecycle values | `src/fleet_rlm/chat/run_lifecycle.py` |
+| SQL codecs/mappers | `src/fleet_rlm/persistence/repositories/run_codec.py` |
+| Artifact domain values | `src/fleet_rlm/artifacts/models.py` |
+
+See [Persistence](systems--persistence), [Sessions and history](systems--sessions-history),
+and [Artifacts](systems--artifacts).

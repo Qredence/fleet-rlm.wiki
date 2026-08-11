@@ -1,16 +1,21 @@
-# Background
+# Background and design rationale
 
-Rationale and cautionary knowledge for the fleet-rlm backend: why the architecture looks the way it does, and the known ways to break it.
+These pages explain why the current architecture has its seams. They are
+different from the [lore](lore): lore records what Git says happened and
+when; background records the engineering rationale that remains relevant now.
 
-## What this section covers
+## Rationale map
 
-The [overview](overview--architecture) pages describe what the system is, and [lore.md](lore) tells the story of how it got here. This section records something different: the reasoning behind load-bearing rules, and the traps that catch contributors who do not know them.
+- [Design decisions](background--design-decisions) explains native DSPy, Daytona,
+  composition, live-versus-durable contracts, and Run ownership.
+- [Pitfalls](background--pitfalls) records failure modes that shaped those decisions.
+- [Migration context](background--migration-context) records dated hard cutovers and
+  removed surfaces without presenting them as current APIs.
 
-## Pages
+## Current reading order
 
-- [Design decisions](background--design-decisions) — the invariants the backend enforces, with file evidence and the reasoning behind each one, drawn from `docs/agent-harness/architecture-invariants.md` and `docs/adr/0003-dspy-program-composition.md`.
-- [Pitfalls](background--pitfalls) — the failure modes that come from violating those decisions: pinned pre-release DSPy, fail-closed config, non-atomic workspace writes, and more.
-
-## How to use it
-
-Read design decisions before changing anything under `src/fleet_rlm/rlm/`, `src/fleet_rlm/daytona/`, or `src/fleet_rlm/chat/`. Read pitfalls before bumping a dependency, renaming an environment variable, or touching Turn settlement. If you are looking for how to write code that follows these rules day to day, see [patterns and conventions](how-to-contribute--patterns-and-conventions).
+Start with [system architecture](overview--architecture), then read the
+[Turn pipeline](systems--turn-pipeline) and
+[RLM runtime](systems--rlm-runtime). Use this section when a
+boundary seems more elaborate than a direct implementation: the complexity is
+usually protecting replay, provider isolation, or evidence integrity.

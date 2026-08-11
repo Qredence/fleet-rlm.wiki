@@ -1,102 +1,118 @@
 # REST endpoints
+Active contributors: Zachary BENSALEM
 
-This page lists every HTTP endpoint per router with request and response models. All models come from `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/schemas.py`; all 4xx and 5xx responses use the closed `ErrorResponse {code, message}` shape from `api/errors.py`.
+The API is intentionally small and resource-oriented. All identifiers are
+opaque UUIDs inside the process-local scope; clients cannot use them to select
+another Workspace or address a Daytona Sandbox directly.
 
-## Turns: `api/routes/turns.py`
+## Sessions and turns
 
-| Method | Path | Request | Response | Errors |
-| --- | --- | --- | --- | --- |
-| POST | `/api/sessions/{session_id}/turns` | `CreateTurnRequest` + `Idempotency-Key` header | SSE stream of `FleetUIMessageChunk` (see [SSE stream](api--sse-stream)) | 404 `session_not_found`, 409 `turn_in_progress` / `idempotency_mismatch`, 422 `invalid_skill_selection` / `invalid_request`, 503 `turn_unavailable`, 504 `turn_preparation_timeout` |
-
-`CreateTurnRequest` is `extra="forbid"`: `text` (1 to 100,000 chars, non-whitespace), `attachment_ids` (max 32 unique UUIDs), and `skill_selections` (max 4 unique `SkillSelectionRequest` entries, each an `id` plus a version-pinned `expected_version`). The endpoint prepares the Turn before FastAPI commits the SSE response, so protocol headers (`x-vercel-ai-ui-message-stream: v1`, `X-Fleet-Run-ID`) are set only after preparation succeeds. Failures before streaming return JSON errors with `X-Request-ID` and `X-Correlation-ID` headers.
-
-## Sessions: `api/routes/sessions.py`
-
-| Method | Path | Request | Response | Errors |
-| --- | --- | --- | --- | --- |
-| POST | `/api/sessions` | `SessionCreateRequest` (`title` optional, max 255) | 201 `SessionDetailResponse` | - |
-| GET | `/api/sessions` | Query: `status`, `search`, `limit` (1-100, default 20), `offset` | `SessionListResponse` (`items`, `total`, `has_more`) | - |
-| GET | `/api/sessions/{session_id}` | - | `SessionDetailResponse` | 404 session not found |
-| PATCH | `/api/sessions/{session_id}` | `SessionPatchRequest` (`title`, `status` in `active`/`archived`) | `SessionDetailResponse` | 404, 422 no fields / empty title / bad status |
-| GET | `/api/sessions/{session_id}/turns` | Query: `limit` (1-200, default 50), `after_sequence` | `SessionTurnPageResponse` (`items` of `UIMessageResponse`, `next_after_sequence`) | 404 |
-
-Turn history rows are converted to AI SDK UI message shape by `api/ui_message.py`: user rows become `UIMessageResponse` with a `text` part, assistant rows carry the closed part vocabulary (`text`, `reasoning`, `dynamic-tool`, `step-start`, and the `data-*` types) plus optional metadata.
-
-## Attachments: `api/routes/attachments.py`
-
-| Method | Path | Request | Response | Errors |
-| --- | --- | --- | --- | --- |
-| POST | `/api/attachments` | multipart `attachment` file | 201 `AttachmentResponse` | 400 `attachment_invalid`, 503 `attachment_unavailable` |
-| GET | `/api/attachments/{attachment_id}` | - | `AttachmentResponse` | 404 `attachment_not_found`, 503 |
-
-`AttachmentResponse` is metadata only (`id`, `filename`, `content_type`, `byte_size`, `checksum_sha256`); storage references stay private.
-
-## Artifacts: `api/routes/artifacts.py`
-
-| Method | Path | Response | Errors |
+| Method and path | Request | Success response | Important failures |
 | --- | --- | --- | --- |
-| GET | `/api/artifacts/{artifact_id}` | `ArtifactResponse` | 404 `artifact_not_found`, 503 `artifact_unavailable` |
-| GET | `/api/artifacts/{artifact_id}/content` | Raw bytes with `Content-Disposition`, checksum `ETag`, `nosniff` | 404, 503 |
+| `POST /api/sessions` | `{ "title"?: string }` | `201` Session detail (`New Session` is the default title) | `422` malformed body |
+| `GET /api/sessions` | `status`, `search`, `limit` 1–100, `offset` | Paged Session summaries | `422` invalid query |
+| `GET /api/sessions/{session_id}` | UUID path | Session detail | `404` `Session not found` |
+| `PATCH /api/sessions/{session_id}` | `title` and/or `status` (`active`/`archived`) | Updated Session detail | `404` missing; `422` empty/invalid update |
+| `GET /api/sessions/{session_id}/turns` | `limit` 1–200, optional `after_sequence` | UIMessage page and continuation cursor | `404` missing Session |
+| `POST /api/sessions/{session_id}/turns` | `Idempotency-Key` (1–128 chars); body below | `200` `text/event-stream` | Structural body errors are `422`; open-time domain failures are SSE errors |
 
-There is no public artifact creation route; artifacts are promoted only inside the successful Turn commit (see [Artifacts](systems--artifacts)).
+Turn bodies are closed and bounded:
 
-## Skills: `api/routes/skills.py`
+```json
+{
+  "text": "Inspect the selected records",
+  "attachment_ids": ["..."],
+  "skill_selections": [
+    {"id": "...", "expected_version": "1.2.0"}
+  ]
+}
+```
 
-| Method | Path | Response | Errors |
+`text` is 1–100,000 characters and must contain non-whitespace text. A Turn
+may select at most 32 unique Attachments and at most four unique exact Skill
+versions. Omitting `skill_selections` advertises the bounded catalog for
+progressive loading. Supplying selections preloads and authorizes only those
+IDs and versions. Structurally invalid selections return `422`; catalog
+rejection is intentionally deferred into the stream as the generic
+`Invalid Skill selection` error.
+
+## Attachments and Artifacts
+
+| Method and path | Request | Success response | Important failures |
 | --- | --- | --- | --- |
-| GET | `/api/skills?q=` | `list[SkillCardResponse]` ranked by query-term matches | - |
-| GET | `/api/skills/{skill_id}` | `SkillCardResponse` | 404 skill not found |
+| `POST /api/attachments` | Multipart `attachment` upload | `201` metadata: id, filename, type, byte size, checksum | `400` `attachment_invalid`; `503` storage unavailable |
+| `GET /api/attachments/{attachment_id}` | UUID path | Owned Attachment metadata | `404` or `503` |
+| `GET /api/artifacts/{artifact_id}` | UUID path | Committed Artifact metadata | `404` or `503` |
+| `GET /api/artifacts/{artifact_id}/content` | UUID path | Verified bytes with media type, ETag, disposition, and `nosniff` | `404` or `503` |
 
-Cards expose discovery metadata only (name, description, scope, version, trust, affordances, `resources_available`); instructions load progressively inside the runtime.
+There is no `POST /api/artifacts`. A host Tool creates a private Artifact
+Candidate during a Turn. `RunLifecycle.finish()` validates its size and
+checksum, promotes it, and publishes its identity only with a successful Turn
+Commit. Failed, cancelled, timed-out, or uncommitted candidates are not API
+Artifacts.
 
-## Runs: `api/routes/runs.py`
+## Workspace files and Volume view
 
-| Method | Path | Response | Errors |
+The files API is restricted to the process-local Workspace's durable `files/`
+root. Paths are relative, bounded, safe-path validated, and never follow
+symlinks.
+
+| Method and path | Request or query | Success response | Important failures |
 | --- | --- | --- | --- |
-| PUT | `/api/runs/{run_id}/cancellation` | `CancellationResponse` (`run_id`, `state` in `requested` / `already_requested` / `already_terminal`) | 404 `run_not_found` |
+| `GET /api/files` | `path`, `limit`, optional `after` | Entries, truncation flag, cursor | `400` invalid; `404` missing; `503` unavailable |
+| `GET /api/files/stat` | `path` | Entry metadata and SHA-256 | Same |
+| `GET /api/files/content` | `path`, optional `cursor`, `max_chars` | One bounded UTF-8 page | Same |
+| `PUT /api/files/content` | `path`, `content`, required `overwrite`, optional `expected_sha256` | Fresh entry metadata | `409` stale/existing conflict; `400` invalid |
+| `POST /api/files/append` | `path`, `content`, optional checksum | Fresh entry metadata | `409` stale precondition; `400` invalid |
+| `PATCH /api/files/content` | `path`, unique `old`, `new`, optional checksum | Fresh entry metadata and checksum | `409` absent/ambiguous old text or stale checksum |
+| `DELETE /api/files/content` | `path`, optional checksum | `{ "ok": true, "path": "..." }` | `409` non-empty directory or stale checksum |
+| `GET /api/volume/tree` | `root`, `max_depth` 1–32, `max_files` 1–10,000 | Logical paths and bounded directory list | `400` escape/invalid; `503` unavailable |
 
-Cancellation is durable and idempotent against the Run row.
+`DELETE` removes only a regular file or an empty directory; there is no
+recursive delete. `PATCH` requires exactly one match. `expected_sha256` makes
+mutations safe to chain from a prior stat/read. The Volume route is a
+read-only logical view, not a general filesystem browser.
 
-## Settings: `api/routes/settings.py`
+## Skills and Run cancellation
 
-Both routes are guarded by `require_loopback_client`; non-loopback or proxied requests get 403 `settings_local_only`.
+| Method and path | Request | Success response | Important failures |
+| --- | --- | --- | --- |
+| `GET /api/skills` | Optional ranking query `q` | Bounded system Skill Cards | `503` if catalog is unavailable |
+| `GET /api/skills/{skill_id}` | UUID path | One Card, without instructions/resources | `404` `Skill not found` |
+| `PUT /api/runs/{run_id}/cancellation` | No body | `{run_id, state}` where state is `requested`, `already_requested`, or `already_terminal` | `404` `Run not found` |
 
-| Method | Path | Request | Response | Errors |
-| --- | --- | --- | --- | --- |
-| GET | `/api/settings` | - | `SettingsPolicyResponse` (revision, profiles, scopes with per-field editors) | 503 `settings_unavailable` |
-| PATCH | `/api/settings` | `SettingsPolicyPatchRequest` (revision hash plus either `profile` or `scope`/`path`/`value`) | `SettingsPolicyResponse` | 409 `settings_revision_conflict`, 422 `settings_policy_invalid` |
+Cancellation is an intent on an owned Run. It does not fabricate an HTTP
+success answer or expose internal provider state; the live Turn stream
+terminates with `abort`, and the durable history receives a bounded tombstone.
 
-The patch is optimistic-concurrency controlled by the 64-hex `revision` returned by the GET. Only non-secret TOML policy for the next restart is editable.
+## Policy
 
-## Workspace files: `api/routes/workspace_files.py` (`/api/files`)
+`GET` and `PATCH /api/settings` are documented in
+[Policy and settings](api--policy-and-settings). They edit only non-secret
+`config/fleet.toml` values, require a loopback client, and use a SHA-256
+revision for optimistic concurrency.
 
-| Method | Path | Request | Response | Errors |
-| --- | --- | --- | --- | --- |
-| GET | `/api/files` | Query: `path`, `limit`, `after` | `WorkspaceFileListResponse` (`entries`, `truncated`, `next_cursor`) | 400/404/409/503 via `*_invalid`, `workspace_file_not_found`, `workspace_file_conflict`, `workspace_files_unavailable` |
-| GET | `/api/files/stat` | Query: `path` | `WorkspaceFileEntryResponse` | 404 |
-| GET | `/api/files/content` | Query: `path`, `cursor`, `max_chars` | `WorkspaceFileReadResponse` (paged content, `next_cursor`, `eof`) | 404 |
-| PUT | `/api/files/content` | `WorkspaceFileWriteRequest` (`path`, `content`, `overwrite`, optional `expected_sha256`) | `WorkspaceFileEntryResponse` | 409 precondition mismatch |
-| POST | `/api/files/append` | `WorkspaceFileAppendRequest` | `WorkspaceFileEntryResponse` | 409, 404 |
+## Error and readiness rules
 
-Writes and appends support optimistic concurrency through the `expected_sha256` checksum. This namespace covers only the public `files/` root of the workspace volume (see [Files and workspace](systems--files-workspace)).
+FastAPI validates JSON shape, field bounds, UUIDs, and Skill selection
+structure before a Turn SSE response starts. A route dependency requested
+before composition is ready returns `503` with the closed
+`turn_unavailable` contract. Once the Turn route has begun streaming, transport
+status `200` is fixed: Session/claim/preparation failures become `error` plus
+`finish(error)` chunks, and cancellation becomes one `abort` chunk.
 
-## Volume: `api/routes/volume.py`
+Public errors use closed messages. Raw exceptions, credentials, provider URLs,
+Sandbox paths, Skill instruction bodies, and storage paths are not returned.
 
-| Method | Path | Request | Response | Errors |
-| --- | --- | --- | --- | --- |
-| GET | `/api/volume/tree` | Query: `root`, `max_depth` (1-32), `max_files` (1-10,000) | `VolumeTreeResponse` (mount-relative `paths`, `directories`, `truncated`) | 400 `volume_tree_invalid`, 503 `volume_unavailable` |
+## Source and contract tests
 
-The route clamps the requested root inside the configured volume mount path and rejects escapes.
-
-## Key source files
-
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/routes/` (all routers)
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/schemas.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/errors.py`
-- `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/api/ui_message.py`
-
-## See also
-
-- [API overview](api)
-- [SSE stream](api--sse-stream)
-- [Sessions and history](systems--sessions-history)
+| Topic | Full repository-root path |
+| --- | --- |
+| Route implementations | `src/fleet_rlm/api/routes/` |
+| Request/response schemas | `src/fleet_rlm/api/schemas.py` |
+| Error mapping | `src/fleet_rlm/api/errors.py` |
+| API reference contract | `docs/reference/http-api.md` |
+| Session contract tests | `tests/contracts/backend/test_sessions_api.py` |
+| Files contract tests | `tests/contracts/backend/test_workspace_files_api.py` |
+| Skill selection tests | `tests/contracts/backend/test_turn_skill_selections_api.py` |
+| Cancellation tests | `tests/contracts/backend/test_run_cancellation_api.py` |

@@ -1,87 +1,104 @@
-# Files and workspace
+# Workspace and Project files
+Active contributors: Zachary BENSALEM
 
-This module owns every durable byte the system manages outside the database: Attachments, the Session Workspace, Workspace Memory, and Artifact staging. All durability sits on Workspace Volume Scope, reached through path-policy and gateway seams that keep host topology out of the public contract.
+Fleet exposes two immediate durable file namespaces on the Workspace Volume:
 
-## Purpose
+- **Session Workspace**: private scratch and intermediate state under
+  `sessions/{session_id}/workspace/`;
+- **Projects**: browsable cross-Session deliverables under
+  `projects/{slug}/`.
 
-- Manage the Attachment lifecycle: streamed upload, integrity verification, and private Run staging.
-- Provide the append/update-only Session Workspace and public `files/` namespace with paged reads and checksum preconditions.
-- Keep one bounded cross-session Workspace Memory log.
-- Enforce safe logical volume paths for every storage operation.
+Both survive a failed Run and Sandbox replacement. Neither is Session History,
+and neither becomes a committed Artifact unless the model explicitly publishes
+Workspace text through `publish_workspace_artifact`.
 
-## Key abstractions
+## Namespace and paths
 
-| Abstraction | Role | Source |
+The public REST `/api/files` surface addresses only the independent `files/`
+root. It is intentionally separate from Fleet-managed roots and from the
+model-facing Session Workspace and Project Tools. The `/api/volume/tree`
+endpoint is a bounded, read-only logical view for operators; it is not a
+general-purpose filesystem browser.
+
+Session Workspace paths are relative POSIX paths. They reject absolute paths,
+backslashes, NUL, `.`/`..` components, duplicate separators, trailing
+slashes, `.fleet`, more than eight segments, segments over 255 UTF-8 bytes, or
+paths over 1,024 UTF-8 bytes. Project paths validate the first segment as a
+lowercase project slug (`[a-z0-9][a-z0-9._-]{0,63}`) and reserve system root
+names such as `sessions`, `files`, `artifacts`, `attachments`, and `memory`.
+
+## Common operation contract
+
+Each namespace has list, stat, paged UTF-8 read, write, delete, and unique-text
+edit operations. Reads return metadata plus bounded content:
+
+- list pages are capped at 100 entries and continue with a path cursor;
+- read pages are capped at 10,000 characters and continue with a cursor tied to
+  the path and current byte size;
+- file values must remain within the configured maximum file size;
+- writes create parent directories and support create-only or overwrite mode;
+- append adds text immediately and returns updated metadata; and
+- edit replaces exactly one occurrence of `old`, refusing missing or ambiguous
+  matches.
+
+The REST API additionally returns file checksums for stat and mutations.
+`expected_sha256` is an optional compare-and-mutate precondition for write,
+append, delete, and patch. A stale checksum returns 409 without changing the
+file. Successful write/append/patch responses include a fresh checksum so
+clients can chain updates.
+
+Delete is deliberately narrow: only regular files and empty directories may be
+removed. It never recursively deletes, follows symlinks, or accepts FIFOs,
+devices, or other non-regular nodes. The Session Workspace and Project Tool
+surfaces use the same contract and map failures to closed Tool errors such as
+`not_found`, `conflict`, `is_directory`, `invalid_path`, and `unavailable`.
+
+## Storage safety and concurrency
+
+Daytona operations run through the mounted Workspace agent. A mutation keeps
+the compare and write inside one operation, uses target locks and inode
+revalidation, and avoids a host-side read followed by an unrelated write.
+Reads similarly revalidate the opened file identity and size. Symlink
+components are rejected before file access.
+
+The agent normally publishes replacement bytes atomically. Volume backends that
+reject `os.replace` or in-place writes use a bounded overwrite fallback; a
+successful fallback keeps the new bytes and reports a warning, while failed
+recreation attempts restore the previous bytes best-effort. Appends are
+serialized process-locally on a Fleet host; the shared Volume is the durable
+state across Sandbox replacement, but independent Fleet host processes are not
+coordinated by this contract.
+
+## Tools and user intent
+
+Generated code receives explicit host-owned Tools only when the Daytona
+Workspace capability is available. Tool descriptions tell the model not to
+explore durable state for a self-contained request:
+
+| Namespace | Tool family | Intended use |
 | --- | --- | --- |
-| `AttachmentLifecycleService` | Upload (chunked, size-capped, SHA-256), authorization, integrity check, and Run staging with rollback | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/lifecycle.py` |
-| `AttachmentRef`, `PreparedAttachments`, `RunAttachmentSink` | Public metadata and the private sink protocol for staging bytes into a Run environment | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/models.py` |
-| `FileToolHost` | Turn-bound `dspy.Tool` surface for Attachment reads and Artifact Candidate publication; reauthorizes every call | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/tools.py` |
-| `WorkspaceToolHost` | Session Workspace tools: `list_workspace_files`, `stat_workspace_file`, `read_workspace_text` (max 10,000 chars per page), `write_workspace_text`, `append_workspace_text`; no delete | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/workspace_tools.py` |
-| `WorkspaceFileService` / `WorkspaceAccessGateway` | Public `files/` namespace facade over mounted Workspace storage; conflicts raise `WorkspaceFileConflictError` | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/workspace_access.py` |
-| `WorkspaceMemoryToolHost` + `WorkspaceMemoryStore` | `read_workspace_memory` / `update_workspace_memory`; canonical `- [timestamp] **Category**: learning` records | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/memory_tools.py`, `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/memory_models.py` |
-| `VolumePaths` | Logical path layout and validation (`validate_mount_path`, `validate_path_id`); default mount `/home/daytona/fleet` | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/volume_paths.py` |
-| `HostWorkspaceVolumeGateway` / `OfflineHostVolumeGateway` / `HostVolumeMirror` | Credential-free host-backed adapters for deterministic tests | `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/host_volume.py` |
+| Session Workspace | `list_workspace_files`, `stat_workspace_file`, `read_workspace_text`, `write_workspace_text`, `append_workspace_text`, `delete_workspace_path`, `edit_workspace_text` | Scratch, intermediate notes, incremental reports, failed-Run recovery |
+| Projects | `list_project_files`, `stat_project_file`, `read_project_text`, `write_project_text`, `delete_project_path`, `edit_project_text` | Named durable deliverables shared across Sessions |
+| Public `files/` API | `/api/files` list/stat/content/append/delete/patch | Client-managed Workspace files |
 
-## How it works
+Tool event views expose only namespace, normalized paths, sizes, cursors,
+checksum-precondition presence, and bounded outcome metadata. File bodies and
+edit fragments remain private to the Run.
 
-Uploads stream through `AttachmentLifecycleService.upload` in fixed chunks with an early size cap, then land in volume blob storage and catalog metadata, with blob rollback on failure. When a Turn selects Attachments, `prepare_run` re-reads each blob, verifies size and SHA-256, and stages copies at Session/Run-scoped logical paths; any failure rolls back the staged writes in reverse order.
+## Source map
 
-The Session Workspace is append/update-only and durable immediately, independent of Turn Commit and Sandbox replacement. Writes use atomic replace where the backend allows it, with a non-atomic overwrite fallback for volume backends that reject `os.replace`. Generated code reaches it only through `WorkspaceToolHost`, whose `WorkspaceToolError` codes (`not_found`, `conflict`, `too_large`, `unsupported_storage`, `unavailable`) keep failures safe and actionable. `read_workspace_text` and `read_workspace_memory` are budgeted (10,000 chars per page and a 256 KiB memory log tail, `WORKSPACE_MEMORY_BYTE_BUDGET` in `memory_models.py`).
-
-```mermaid
-flowchart TB
-    subgraph Public
-      API[HTTP routes] --> WFS[WorkspaceFileService]
-    end
-    subgraph Turn
-      LLM[Generated code] --> WTH[WorkspaceToolHost]
-      LLM --> MTH[WorkspaceMemoryToolHost]
-      LLM --> FTH[FileToolHost]
-    end
-    WFS --> GW[WorkspaceAccessGateway]
-    WTH --> FS[SessionWorkspaceFS]
-    MTH --> MEM[WorkspaceMemoryStore]
-    FTH --> VFS[VolumeBlobFs]
-    GW --> VP[VolumePaths]
-    FS --> VP
-    MEM --> VP
-    VFS --> VP
-    VP --> VOL[(Workspace Volume Scope)]
-    VOL --> DAY[Daytona: daytona/workspace_fs.py + workspace_gateway.py]
-    VOL --> HOST[Tests: host_volume.py]
-```
-
-Runtime availability differs by environment: Daytona registers the full workspace, memory, and artifact surface; Deno advertises Session Workspace as unavailable and offers Attachment reads and Skills only.
-
-## Integration points
-
-- Public `files/` routes call `WorkspaceFileService`; see [REST endpoints](api--rest-endpoints).
-- Daytona volume backends live in `daytona/workspace_fs.py` and `daytona/workspace_gateway.py`; see [Daytona runtime](daytona-runtime/index.md).
-- Artifact Candidates published through `FileToolHost` are validated by `ArtifactPromotion` and committed by `TurnLifecycle.finish()`; see [Artifacts](systems--artifacts) and [Turn commit and replay](turn-pipeline/index.md).
-- Operator views: [Attachments](features--attachments) and [Workspace files and memory](features--workspace-files-memory).
-
-## Entry points for modification
-
-- New workspace tool or verb: extend `WorkspaceToolHost.as_tools()` and the matching `SessionWorkspaceFS` implementation; never add a delete tool.
-- New path shape: extend `VolumePaths`; always route tokens through `validate_path_id`.
-- Memory format or budgets: change `memory_models.py`; records are validated line by line on read, so format changes affect stored history.
-- New storage backend: implement `WorkspaceAccessGateway`, `WorkspaceMemoryStore`, and the volume protocols; mirror the host adapters in `host_volume.py` for tests.
-
-## Key source files
-
-| File | Contents |
+| Responsibility | Source |
 | --- | --- |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/lifecycle.py` | `AttachmentLifecycleService` upload and staging |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/models.py` | Attachment domain values and `RunAttachmentSink` |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/tools.py` | `FileToolHost` attachment/artifact tools |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/workspace_tools.py` | `WorkspaceToolHost` session workspace tools |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/workspace_access.py` | `WorkspaceFileService`, gateway protocol, host test adapter |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/memory_models.py`, `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/memory_tools.py` | Memory record format, budgets, store protocol, tools |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/volume_paths.py` | Logical volume layout and path safety |
-| `/Volumes/SSD-T7/qredence-environnement/fleet-rlm/src/fleet_rlm/files/host_volume.py` | Host-backed test volume adapters |
+| Session Workspace values and capability text | `src/fleet_rlm/files/workspace_models.py` |
+| Path validation and limits | `src/fleet_rlm/files/workspace_validation.py` and `src/fleet_rlm/files/volume_paths.py` |
+| Session Workspace Tools | `src/fleet_rlm/files/workspace_tools.py` |
+| Project Tools | `src/fleet_rlm/files/project_tools.py` |
+| Public `files/` service and local adapter | `src/fleet_rlm/files/workspace_access.py` |
+| Daytona mounted adapter | `src/fleet_rlm/daytona/workspace_fs.py` |
+| Atomic remote agent | `src/fleet_rlm/daytona/workspace_agent.py` |
+| Public route | `src/fleet_rlm/api/routes/workspace_files.py` |
+| API and concurrency tests | `tests/contracts/backend/test_workspace_files_api.py` and `tests/unit/backend/daytona/test_workspace_gateway_concurrency.py` |
 
-## Related pages
-
-- [Artifacts](systems--artifacts)
-- [Daytona runtime volume backends](daytona-runtime/index.md)
-- [Glossary](overview--glossary)
+See [Workspace file workflows](features--workspace-files), [Daytona
+volumes](daytona-runtime/volumes-and-workspace.md), and [Artifact
+publication](features--artifacts-publication).

@@ -1,53 +1,48 @@
-# Deployment
+# Deployment and release
 
-fleet-rlm ships as a backend-only Python distribution published to TestPyPI and PyPI by a gated release pipeline, with an optional FastAPI Cloud host. Deployment side assets are the immutable Daytona Snapshot and a manually migrated database. This page covers the pipeline, versioning rules, and the environment variables each profile requires.
+Fleet is a backend-only ASGI application. The deployment entrypoint is
+`fleet_rlm.main:app`; `make cloud-preflight` validates the FastAPI CLI,
+imports the app, and enumerates routes without constructing a live provider.
 
-## Release pipeline
+## FastAPI Cloud
 
-The release workflow (`.github/workflows/release.yml`) is manual (`workflow_dispatch`) and takes a version input that must match `pyproject.toml` `[project].version` exactly (a leading `v` is stripped). The pipeline runs as a chain of jobs; TestPyPI publish and a wheel smoke test gate the PyPI publish.
+The repository workflow
+`.github/workflows/fastapi-cloud-deploy.yml`
+checks out `main`, runs `make cloud-preflight`, and invokes `uv run fastapi
+deploy`. The workflow supplies `FASTAPI_CLOUD_TOKEN` and
+`FASTAPI_CLOUD_APP_ID` as GitHub secrets. Do not copy those values into policy,
+logs, or client requests.
 
-```mermaid
-flowchart LR
-    A[preflight<br/>version check, hygiene,<br/>security, ruff, ty, tests] --> B[build<br/>uv build, wheel verify,<br/>twine check]
-    B --> C[check-pypi-availability]
-    B --> D[publish-testpypi]
-    D --> E[smoke-test-testpypi<br/>install wheel, serve /health,<br/>check packaged UI]
-    C --> D
-    E --> F[publish-pypi<br/>trusted publishing]
-    F --> G[create-release<br/>tag, CHANGELOG notes,<br/>observability summary]
+Production runtime policy is the committed
+`config/fleet.toml` plus the
+selected environment values. Startup does not apply migrations; initialize an
+explicit database with `uv run python scripts/db_init.py` or Alembic before
+serving durable traffic. Use a shared `FLEET_DATABASE_URL` where the selected
+profile requires it.
+
+## Release workflow
+
+The manually dispatched
+`.github/workflows/release.yml`
+requires a version matching `pyproject.toml`. It runs hygiene, metadata,
+security, lint, type, and tests; builds distributions; validates wheel contents
+and `twine`; smoke-tests the TestPyPI artifact; then publishes to TestPyPI and
+PyPI before creating a GitHub release from `CHANGELOG.md`. The local equivalent
+is:
+
+```bash
+make check-release
+make check-security
+make build-release
 ```
 
-Preflight runs `scripts/validate_release.py hygiene` (rejects tracked `.env`, swap, and `__pycache__` files), `scripts/validate_release.py metadata` (version parity across `pyproject.toml`, `src/fleet_rlm/__init__.py`, and `openapi.yaml`, plus a CHANGELOG heading for the version), `make check-security` (pip-audit plus bandit), ruff, `ty`, and the pytest suite with MLflow tracing disabled. Publishing uses PyPI trusted publishing (`id-token: write`); there are no long-lived PyPI tokens. `create-release` tags `v<version>`, builds notes from `CHANGELOG.md`, uploads the distributions, and emits a release summary through `scripts/deployment_observability.py`.
+The release workflow may publish deployment observability annotations through
+`deployment_observability.py`; those URLs and keys are repository/environment
+configuration, not application credentials.
 
-Locally, `make build-release` rebuilds `dist/` and runs `validate_release.py wheel` (required backend modules and bundled Skill files present, no frontend or PDF payload) plus `twine check`. `make release` runs clean, `make check`, security checks, and the release build end to end.
+## Live evidence
 
-## FastAPI Cloud deploy
-
-`.github/workflows/fastapi-cloud-deploy.yml` deploys on push to `main` or manually. It runs `make cloud-preflight` (imports the configured uvicorn entrypoint `fleet_rlm.main:app` and enumerates routes from `create_app()`) and then `uv run fastapi deploy` with `FASTAPI_CLOUD_TOKEN` and `FASTAPI_CLOUD_APP_ID` from GitHub secrets. Deploying to FastAPI Cloud still keeps the BYOK rule: runtime credentials come from the deployment environment, not from API payloads.
-
-## Daytona Snapshot lifecycle
-
-Daytona Sandboxes boot from one immutable Snapshot named with the `fleet-rlm-python313-v<int>` pattern; the current default is `fleet-rlm-python313-v4` in `[defaults.daytona] snapshot` of `config/fleet.toml`. `make daytona-snapshot-create` and `make daytona-snapshot-check` wrap `scripts/daytona_snapshot.py create|check`. A new build environment means bumping the integer suffix and updating the TOML default, never mutating an existing Snapshot. Provisioning stamps the Sandbox with `FLEET_SNAPSHOT_DEPENDENCIES_SHA256`, computed by `snapshot_dependency_sha256()` in `src/fleet_rlm/daytona/provisioning.py`, so drift between the Snapshot and the host lock is visible. See the [Daytona runtime pages](systems--daytona-runtime) for Sandbox and Volume mechanics.
-
-## Database migration
-
-Schema changes are manual and owned by Alembic. Run `uv run python scripts/db_init.py` to apply or validate the schema, and `alembic check` confirms no drift between models and the upgraded database. Startup never auto-migrates; `create_tables` is restricted to explicit SQLite test and offline helpers.
-
-## Environment variables per profile
-
-Profiles in `config/fleet.toml` name the environment variables that supply secrets and endpoints; only variables referenced by the selected profile are read.
-
-| Variable | Used by | Purpose |
-| --- | --- | --- |
-| `FLEET_DATABASE_URL` | all profiles | Database URL (SQLite locally, Postgres async dialect for managed) |
-| `FLEET_LLM_API_KEY` | `local-deno` | OpenAI-compatible LLM key |
-| `FLEET_DAYTONA_API_KEY` | `daytona`, `daytona-managed`, bench profiles | Daytona provider key |
-| `DATABRICKS_TOKEN` | `daytona`, `daytona-managed`, bench profiles | Databricks AI Gateway key and managed MLflow auth (with `DATABRICKS_HOST`) |
-| `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | `daytona`, `daytona-managed`, bench profiles | AI Gateway base endpoint |
-| `FLEET_MLFLOW_EXPERIMENT_NAME`, `FLEET_MLFLOW_TRACE_CATALOG`, `FLEET_MLFLOW_TRACE_SCHEMA`, `FLEET_MLFLOW_TRACE_TABLE_PREFIX`, `FLEET_MLFLOW_TRACING_SQL_WAREHOUSE_ID` | `daytona-managed` | Lakebase catalog, schema, and warehouse for managed MLflow traces |
-
-## Next steps
-
-- [Security](security): BYOK boundaries and sanitization rules
-- [How to monitor](how-to-monitor), logs, traces, and validation scripts
-- [Configuration reference](reference--configuration), every policy knob
+The manually dispatched live workflow runs `tests/live/backend/` with explicit
+provider secrets. Treat live receipts as evidence for the exact candidate SHA,
+not as proof for a later deployment. The default CI workflow remains
+credential-free and should pass before release or deployment.
