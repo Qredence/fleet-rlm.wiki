@@ -1,23 +1,14 @@
 # Cleanup opportunities
+Active contributors: Zachary BENSALEM
 
-The current repository is intentionally feature-rich, but several maintenance
-areas are concrete and bounded. These are opportunities, not claims that the
-architecture is wrong.
 
-## Current priorities
+This section catalogs concrete cleanup work in the `fleet-rlm` repository. Every page is grounded in read-only commands run against the current checkout, so the findings are verifiable and the effort is scoped. None of this is a blocker; it is a queue of low-risk, mostly mechanical tidy-ups that can be folded into ordinary maintenance work.
 
-1. Keep the largest Daytona, RLM, and live-test files under review before
-   adding more responsibilities. See [complexity hotspots](cleanup-opportunities--complexity-hotspots).
-2. Revisit dependency pins and security overrides deliberately, especially the
-   Git-pinned GEPA optimizer dependency. See [dependency freshness](cleanup-opportunities--dependency-freshness).
-3. Remove the three Makefile security-suppression TODOs when the named upstream
-   fixes land. See [TODOs and FIXMEs](cleanup-opportunities--todos-and-fixmes).
-4. Preserve generated-file ownership and run API/TUI drift checks after schema
-   changes.
+| Page | What it covers |
+|------|----------------|
+| [Dead ends](cleanup-opportunities--dead-ends) | 19 empty directories under `src/fleet_rlm/` with no files, and where dead-code detection would live |
+| [TODOs and fixmes](cleanup-opportunities--todos-and-fixmes) | The marker situation in source: zero TODO/FIXME/HACK/XXX in code, with the only markers in build tooling |
+| [Complexity hotspots](cleanup-opportunities--complexity-hotspots) | The largest source files by line count, the nested-ternary clarity check, and the coverage floor |
+| [Dependency freshness](cleanup-opportunities--dependency-freshness) | Every deliberate pin, security ignore, and patched floor, with the reason and when to revisit each |
 
-## What is not a cleanup target
-
-The source scan on 2026-08-11 found no TODO, FIXME, HACK, or XXX markers in
-`src/`, `tests/`, `scripts/`, or `tools/fleet-tui/`. Removed frontend,
-WebSocket, `/api/v1`, and compatibility runtime surfaces should not be
-reintroduced as cleanup work.
+The running theme is that the tree is already disciplined: empty directories are the main structural debt, there are no in-code TODO markers, and the large files are mostly hand-written modules in `src/fleet_rlm/daytona/` and `src/fleet_rlm/rlm/`. See [By the numbers](by-the-numbers) for the broad repository statistics and [Reference](reference) for the component index.

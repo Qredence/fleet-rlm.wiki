@@ -1,16 +1,48 @@
-# DSPy contract
+# DSPy 3.3.x contract
 Active contributors: Zachary BENSALEM
 
-Fleet targets the released DSPy 3.3.x line. The dependency range is declared
-in `pyproject.toml`, and
-`assert_dspy_version()` rejects other minors and 3.3 prereleases before
-composition starts. This page describes only the surfaces locked by Fleet's
-source and contract tests.
 
-## Constructor and invocation
+Fleet pins DSPy to the 3.3.x line and treats `src/fleet_rlm/rlm/dspy_contract.py` as the single construction and normalization seam. The reference contract is the installed DSPy 3.3.0 source plus dspy.ai docs, not vendor documentation. DSPy's native `RLM` owns one immutable `REPLHistory` per `RLM.acall`/`RLM.forward` invocation and returns completed interactions as `Prediction.trajectory`. Fleet builds the module, validates the public trajectory projection, and leaves history construction and lifecycle ownership to DSPy.
 
-`src/fleet_rlm/rlm/dspy_contract.py`
-constructs the native module with the DSPy 3.3.x names:
+## Purpose
+
+- Construct exactly one fresh native `dspy.RLM` per Turn through a caller-owned interpreter seam.
+- Enforce the pinned version policy before any resources start.
+- Normalize `Prediction.trajectory`, predicted output, and LM usage into closed public shapes without mutating the prediction.
+- Keep `FleetRLMSignature` strict: every input is a bounded, closed pydantic DTO serialized once.
+
+## Directory layout
+
+The contract lives at the boundary between construction and execution. These files own it:
+
+```
+src/fleet_rlm/rlm/
+├── dspy_contract.py          # build_native_rlm, RLMOptions, trajectory/usage, version pin
+├── factory.py                # RLMFactory
+├── signature.py              # FleetRLMSignature + recursion instruction composition
+├── inputs.py                 # single bounded serialization before acall
+├── input_models.py           # strict closed DTOs
+├── instructions.py           # composable instruction fragments
+├── lm_factory.py             # stock dspy.LM construction, normalize_model_id, tiers
+└── model_bundle.py           # root/sub LM roles and child fork
+```
+
+## Key abstractions
+
+| Type | File | Description |
+| --- | --- | --- |
+| `build_native_rlm` | `src/fleet_rlm/rlm/dspy_contract.py` | One fresh `dspy.RLM` through the pinned constructor seam |
+| `RLMOptions` | `src/fleet_rlm/rlm/dspy_contract.py` | `max_iterations`, `max_llm_calls`, `max_output_chars` |
+| `TrajectoryStep` / `PredictionResult` | `src/fleet_rlm/rlm/dspy_contract.py` | Strictly normalized trajectory rows and declared outputs |
+| `RLMUsage` / `validate_rlm_usage` | `src/fleet_rlm/rlm/dspy_contract.py` | Closed usage shape with allowlisted token keys |
+| `FleetRLMSignature` | `src/fleet_rlm/rlm/signature.py` | Strict DTO signature: request, session_context, skill_cards, attachments, answer |
+| `build_rlm_input_kwargs` | `src/fleet_rlm/rlm/inputs.py` | Validates and JSON-serializes the bounded payload once |
+| `RLMModelBundle` | `src/fleet_rlm/rlm/model_bundle.py` | Root and Sub LM roles, `fork_for_child` copies |
+| `build_model_bundle` | `src/fleet_rlm/rlm/lm_factory.py` | Builds roles from the selected TOML profile |
+
+## How the constructor seam works
+
+`build_native_rlm` in `src/fleet_rlm/rlm/dspy_contract.py` maps `RLMOptions` onto the native constructor:
 
 ```python
 dspy.RLM(
@@ -25,99 +57,89 @@ dspy.RLM(
 )
 ```
 
-Fleet deliberately does not pass `max_iterations` to DSPy, and the constructor
-does not receive an interpreter. The returned module is invoked with the
-caller-owned interpreter as the first positional argument:
+Three facts matter. First, Fleet maps its `max_iterations` to DSPy's `max_iters`. Second, `sub_lm` supplies the model for native `llm_query`/`llm_query_batched`. Third, the `interpreter_factory` is a fail-closed stub that raises `RLMConfigError`; without it DSPy would silently create its default `PythonInterpreter`. Fleet always passes a caller-owned interpreter positionally, so the factory path is never legitimate.
 
-```python
-kwargs = build_rlm_input_kwargs(...)
-prediction = await rlm.acall(interpreter, **kwargs)
+`RLMOptions` defaults come from `[defaults.rlm]` in `config/fleet.toml`: `max_iterations = 20`, `max_llm_calls = 50`, `max_output_chars = 10000`. Values must be positive integers or construction fails.
+
+```mermaid
+sequenceDiagram
+    participant R as RLMRunner
+    participant F as RLMFactory (src/fleet_rlm/rlm/factory.py)
+    participant D as dspy_contract.build_native_rlm
+    participant I as dspy.RLM
+    participant S as Interpreter (caller-owned)
+
+    R->>F: create(models, options, tools, signature)
+    F->>D: build_native_rlm(signature, options, tools, sub_lm)
+    D->>I: dspy.RLM(..., max_iters=options.max_iterations,<br/>interpreter_factory=fail_closed)
+    R->>I: await rlm.acall(interpreter, named inputs)
+    I->>S: inject execution context (tools, output_fields)
+    I->>I: one immutable REPLHistory per invocation
+    I-->>R: Prediction(trajectory=[...], answer=...)
+    R->>R: normalize_prediction_trajectory + prediction_result
 ```
 
-`src/fleet_rlm/rlm/runner.py`
-uses this native call for production execution. The private
-`_missing_caller_owned_interpreter` factory fails closed if a caller omits the
-interpreter rather than silently creating a DSPy default.
+## REPLHistory immutability and trajectory
 
-`RLMOptions` owns three positive limits: `max_iterations` (default 20),
-`max_llm_calls` (default 50), and `max_output_chars` (default 10,000).
-Recursive children receive a separate, smaller option set; see
-[recursive calls](systems--rlm-runtime--recursive-calls).
+Inside `dspy/predict/rlm.py` (pinned 3.3.0), `forward` creates `REPLHistory(max_output_chars=self.max_output_chars)` once and iterates up to `max_iters`. Each completed run returns `Prediction(trajectory=[entry.model_dump() for entry in history], final_reasoning=..., **outputs)`. When `max_iters` is reached, the extract fallback returns `final_reasoning = "Extract forced final output"`. Fleet records that string as the `native_extraction_fallback` termination mode; a real typed `SUBMIT` is `typed_submit`.
 
-## Signature inputs and instructions
+The interpreter is execution state only. It must not mirror or reset DSPy's history. `normalize_prediction_trajectory` validates each trajectory row into `TrajectoryStep(index, reasoning, code, output)` with string fields, and `prediction_result` re-encodes every declared output through `signature.output_fields` annotations, validates it as strict JSON, requires a non-empty `answer`, and rejects any encoded payload larger than `max_output_chars` (`PredictionOutputTooLargeError`). `observed_usage` counts iterations from the trajectory length and reads `prediction.get_lm_usage()`, then `validate_rlm_usage` enforces the exact `{iterations, observed_lm_usage, duration_ms}` shape with an allowlisted token-key set. None of this mutates the prediction.
 
-The default
-`src/fleet_rlm/rlm/signature.py`
-declares:
+## Version pin
 
-| Field | Direction | Contract |
-| --- | --- | --- |
-| `request` | input | Current non-empty request, bounded to 100,000 characters by input preparation |
-| `session_context` | input | Strict bounded Session metadata, recent previews, workspace capability, and optional Memory tail |
-| `skill_cards` | input | Authorized Skill metadata only |
-| `attachments` | input | Authorized immutable Attachment metadata, or the host-created context capsule |
-| `answer` | output | Non-empty user-facing text within the configured output budget |
+`assert_dspy_version` runs at composition time. It accepts release builds of the 3.3 line, rejects pre-releases, and rejects any other minor (3.4+) because the interpreter-injection seam is only pinned to 3.3. A failed pin raises before any sandbox or provider client starts.
 
-`src/fleet_rlm/rlm/inputs.py`
-builds these values once. Pydantic DTOs in
-`src/fleet_rlm/rlm/input_models.py`
-are strict, frozen, and reject extra fields before JSON serialization. The
-current `workspace_memory` injection is a bounded, untrusted tail; full
-history and Memory remain host Tool surfaces.
+## Signature and inputs
 
-`src/fleet_rlm/rlm/instructions.py`
-composes plain instruction fragments. They establish that this RLM is a
-REPL/code agent, not a retrieval module; use deterministic Python first; use
-semantic LLM Tools only for bounded judgments; verify; and issue one typed
-`SUBMIT` with keyword arguments. Recursive guidance is appended only when the
-prepared execution spec exposes `rlm_query`.
+`FleetRLMSignature` in `src/fleet_rlm/rlm/signature.py` declares four inputs and one output:
 
-Custom Skill Signatures may change declared fields and output schema, but they
-retain JSON-compatible common inputs and the host's declared output contract.
-`root_signature_for_recursion()` adds Fleet operating instructions without
-mutating the original Signature.
+- `request` (user request text)
+- `session_context` (`SessionContextInput`: session id, checkpoint version, message count, at most 6 recent previews of 320 characters each, workspace capability, optional bounded `workspace_memory tail`)
+- `skill_cards` (`SkillCardInput` list: id, name, description, scope, version, trust, up to 8 affordances)
+- `attachments` (`AttachmentInput` list: id, filename, content type, byte size, sha256 checksum; or an `AttachmentContextCapsule` when a prepared Volume context is staged)
+- `answer` (declared output, bounded by the Turn character budget)
 
-## Native history and prediction
+`src/fleet_rlm/rlm/inputs.py` builds the kwargs once: `build_rlm_input_kwargs` validates the request (up to 100,000 characters), builds the strict DTOs, JSON-serializes `session_context`, `skill_cards`, and `attachments`, and passes them as plain JSON-compatible values. There is exactly one serialization boundary before `acall`.
 
-For each `RLM.acall`/`RLM.forward` invocation, native DSPy owns one
-`REPLHistory`. The interpreter owns Python execution state; it must not create a
-second history, mirror DSPy entries, or reset the history between action
-iterations. The next action receives the accumulated native history, including
-prior reasoning, code, and output.
+The output instructions come from `src/fleet_rlm/rlm/instructions.py`. Small fragments (base, REPL ordering, tool guidance, optional recursion guidance, verification/SUBMIT, discovery) are composed with `compose_rlm_instructions`, and `root_signature_for_recursion` re-composes them with the actual recursion policy and appends selected Skill bodies exactly once. The default `FleetRLMSignature.instructions` uses `recursion_enabled=True`.
 
-On completion, DSPy exposes the interaction list as
-`Prediction.trajectory`. Fleet strictly normalizes each mapping into
-`TrajectoryStep(index, reasoning, code, output)` without mutating the
-`Prediction`. Missing fields are treated as empty strings only when the
-trajectory entry is otherwise a valid mapping; malformed shapes fail the
-prediction contract.
+## LM factory and provider resolution
 
-The declared outputs are validated through their Pydantic annotations by
-`prediction_result()`. The result freezes JSON-compatible values, requires a
-non-empty `answer`, preserves the schema ID/version, and rejects oversized or
-publicly unsafe values. A valid prediction is therefore not yet a committed
-Turn: `RunLifecycle.finish()` still owns commit and Artifact promotion.
+`src/fleet_rlm/rlm/lm_factory.py` builds stock `dspy.LM` instances (normalized LiteLLM-backed API), never calling `litellm` directly:
 
-## Termination modes
+- `normalize_model_id` enforces the `provider/model` form. A bare id gets the `openai/` prefix because LiteLLM requires a provider even for gateway-local models.
+- `build_lm` passes `api_key`, `api_base` (from `sanitize_base_url`), `max_tokens`, `temperature`, `reasoning_effort`, `model_type="chat"`, `cache`, and `num_retries` as kwargs.
+- `build_model_bundle` builds explicit Root and Sub roles from the selected TOML profile; both roles must resolve an API key from their named environment variable or construction fails.
+- `LMTier` models (FRONTIER, WORKER, FAST) target the Databricks AI Gateway path. FRONTIER is reserved for offline GEPA optimization and must never run inside a live Turn; WORKER is the live root model, FAST the sub-model and inner-loop tier.
 
-The normal path is a typed `SUBMIT(answer=...)`, represented in DSPy's
-prediction trajectory as a final interaction. If the native RLM exhausts its
-action budget without a typed submission, DSPy's extraction path may produce a
-typed result from the accumulated REPL history. Fleet records that case when
-`prediction.final_reasoning == "Extract forced final output"` as
-`native_extraction_fallback`; it does not invent a second execution grammar.
+`RLMModelBundle` in `src/fleet_rlm/rlm/model_bundle.py` holds `root_lm`, `sub_lm`, and an optional `utility_lm`. `fork_for_child` copies Root/Sub runtimes with `lm.copy(num_retries=0)` and wraps `forward`/`aforward` so every child LM call carries a deadline-bound `timeout`. See [Recursive calls](systems--rlm-runtime--recursive-calls).
 
-The pinned JSON adapter is installed in the runner's DSPy context. Fleet does
-not use provider-native token streaming as a second action protocol; complete
-trajectory rows are reconciled with interpreter observations after the call.
+## Integration points
 
-## Key tests
+- The [Turn pipeline](systems--turn-pipeline) prepares `RLMExecutionSpec` (tools, skill cards, output schema) which the runner feeds into the factory alongside the `RLMModelBundle` and `RLMOptions` resolved from `config/fleet.toml`.
+- The [Interpreter contract](systems--rlm-runtime--interpreter-contract) supplies the caller-owned interpreter consumed as the first positional argument of `acall`.
+- [Recursive calls](systems--rlm-runtime--recursive-calls) reuse `build_native_rlm` and `RLMOptions` for child RLMs with `child_max_*` limits and `RecursiveSubtaskSignature`.
+- `assert_dspy_version` runs during composition before any Daytona inventory starts.
 
-- `tests/contracts/backend/test_dspy_rlm_constructor.py`
-- `tests/contracts/backend/test_native_rlm_tracer.py`
-- `tests/unit/backend/rlm/test_dspy_contract.py`
-- `tests/unit/backend/rlm/test_trajectory_projection.py`
+## Entry points for modification
 
-For the interpreter side of this seam, see
-[interpreter contract](systems--rlm-runtime--interpreter-contract). For live and durable
-projection, see [events and Tools](systems--rlm-runtime--events-and-tools).
+- Change execution limits: `config/fleet.toml` `[defaults.rlm]`, mirrored by `RLMOptions` defaults.
+- Change the model-visible signature or its instructions: `src/fleet_rlm/rlm/signature.py` and `src/fleet_rlm/rlm/instructions.py`.
+- Change what the RLM sees: the DTOs in `src/fleet_rlm/rlm/input_models.py` and the serialization in `src/fleet_rlm/rlm/inputs.py`.
+- Change model resolution or tiers: `src/fleet_rlm/rlm/lm_factory.py` and `src/fleet_rlm/rlm/model_bundle.py`.
+- Change trajectory/usage normalization or the version pin: `src/fleet_rlm/rlm/dspy_contract.py`.
+
+## Key source files
+
+| File | Role |
+| --- | --- |
+| `src/fleet_rlm/rlm/dspy_contract.py` | Construction, trajectory/usage normalization, version pin |
+| `src/fleet_rlm/rlm/factory.py` | `RLMFactory.create`, never reuses a previous module |
+| `src/fleet_rlm/rlm/signature.py` | `FleetRLMSignature` and recursion-aware instruction composition |
+| `src/fleet_rlm/rlm/inputs.py` | One bounded serialization of the model-visible payload |
+| `src/fleet_rlm/rlm/input_models.py` | Strict closed pydantic DTOs |
+| `src/fleet_rlm/rlm/instructions.py` | Composable Root instruction fragments |
+| `src/fleet_rlm/rlm/lm_factory.py` | Stock `dspy.LM` construction, `normalize_model_id`, tiers |
+| `src/fleet_rlm/rlm/model_bundle.py` | Root/Sub roles and child runtime fork |
+
+Contract tests live in `tests/contracts/backend/test_dspy_rlm_constructor.py`, `test_native_dspy_fastapi_vertical_slice.py`, `test_rlm_history_retrieval.py`, and `test_host_tool_submit_binding.py`. Related: [Interpreter contract](systems--rlm-runtime--interpreter-contract), [RLM runtime overview](systems--rlm-runtime).

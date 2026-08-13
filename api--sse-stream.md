@@ -1,125 +1,99 @@
 # SSE stream
 Active contributors: Zachary BENSALEM
 
-`POST /api/sessions/{session_id}/turns` returns an AI SDK UI v1
-`text/event-stream`. Each `data:` line is one validated JSON chunk; the final
-wire sentinel is `[DONE]`. The response advertises
-`x-vercel-ai-ui-message-stream: v1`, disables buffering, and starts with a
-client keep-alive before claim and preparation finish.
 
-## Lifecycle and ordering
+Turn execution is the one streaming surface. `POST /api/sessions/{session_id}/turns` opens an AI SDK UI v1 `text/event-stream` immediately and projects transport-neutral Runtime Events as typed chunks. This page describes the framing, the chunk union, the lifecycle invariants, and the terminal ordering.
+
+## Purpose
+
+The stream gives the operator live visibility into a running Turn. Runtime Events are emitted by the RLM runner and host tools and defined in `src/fleet_rlm/rlm/events.py`; only `src/fleet_rlm/api/sse.py` projects them onto the wire. `src/fleet_rlm/api/ui_stream.py` owns the typed discriminated chunk union shared by SSE, the OpenAPI document, and the generated TUI validators. See [Runtime Events](primitives--runtime-events).
+
+## Framing and validation
+
+The route is `create_turn` in `src/fleet_rlm/api/routes/turns.py`. It sets the `x-vercel-ai-ui-message-stream: v1` header and streams `ServerSentEvent` frames with JSON chunk data. Every projected frame passes through `fleet_ui_chunk_payload` in `src/fleet_rlm/api/ui_stream.py`, which validates the chunk against `FleetUIMessageChunkAdapter` and returns canonical JSON with aliases applied and `None` fields omitted. Malformed frames are rejected before serialization.
+
+The generated TUI validator tables in `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts` mirror this contract, and `src/fleet_rlm/api/openapi.py` inlines the same chunk schema into the OpenAPI document under the name `FleetUIMessageChunk`.
+
+## Chunk union
+
+`src/fleet_rlm/api/ui_stream.py` defines the closed discriminated union keyed on `type`:
+
+| `type` | Meaning |
+| --- | --- |
+| `start` | One per stream; carries `messageId` and `messageMetadata` with `runId`, `sessionId`, `createdAt`, `schemaVersion`, `delivery`, and optional `traceId` |
+| `start-step` / `finish-step` | Step boundary markers |
+| `reasoning-start` / `reasoning-delta` / `reasoning-end` | Live reasoning with an `id` and deltas |
+| `text-start` / `text-delta` / `text-end` | Final answer text |
+| `data-status` | Transient status, including the preparation prelude |
+| `data-skill` | Skill activated/loaded |
+| `data-rlm-code` / `data-rlm-output` | Generated code and interpreter output |
+| `tool-input-available` / `tool-output-available` / `tool-output-error` | Host tool activity |
+| `data-attachment` | Attachment read |
+| `data-warning` | Warning event |
+| `data-artifact` | Artifact created |
+| `data-usage` | Usage record |
+| `data-structured-result` | Structured result |
+| `finish` | Terminal success/error with `finishReason` and `messageMetadata` |
+| `abort` | Terminal cancellation, no other terminal follows |
+| `error` | Closed error text, paired with a `finish` `finishReason: error` |
+
+These chunks are separate from the durable `AssistantPart` vocabulary: durable parts describe one committed assistant Result, while these chunks describe ordered live SSE frames. See [Sessions and Turns](primitives--sessions-and-turns).
+
+## Lifecycle invariants
+
+The `AISDKUIProjector` in `src/fleet_rlm/api/sse.py` is stateful and enforces stream shape. One stream has exactly one `start`, at most one terminal, and `[DONE]` last (enforced in `tools/fleet-tui/src/fleet-turn-stream.ts`). Reasoning uses `is_delta`/`is_final` and optional `stream_id` for streaming deltas; the completed native trajectory reconciles gaps or corrections with a distinct canonical stream id suffixed `:canonical` so strict clients do not see a reopened part.
 
 ```mermaid
 sequenceDiagram
-    participant Client
-    participant Route as turns.py
-    participant Coordinator
-    participant Runner
-    Client->>Route: POST + Idempotency-Key
-    Route-->>Client: data-status(preparation, transient)
-    Route->>Coordinator: open(command)
-    loop until open resolves
-        Route-->>Client: repeated preparation status
-    end
-    Coordinator->>Runner: prepared Run
-    Runner-->>Route: Runtime Events
-    Route-->>Client: typed UI chunks
-    alt completed
-        Route-->>Client: finish(stop)
-    else failed
-        Route-->>Client: error, finish(error)
+    participant C as pi-tui client
+    participant R as create_turn route
+    participant S as AISDKUIProjector
+    participant E as RuntimeEvents
+
+    R->>R: yield transient data-status (preparation), repeat on heartbeat
+    R->>E: wait for coordinator.open()
+    alt open succeeded
+        E-->>S: RunStarted, Status, reasoning, tools, output
+        S-->>R: validated start/data/... chunks
+        R-->>C: SSE frames
+        E-->>S: RunCompleted
+        S-->>R: text-end + finish (stop)
+        R-->>C: finish then [DONE]
+    else open failed
+        S-->>R: error + finish (error)
+        R-->>C: error, finish, then [DONE]
     else cancelled
-        Route-->>Client: abort
+        S-->>R: abort (reason)
+        R-->>C: abort only, then [DONE]
     end
-    Route-->>Client: [DONE]
 ```
 
-The prelude is:
+## Heartbeat and timing
 
-```json
-{
-  "type": "data-status",
-  "data": {"phase": "preparation", "status": "running", "message": null},
-  "transient": true
-}
-```
+Heartbeat coordination uses `runtime.heartbeat_seconds` (default 10) and `runtime.stale_after_seconds` (default 60). During claim and preparation, the route emits a transient `data-status` prelude (`phase=preparation`, `status=running`) immediately and then again on each heartbeat until `coordinator.open()` resolves. Prelude chunks are client-facing keep-alive only: they never enter durable Turn history or the event log, they may repeat, and consumers must not key state on their count. See [Turn pipeline](systems--turn-pipeline).
 
-It repeats at `runtime.heartbeat_seconds`, is not a Runtime Event, never enters
-durable history, and must not be counted as Turn progress. After `open()` the
-projector emits exactly one terminal Runtime Event and the route emits
-`[DONE]`. A normal terminal sequence ends in `finish`; a failure sequence ends
-in `error` then `finish(error)`; a cancellation sequence has one `abort` and
-nothing after it.
+## Terminal ordering
 
-## Typed chunk vocabulary
+Three closings apply. Success streams Runtime Events and ends with `finish` then `[DONE]`. Claim or preparation failures project the closed `error` + `finish` chunks that the old prepare-before-headers boundary used to map to HTTP statuses (`Session not found`, `A Turn is already running`, `Idempotency key input mismatch`, `Invalid Skill selection`, `Turn preparation timed out`, `Turn is unavailable`, `Invalid request`), followed by `[DONE]`. Because of this, transport/status 200 does not imply a successful Turn; the Run id lives in the `start` chunk metadata, not in response headers. Run cancellation closes the live stream with one terminal `abort` chunk and nothing after it (no `finish`, `data-usage`, or checkpoint metadata), and the cancelled attempt persists a bounded tombstone in committed history. See [Idempotency and cancellation](features--idempotency-cancellation).
 
-| Chunk type | Payload | Meaning |
-| --- | --- | --- |
-| `start` | `messageId`, `messageMetadata` | Run/session identity, delivery, schema, optional trace ID |
-| `start-step`, `finish-step` | none | One RLM iteration boundary |
-| `reasoning-start`, `reasoning-delta`, `reasoning-end` | `id`, optional `delta` | Bounded public reasoning part |
-| `text-start`, `text-delta`, `text-end` | `id`, optional `delta` | Final answer text |
-| `tool-input-available` | `toolCallId`, `toolName`, `input` | Host-mediated Tool call |
-| `tool-output-available` | `toolCallId`, `output` | Successful Tool result |
-| `tool-output-error` | `toolCallId`, `errorText` | Tool failure |
-| `data-status` | phase/status/detail/message | Progress and warnings about lifecycle phases |
-| `data-skill` | Skill ID/name/version/phase | Skill activation or progressive load |
-| `data-rlm-code` | code, step, stream metadata | Interpreter-generated code observation |
-| `data-rlm-output` | output, step, stream metadata | Interpreter output observation |
-| `data-attachment` | attachment metadata | Attachment read evidence |
-| `data-warning` | message and optional code | Bounded non-terminal warning |
-| `data-artifact` | Artifact metadata/checksum | Committed Artifact publication |
-| `data-usage` | bounded usage object | Observed iterations, token usage, duration |
-| `data-structured-result` | schema ID/version/value | Declared non-text output |
-| `finish` | `finishReason` `stop` or `error` | Normal or failed terminal |
-| `abort` | reason | Cancelled terminal |
-| `error` | `errorText` | Failed terminal detail before `finish(error)` |
+## traceId metadata
 
-All chunks belong to the closed discriminated union
-`FleetUIMessageChunk`. Unknown top-level fields and undeclared nested fields are
-rejected by validation. The live transport union is deliberately separate from
-durable `AssistantPart` and reload `UIMessagePart` models.
+When the selected TOML profile enables MLflow tracing, an optional `traceId` may appear as `messageMetadata` on the existing `start` and `finish` chunks. It is never a new RuntimeEvent kind or a credential-bearing payload. See [Observability](systems--observability).
 
-## Stable stream identity
+## Integration points
 
-RLM code and output observations use one stable stream ID per `(kind, step)`.
-Incremental output chunks therefore reuse the same `id` and carry `is_delta`
-and `is_final` metadata. Text uses `text-{run_id}`. Reasoning that was already
-closed by a live callback cannot be reopened by a later canonical trajectory
-correction: the correction gets an `:canonical` suffix. This lets strict UI
-clients render live evidence and later corrections without illegal part
-reopening.
+- The TUI validates every received frame and owns strict stream lifecycle: `tools/fleet-tui/src/fleet-turn-stream.ts`, `tools/fleet-tui/src/sse.ts`, and `tools/fleet-tui/src/tui/live-projection.ts`.
+- The durable assistant reload projection reuses the same typed chunks through `src/fleet_rlm/api/ui_message.py`.
+- OpenAPI derives the stream schema from `src/fleet_rlm/api/ui_stream.py` via `src/fleet_rlm/api/openapi.py`.
 
-Tool chunks expose only the bounded Tool event view. A Tool without an
-allowlisted view does not leak arguments or results. Provider chain-of-thought,
-credentials, private paths, raw exceptions, Skill bodies, and arbitrary
-callback payloads are not stream data.
+## Key source files
 
-## Failure rules
-
-| Point of failure | HTTP behavior | Stream behavior |
-| --- | --- | --- |
-| Malformed JSON/body, missing or invalid `Idempotency-Key` | `422` before SSE | No stream |
-| Structural Skill selection invalid | `422` with `invalid_skill_selection` | No stream |
-| Composition not ready | `503` `turn_unavailable` | No Turn stream |
-| Session missing, active claim, key mismatch, catalog rejection, preparation timeout | `200` stream | `error` + `finish(error)` + `[DONE]` |
-| Provider/preparation internals | `200` stream after open | Closed public failure message only |
-| Cancellation | `200` stream | `abort` + `[DONE]`; no `finish`, usage, or checkpoint metadata |
-| Successful commit | `200` stream | evidence, text, usage/result/artifacts, `finish(stop)`, `[DONE]` |
-
-The Run ID is in `start.messageMetadata.runId`, not a response header. A
-successful stream is not durable until Turn Commit; replay is generated from
-the committed Turn rather than stored SSE frames.
-
-## Source and tests
-
-| Responsibility | Full repository-root path |
+| File | Role |
 | --- | --- |
-| Turn route and preparation prelude | `src/fleet_rlm/api/routes/turns.py` |
-| Runtime Event to chunk projection | `src/fleet_rlm/api/sse.py` |
-| Typed chunk models and validator | `src/fleet_rlm/api/ui_stream.py` |
-| Durable reload projection | `src/fleet_rlm/api/ui_message.py` |
-| Runtime Event envelope | `src/fleet_rlm/rlm/events.py` |
-| Chunk projection contract | `tests/contracts/backend/test_ai_sdk_ui_stream.py` |
-| Turn lifecycle contract | `tests/contracts/backend/test_ai_sdk_ui_turn_contract.py` |
-| FastAPI framing and prelude tests | `tests/contracts/backend/test_fastapi_sse_response.py` |
+| `src/fleet_rlm/api/routes/turns.py` | SSE generator, prelude, heartbeat, terminal frames |
+| `src/fleet_rlm/api/sse.py` | `AISDKUIProjector` RuntimeEvent to chunk projection |
+| `src/fleet_rlm/api/ui_stream.py` | Typed discriminated chunk union and frame validation |
+| `src/fleet_rlm/api/ui_message.py` | Durable assistant Result reload projection |
+| `src/fleet_rlm/api/openapi.py` | OpenAPI derivation of the chunk schema |
+| `src/fleet_rlm/rlm/events.py` | Transport-neutral Runtime Events |
+| `tools/fleet-tui/src/fleet-turn-stream.ts` | TUI strict stream lifecycle |

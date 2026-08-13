@@ -1,137 +1,98 @@
 # Getting started
+Active contributors: Zachary BENSALEM
 
-Fleet RLM development uses a locked Python environment for the backend and a
-separate pnpm workspace for the pi-tui client. The selected profile in
-`config/fleet.toml` controls provider endpoints, credentials, Daytona policy,
-RLM limits, and MLflow behavior. Runtime startup does not infer a profile from
-ambient selector variables.
+Fleet RLM runs as a local FastAPI backend supervised by the `fleet` CLI, with the pi-tui terminal as the development client. This page covers prerequisites, install, configuration, run, and validation.
 
 ## Prerequisites
 
-- Python 3.11, 3.12, or 3.13
-- `uv`
-- Node 22.19 or newer
-- pnpm
-- Daytona and provider credentials for live execution
-- A database URL for durable PostgreSQL deployments
-
-The Python package and its version pins live in `pyproject.toml`. The client
-package and its package-manager pin live in `tools/fleet-tui/package.json` and
-`tools/fleet-tui/pnpm-lock.yaml`.
+- Python 3.11–3.13 (project pins `>=3.11,<3.14`; CI validates 3.11, 3.12, 3.13)
+- [uv](https://docs.astral.sh/uv/) for dependency management
+- Node.js >= 22.19 and pnpm (for the TUI workspace)
+- A Daytona account/API key and an LLM provider key (BYOK) for live execution
+- Docker is not required; Daytona sandboxes run remotely
 
 ## Install
 
 ```bash
 uv sync --all-extras --dev
+```
+
+Then install the TUI workspace dependencies once:
+
+```bash
+corepack enable
+corepack prepare pnpm@10.33.2 --activate
 pnpm --dir tools/fleet-tui install --frozen-lockfile
 ```
 
-For ordinary local work, copy `.env.example` to a local `.env` and populate
-only the variables named by the selected TOML policy. Process environment
-values take precedence over `.env` values. Never commit `.env` or paste
-credentials into Turn requests.
+## Configure
 
-## Select a profile
+Runtime policy lives in `config/fleet.toml`. The committed default is `default_profile = "daytona-recursive"`. Each profile references environment variables for secrets; set them in your local `.env` (the repo ships `.env.example`):
 
-Set `[config] default_profile` in `config/fleet.toml`, then restart Fleet. The
-current profiles are `daytona`, `daytona-recursive`, `daytona-managed`,
-`daytona-bench`, and `daytona-bench-40`. The [configuration reference](reference--configuration)
-describes the required environment names and the [profiles and
-policy](features--profiles-and-policy) page explains the restart-only
-settings editor.
+```bash
+export FLEET_DATABASE_URL='postgresql+asyncpg://...'
+export FLEET_DAYTONA_API_KEY='...'
+export FLEET_OPENCODE_GO_API_KEY='...'
+export FLEET_OPENCODE_GO_BASE_URL='https://<gateway>/v1'
+```
 
-The interactive profiles use OpenCode Go. Managed and benchmark profiles use
-the Databricks AI Gateway. The `daytona-recursive` profile enables the bounded
-native child RLM; the normal `daytona` profile does not.
+Select another profile by editing `config/fleet.toml` (`[config] default_profile`) or with the TUI `/profiles` command, then restart Fleet. A profile mismatch fails before runtime services start.
 
 ## Initialize the database
 
-Live schema ownership belongs to Alembic. Initialize or upgrade an explicitly
-configured database before starting the service:
+Alembic owns the live schema; startup never applies migrations automatically. For an explicit disposable/live database:
 
 ```bash
-uv run python scripts/db_init.py
+uv run alembic upgrade head
 uv run alembic check
 ```
 
-The local deterministic test composition may use an ephemeral SQLite database.
-Production startup does not call SQLAlchemy `create_all`.
+Or use the explicit initializer script: `uv run python scripts/db_init.py`.
 
-## Run the backend
-
-Backend-only commands:
+## Run
 
 ```bash
+# supervised backend + pi-tui (requires a selected Daytona profile)
+uv run fleet cli
+
+# backend only
 uv run fleet web
 uv run fleet-rlm serve-api --port 8000
-```
 
-The ASGI app is exported from `src/fleet_rlm/main.py`. A local health and
-contract check can inspect the generated API:
-
-```bash
-curl -fsS http://127.0.0.1:8000/openapi.json >/dev/null
-```
-
-Use the disposable Daytona probe before diagnosing provider or mount setup:
-
-```bash
+# opt-in disposable provider/mount probe before diagnosing a Turn
 uv run fleet doctor daytona
 ```
 
-The probe is an explicit operator action and does not change the selected
-policy or persist a production Run.
+`fleet cli` waits for backend readiness, writes backend output under `.fleet_rlm/logs/`, and stops the backend when pi-tui exits. Forward terminal arguments after `--`, for example `uv run fleet cli -- --session <uuid>`.
 
-## Run the terminal client
+The TUI requires Node 22.19+ and pnpm; it owns no model, provider key, or sandbox.
 
-The supervised path starts the backend and pi-tui together:
-
-```bash
-uv run fleet cli
-```
-
-The client can also run against an existing backend:
+## Validate
 
 ```bash
-pnpm --dir tools/fleet-tui start -- --api-url http://127.0.0.1:8000
-```
-
-To resume a durable Session, pass its UUID:
-
-```bash
-uv run fleet cli -- --session <session-uuid>
-```
-
-The TUI renders the live and reload projections in native terminal scrollback.
-It does not capture the mouse or maintain a separate transcript viewport. See
-[Fleet TUI](applications--fleet-tui).
-
-## Validate changes
-
-Start with focused checks:
-
-```bash
-uv run pytest tests/unit/backend/path_to_test.py -q
-uv run ruff check path/to/changed.py
-uv run ty check src/fleet_rlm
-```
-
-The repository gate is:
-
-```bash
-make check
-```
-
-It covers Ruff, `ty`, non-live tests, coverage, OpenAPI/TUI generated
-contracts, pi-tui checks, import boundaries, and documentation/harness
-checks. Release and security lanes are separate:
-
-```bash
-make check-security
-make check-release
-make build-release
+make check                 # primary repo quality gate
+make check-security        # pip-audit + bandit
+make build-release         # build + verify the backend-only distribution
+make check-release         # release metadata/hygiene checks
 git diff --check
 ```
 
-See [testing](how-to-contribute--testing) for lane selection and
-[tooling](how-to-contribute--tooling) for the generated-file commands.
+Individual lanes:
+
+```bash
+make lint                  # ruff check
+make format-check          # ruff format --check
+make typecheck             # ty check src/fleet_rlm
+make test                  # non-live/non-benchmark tests
+make api-check             # OpenAPI + generated TUI types current
+make tui-check             # TUI format/lint/typecheck/tests
+```
+
+Credentialed live promotion also requires a passing receipt tied to the exact candidate SHA:
+
+```bash
+FLEET_LIVE=1 uv run python scripts/live_daytona_verify.py \
+  --output .scratch/release-ready-mvp/assets/daytona-mvp-proof.json
+```
+
+See [How to contribute](how-to-contribute) and [Testing](how-to-contribute--testing) for the full workflow, and [Configuration](reference--configuration) for the policy reference.

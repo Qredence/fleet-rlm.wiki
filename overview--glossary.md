@@ -1,104 +1,66 @@
 # Glossary
+Active contributors: Zachary BENSALEM
 
-Fleet uses distinct names for application scope, conversation state, execution
-state, compute, and durable files. These definitions follow
-`CONTEXT.md` and the type boundaries in `src/fleet_rlm/`.
+Domain vocabulary used across the codebase and documentation. Terms are defined as the backend uses them; see [Backend context](https://github.com/qredence/fleet-rlm/blob/main/src/fleet_rlm/CONTEXT.md) for the full shared product language.
 
-## Identity and conversation
+## Core objects
 
-**User** is the deterministic process-local actor namespace used by the single
-user BYOK API. It is an ownership scope, not caller-supplied authentication.
+| Term | Definition |
+| --- | --- |
+| Turn | One user request executed by a fresh RLM, opened via `POST /api/sessions/{session_id}/turns` with an `Idempotency-Key`. Streams RuntimeEvents over SSE and commits atomically. |
+| Session | A conversation container owning ordered committed Turn history. Owned by the local BYOK User/Workspace scope. |
+| Run | The execution record behind a Turn: claim, liveness, final state. Runs and Claims are separate primitives from the Turn's durable content. |
+| Run Claim | The idempotent acquisition of a Run identity for a Turn request; transitions are governed by the pure policy in `src/fleet_rlm/chat/run_claim.py` (`transition_claim()`). |
+| RLM | Recursive Language Model: DSPy's REPL code agent (`dspy.RLM`). The Root uses Python, native Sub-LM queries, or isolated child RLMs. |
+| Root / Sub | Model roles in the delegation ladder: Root is the main RLM; Sub is the cheaper semantic helper LM. |
+| Child RLM | An isolated recursive RLM spawned by `rlm_query_batched` (Root-only), one native level deep, returning evidence to the Root. |
+| Interpreter Lease | The bounded acquisition of a Daytona interpreter for one Run; admission caps active leases (`max_active_daytona_leases`). |
+| Sandbox | A Daytona workspace runtime. Replacing a sandbox remounts the Workspace Volume but drops Python globals. |
+| RuntimeEvent | Transport-neutral event emitted during a Turn (reasoning, code, output, tool activity, lifecycle). |
+| AssistantPart | Closed Pydantic discriminated union for durable assistant content in committed Turns (`src/fleet_rlm/sessions/assistant_parts.py`). |
+| CommittedTurn | The only replay source for Session history, validated through AssistantPart. |
 
-**Workspace** is the deterministic process-local namespace owning Sessions,
-Skills, Attachments, and Artifacts. It is not a Daytona Sandbox checkout or a
-provider Volume.
+## Storage and files
 
-**Session** is a durable conversation with ordered Turns. See [Sessions and
-Turns](primitives--sessions-and-turns).
+| Term | Definition |
+| --- | --- |
+| Workspace Volume Scope | The durable Daytona volume layout owned by Fleet: attachments, artifacts, memory, projects, Session Workspace, Run state, private result snapshots. |
+| Session Workspace | Immediate private files under `sessions/{session_id}/workspace/`; survives failed Runs and sandbox replacement. |
+| Workspace Memory | Workspace-wide durable log at `memory/MEMORIES.md`; read via `read_workspace_memory`, appended via `remember`, plus list/search/edit/forget tools. |
+| Memory digest | Bounded <= 4 KiB relevant-plus-recent digest injected into every Turn's `session_context`. |
+| Attachment | A durable uploaded file staged for a Run before execution. |
+| Artifact | A published Run output with verified bytes at a UUID-unique durable path; only Turn Commit publishes it. |
+| Artifact Candidate | Private Run output staged for promotion; `RunLifecycle.finish()` promotes candidates. |
+| Result snapshot | Private commit-gated `result.json` derivative retained for a successful Daytona Run; not an Artifact or API resource. |
+| MEMORIES.md lock | Stable zero-byte advisory lock used for one mounted-agent read-modify-publish on memory mutations. |
 
-**Turn** is one user message processed to a terminal outcome within a Session.
-It is not the same as a Run attempt.
+## Skills and policy
 
-**Run** is one execution attempt for a Turn. It includes claim ownership,
-preparation, progress, cancellation, settlement, and cleanup. See [Runs and
-claims](primitives--runs-and-claims).
+| Term | Definition |
+| --- | --- |
+| Skill Card | Bounded discovery metadata for one bundled Skill; the startup discovery surface. |
+| Bundled Skills | The five shipped Skills: `dspy-rlm`, `long-context`, `workspace-files`, `data-analysis`, `report-builder`. |
+| Profile | A named runtime policy in `config/fleet.toml` (e.g., `daytona-recursive`, `daytona-managed`, `daytona-bench`) selecting provider, model, recursion, and tracing settings. |
+| default_profile | The `[config] default_profile` key selecting the active profile; changed via TUI `/profiles` or editing TOML, then restart. |
+| BYOK | Bring-your-own-key: the local API accepts no Authorization or synthetic identity headers; one deterministic process-local User and Workspace scope. |
+| FLEET_* env vars | The only environment variables referenced by the selected policy that supply secrets or endpoints. Ambient `FLEET_CONFIG_PROFILE`/`FLEET_RUN_ENVIRONMENT` selectors are ignored. |
 
-**Committed Turn** is the versioned durable semantic aggregate used for Session
-replay. It is not a live trajectory buffer or an SSE frame.
+## Runtime and streaming
 
-## Compute and storage
+| Term | Definition |
+| --- | --- |
+| RuntimeInventory | The complete dynamic route-facing graph installed by FastAPI lifespan (`composition/`), detached before shutdown. |
+| SSE chunk | One typed frame of the AI SDK UI v1 stream projected by `src/fleet_rlm/api/sse.py`; validated by the TUI against generated tables. |
+| TraceId | Optional public trace correlation on existing `start`/`finish` chunk `messageMetadata` when policy enables MLflow trace exposure. |
+| Delegation ladder | Root's cheapest-sufficient ordering: Python, native Sub-LM queries, one child RLM, ordered child batch. |
+| Snapshot (Daytona) | The immutable sandbox image `fleet-rlm-python313-v5` used for provisioning. |
+| traceId | See TraceId. |
 
-**Run Environment** is the explicitly selected execution profile. The public
-set contains `daytona`; deterministic testing composition is private.
+## Tooling
 
-**Sandbox** is an isolated Daytona compute environment with its own processes,
-filesystem, network context, and lifecycle.
-
-**Interpreter Context** is Python state reused across interpreter calls within
-one Run. Later Runs receive fresh state.
-
-**Interpreter Lease** is the Run-scoped ownership handle for a Daytona
-interpreter and Sandbox binding.
-
-**Workspace Volume Scope** is the Workspace-owned mounted subtree containing
-Attachments, Artifacts, Session Workspace files, Memory, Projects, and private
-Run files.
-
-**Session Workspace** is immediate private text-file state under
-`sessions/{session_id}/workspace/`. It survives failed Runs and Sandbox
-replacement but is not committed history.
-
-**Workspace Memory** is the Daytona-only `memory/MEMORIES.md` log. It is
-workspace-wide immediate state, distinct from Session History. A bounded
-relevant-plus-recent digest may be placed in the next Turn's
-`session_context`; full records remain behind Memory Tools. See [Workspace
-Memory](systems--workspace-memory).
-
-**Attachment** is a user-provided input owned by the Workspace and staged for a
-Run.
-
-**Artifact Candidate** is private generated output pending validation and
-promotion.
-
-**Artifact** is a committed, integrity-checked output published at Turn Commit.
-
-**Result Snapshot** is an optional private `result.json` derivative for a
-successful Daytona Run. It is not an Artifact or replay source.
-
-## Skills and execution
-
-**RLM** is DSPy's Recursive Language Model execution module. Fleet creates one
-fresh native instance per Turn.
-
-**Skill** is a versioned instruction package with a manifest, bounded discovery
-metadata, a `SKILL.md` body, and optional resources.
-
-**Skill Card** is the bounded identity, version, name, and description shown
-during discovery. It is not the full Skill body or an executable Tool.
-
-**Host Capability** is a trusted host-owned executable capability registered as
-an explicit `dspy.Tool`.
-
-**Task Contract** is the host-declared DSPy Signature and bounded
-input/output policy selected during Turn preparation.
-
-**Runtime Event** is the closed transport-neutral record of Run progress and
-completion. `src/fleet_rlm/api/sse.py` projects it into public UI chunks.
-
-**Tool Event View** is the host-owned allowlist controlling which bounded Tool
-metadata can become public evidence.
-
-**Turn Commit** is the atomic successful finalization owned by
-`src/fleet_rlm/chat/run_lifecycle.py` after result validation and Artifact
-promotion.
-
-## Non-current terms
-
-The current product does not implement Root Sessions, Child Sessions,
-cross-Run interpreter state, caller-selectable Execution Mode, `RLMAgent`,
-large-input staging modes, Chat Execution Context, public Turn Controls, or
-automatic unbounded learned Memory. They should not be used as synonyms for
-the implemented Session, Run, or Workspace Memory contracts.
-
-For the implementation map, see [system architecture](overview--architecture) and
-[domain primitives](primitives).
+| Term | Definition |
+| --- | --- |
+| pi-tui | The terminal rendering library (`@earendil-works/pi-tui@0.84.0`); the only renderer. |
+| `fleet` CLI | Supervised launcher (`src/fleet_rlm/cli/main.py`) that runs backend + pi-tui, doctor, and backend-only modes. |
+| `make api-sync` | The only way to regenerate `openapi.yaml` and the TUI generated types; never hand-edit either. |
+| Idempotency-Key | Required header on Turn creation; same-key retries replay or return the claimed Run. |

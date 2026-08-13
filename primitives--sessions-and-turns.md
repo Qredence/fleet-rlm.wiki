@@ -1,60 +1,72 @@
 # Sessions and turns
 Active contributors: Zachary BENSALEM
 
+
+Sessions and Turns are the conversation primitives. A Session is a container that owns an ordered list of committed Turn history. A Turn is one user request executed by a fresh `dspy.RLM`; when it succeeds it commits a `CommittedTurn`, the only replay source for that Session's history.
+
 ## Purpose
 
-A **Session** is the durable conversation namespace inside a Workspace. A
-**Turn** is one user message processed to a terminal outcome. The pair
-separates ordered, replayable conversation history from the transient Run that
-attempts to produce it.
+The Session groups Turns under a single local BYOK User and Workspace scope, and the Turn is the unit of execution and durability. A Turn request arrives at `POST /api/sessions/{session_id}/turns` with a required `Idempotency-Key`, opens a claim, runs an RLM, and atomically commits either a successful `CommittedTurn` or a cancellation tombstone. No Turn content becomes durable history until that commit succeeds. The primitives page for [Runs and Claims](primitives--runs-and-claims) covers the execution record behind each Turn; this page focuses on the conversation object model.
 
-## Domain values
+## Object model
 
-- `SessionRecord` identifies the User and Workspace, carries title/status, and
-  tracks a monotonic checkpoint version.
-- `TurnInput` is the versioned input envelope: non-blank text, up to 32 unique
-  Attachment IDs, and up to four unique version-pinned Skill selections.
-- `SessionHistory` contains ordered user/assistant messages. Full history stays
-  host-side; each Run receives only a bounded context projection.
-- `CommittedTurn` is the canonical durable assistant aggregate. It is the only
-  replay source and is distinct from live SSE chunks.
-- `SequenceCursor` is an append-only sequence cursor, not an offset. History
-  pagination advances by actual Turn sequence.
+`src/fleet_rlm/sessions/models.py` defines the domain values:
 
-## Invariants
+- **TurnAccess**: authenticated `user_id` and `workspace_id` authority for one Turn.
+- **TurnInput**: version-2 user input with `text` (max 100,000 chars), up to 32 `attachment_ids`, and up to 4 `skill_selections`. It exposes `canonical_json` and a SHA-256 `fingerprint` used for idempotent claim binding, plus `acceptable_fingerprints` that accept legacy v1 baselines with no Skill selections.
+- **HistoryMessage** and **SessionHistory**: role-tagged `user`/`assistant` messages projected for the host `read_session_history` Tool.
+- **UserTurnRecord** and **AssistantTurnRecord**: typed ordered turn rows with a `sequence` and `run_id`.
+- **SessionRecord**: the container row with `id`, scope, `status`, `title`, and a `checkpoint_version` that increments on each commit.
 
-1. Session and Turn access is checked against the deterministic User and
-   Workspace scope.
-2. Turn input is canonicalized as versioned JSON and bound to a SHA-256
-   fingerprint for idempotency and replay.
-3. A successful Turn must commit atomically with its Session checkpoint.
-   Failed, cancelled, timed-out, or settlement-failed Runs do not append a
-   successful assistant result.
-4. A Committed Turn has strict, ordered Assistant Parts: execution evidence,
-   Artifacts, usage, optional structured result, and exactly one final text
-   part.
-5. Cancellation is an authorized action against a specific Run. After
-   settlement, its bounded tombstone may remain in committed history, but it
-   is not a successful answer.
-6. History reads use bounded projections; the fixed aggregate message budget
-   prevents an unbounded replay payload.
+`src/fleet_rlm/sessions/committed_turn.py` defines the durable aggregate:
 
-## Key abstractions and source files
+- **CommittedTurn**: `schema_version` 1, an ordered tuple of `parts`, and an optional `trace_id`. Invariants: exactly one `UsagePart`, at most one `StructuredResultPart`, exactly one final non-blank `TextPart`, and parts in canonical band order (execution, artifact, usage, structured result, text).
+- **CommittedPart**: the closed union of part types: `StepPart`, `ReasoningPart`, `CodePart`, `OutputPart`, `ToolCallPart`, `SkillPart`, `AttachmentPart`, `WarningPart`, `StatusPart`, `ArtifactPart`, `UsagePart`, `StructuredResultPart`, and `TextPart`.
+- **CommittedTurnCodec**: a strict JSON codec for the versioned envelope.
 
-| Abstraction | Source | Responsibility |
-| --- | --- | --- |
-| `TurnInput`, `SessionHistory`, records | `src/fleet_rlm/sessions/models.py` | Immutable conversation values and canonical input fingerprint |
-| `CommittedTurn` and codec | `src/fleet_rlm/sessions/committed_turn.py` | Strict durable assistant aggregate |
-| Session catalog and cursors | `src/fleet_rlm/sessions/catalog.py` | Ownership-aware listing and sequence pagination contracts |
-| Turn coordination | `src/fleet_rlm/chat/turn_coordinator.py` | Stream ordering, replay, heartbeats, and cleanup |
-| History projection | `src/fleet_rlm/sessions/history_tools.py` | Bounded host-mediated history reads |
-| Session persistence | `src/fleet_rlm/persistence/repositories/session_catalog.py` | SQL Session and history catalog |
-| Durable Turn persistence | `src/fleet_rlm/persistence/repositories/turns.py` | Turn rows and committed payloads |
+`src/fleet_rlm/sessions/assistant_parts.py` holds the canonical Pydantic discriminated union (`AssistantPart`, `Field(discriminator="type")`) that validates wire-shape durable content. It converts between `CommittedPart` dataclasses and `*AssistantPart` Pydantic models so reload projection and persistence share one vocabulary, separate from live SSE transport chunks.
 
-## Related pages
+## Where it appears
 
-- [Turn pipeline](systems--turn-pipeline)
-- [Session history system](systems--sessions-history)
-- [Turn execution](features--turn-execution)
-- [Idempotency and cancellation](features--idempotency-cancellation)
-- [Native streaming](features--native-streaming)
+| System | Appearance |
+| --- | --- |
+| HTTP routes | `POST /api/sessions/{session_id}/turns` (`src/fleet_rlm/api/routes/turns.py`), Session list/get/archive in `src/fleet_rlm/api/routes/sessions.py`. |
+| Turn coordination | `TurnCoordinator.open()` in `src/fleet_rlm/chat/turn_coordinator.py` binds input to a Run claim. |
+| History tool | `read_session_history` host Tool in `src/fleet_rlm/sessions/history_tools.py`, with a fixed 256 KiB aggregate byte budget. |
+| Catalog | Session list/turn pagination protocol in `src/fleet_rlm/sessions/catalog.py`. |
+| Persistence | Session and Turn rows written through `src/fleet_rlm/persistence/repositories/run_codec.py` and `turns.py`. |
+| TUI | Reload projection in `tools/fleet-tui/src/tui/durable-projection.ts`. |
+
+## How it flows
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant R as Turns route
+    participant T as TurnCoordinator
+    participant P as Persistence
+
+    C->>R: POST /api/sessions/{id}/turns + Idempotency-Key
+    R->>T: open(TurnAccess, TurnInput, idempotency_key)
+    T->>P: atomic Run claim (replay or fresh)
+    T-->>R: stream RuntimeEvents over SSE
+    T->>P: RunLifecycle.finish() commit
+    P-->>T: CommittedTurn + Artifact rows
+    T-->>C: artifact.created*, then run.completed
+```
+
+A successful commit writes a user `TurnRow` and an assistant `TurnRow` (the `run_id`) plus any `ArtifactRow`s inside one transaction and increments the Session `checkpoint_version`. A failed commit advances no Session history. Cancellation writes a `StatusPart` tombstone instead.
+
+## Key source files
+
+| File | Role |
+| --- | --- |
+| `src/fleet_rlm/sessions/models.py` | Session, Turn input, history domain values. |
+| `src/fleet_rlm/sessions/committed_turn.py` | The durable committed Turn aggregate and codec. |
+| `src/fleet_rlm/sessions/assistant_parts.py` | Canonical Pydantic part vocabulary. |
+| `src/fleet_rlm/sessions/history_tools.py` | Host `read_session_history` Tool with byte budget. |
+| `src/fleet_rlm/sessions/catalog.py` | Session catalog protocol and sequence cursor. |
+| `src/fleet_rlm/api/routes/turns.py` | Turn creation endpoint and SSE stream. |
+| `src/fleet_rlm/persistence/repositories/run_codec.py` | ORM/JSON conversion for committed Turns. |
+
+See also [Turn pipeline](systems--turn-pipeline) and [Sessions and history](systems--sessions-history) for implementation depth.

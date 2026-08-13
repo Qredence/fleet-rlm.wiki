@@ -1,142 +1,93 @@
-# Interpreter and HTTP broker
+# Interpreter and broker
 Active contributors: Zachary BENSALEM
 
-The Daytona interpreter is the execution seam consumed by the native DSPy RLM.
-`DaytonaCodeInterpreter` presents a synchronous `execute()` surface while the
-Daytona SDK remains asynchronous and loop-affine. In a live Sandbox, generated
-Python runs in one persistent broker-owned namespace for the life of one
-Interpreter Lease. This keeps variables and imports available across RLM
-steps, but never carries state into a later Run.
+## Purpose
 
-## Async SDK, synchronous DSPy
+This page covers how one Turn's Python execution actually runs. `DaytonaCodeInterpreter` is the `dspy.RLM`-compatible `execute()` surface. Live execution happens in a persistent namespace owned by an in-sandbox HTTP broker, and host tools are mediated through a poll/fulfill loop over the Daytona preview proxy. The page also covers public output projection (`RLMOutput` deltas), bounded corrective feedback, the no-progress stop, and the synchronous bridge that connects DSPy's worker thread to async sandbox objects.
 
-FastAPI, provisioning, Workspace I/O, and provider lifecycle stay native
-async. DSPy's interpreter port and host Tool callbacks are synchronous, so
-`sync_sandbox()` exposes a deliberately small synchronous view:
+## Directory layout
 
-```mermaid
-flowchart LR
-    DSPY["DSPy worker thread<br/>sync interpreter port"] --> BR["Sync bridge"]
-    BR -->|run_coroutine_threadsafe| LOOP["composition service loop"]
-    LOOP --> SDK["async Daytona SDK"]
-    SDK --> SB["Sandbox code interpreter / process / fs"]
-    LOOP -.->|never blocks synchronously| BR
+```
+src/fleet_rlm/daytona/interpreter.py          # DaytonaCodeInterpreter, InProcessInterpreterBackend, _SandboxProcessBackend
+src/fleet_rlm/daytona/interpreter_output.py   # _PublicStdoutProjector, output deltas, step-stream closure, _RepairFeedback
+src/fleet_rlm/daytona/http_broker.py          # DaytonaHttpToolBroker: start, register tools, poll, fulfill, stop
+src/fleet_rlm/daytona/broker_source.py        # BROKER_SERVER_CODE, SUBMIT source, FINAL_OUTPUT_MARKER, TOOL_WRAPPER_TEMPLATE
+src/fleet_rlm/daytona/dspy_sync_bridge.py     # _SyncCodeInterpreter, _SyncProcess, _SyncFileSystem, sync_sandbox
 ```
 
-`_SyncDaytonaSandbox` wraps only the allowed `code_interpreter`, `process`,
-`fs`, and preview-link operations. Calls post coroutines to the composition
-loop and block the worker thread until they settle. The bridge rejects calls
-from its owning event loop, rejects a closed/stopped loop, and has bounded
-polling so an unhealthy loop fails with a typed `DaytonaAdapterError` rather
-than hanging. `set_bridge_service_loop()` is installed by Daytona composition
-and cleared after provider resources are disposed.
+## Key abstractions
 
-This boundary is why application code must not construct SDK clients in routes
-or call Daytona from arbitrary threads. Private deterministic tests use
-`InProcessInterpreterBackend` and keyword-only test doubles instead of the
-bridge.
-
-## Persistent namespace and final output
-
-`DaytonaCodeInterpreter` enforces bounded code and output sizes, emits
-StepStarted/Code/Output/Finished observations, and turns execution failures
-into bounded repair feedback. Repeating the same code and result raises a
-no-progress terminal error. Standard output is captured with a 64 KiB internal
-cap and projected through the configured public observation cap.
-
-Before the first execution the interpreter binds:
-
-- run-local host Tools;
-- the typed or generic `SUBMIT` function;
-- the private final-output marker/envelope;
-- an optional integrity-bound Attachment context capsule.
-
-`SUBMIT(...)` serializes a JSON object, emits a private marker frame, and raises
-the internal `FleetFinalOutputError`. The host extracts that payload and wraps
-it as DSPy final output. The marker is an implementation detail, not a public
-Runtime Event and not durable Turn schema.
-
-## Daytona HTTP broker
-
-Live Sandboxes cannot directly call host Python functions. The broker solves
-that channel without opening a general host socket:
-
-1. Fleet generates the broker server source and uploads it to
-   `/home/daytona/fleet_rlm_broker_server.py`.
-2. `ensure_started()` hashes the uploaded file inside the Sandbox and refuses
-   to continue if the digest differs.
-3. A process session launches the broker on port `3000`; Fleet obtains a
-   Daytona preview link and waits for `/health`.
-4. Host Tool wrappers are injected into the persistent namespace. A wrapper
-   POSTs a request to `localhost:3000/tool_call` with a per-broker secret.
-5. The host polls `/pending`, claims each request with a lease token, runs the
-   allowlisted host callable, and POSTs `/result`.
-6. The Sandbox wrapper resumes and returns the result or a sanitized error.
-
-The preview proxy uses the broker secret and Daytona preview token. Preview
-link lookup retries only transient network/timeout/5xx failures. Health
-authentication failures fail fast. Requests and outputs are bounded
-(`2 MiB` request bytes and `64 KiB` broker output), broker polling is pooled
-for up to eight host Tool callbacks, and stale result claims are rejected.
-
-```mermaid
-sequenceDiagram
-    participant PY as Sandbox Python namespace
-    participant HTTP as localhost broker
-    participant POLL as Fleet host poller
-    participant TOOL as host Tool
-
-    PY->>HTTP: POST /tool_call
-    HTTP-->>PY: waits for result
-    POLL->>HTTP: GET /pending
-    HTTP-->>POLL: claim + lease token
-    POLL->>TOOL: execute allowlisted callable
-    TOOL-->>POLL: bounded result or safe error
-    POLL->>HTTP: POST /result
-    HTTP-->>PY: result / error
-```
-
-The broker is a mediation channel, not JSON-RPC and not a second durable
-runtime. Its process session and HTTP client are stopped during interpreter
-shutdown. Strict cleanup is used for recursive-child close; normal Run cleanup
-suppresses cleanup noise after preserving the primary execution outcome.
-
-## Host Tools and observations
-
-The host owns Tool registration and event views. Tool functions are not
-arbitrary values supplied by the request. The broker forwards named keyword
-arguments, catches host exceptions, and sanitizes messages. Workspace Tool
-failures become structured `{ok: false, error, message}` values where the
-public host contract permits; provider and interpreter errors remain closed
-categories.
-
-Live observations are collected at the interpreter boundary, not reconstructed
-from provider logs. The observer receives bounded code, output deltas,
-execution status, and timing. `RLMRunner` later reconciles these observations
-with the completed native DSPy trajectory to fill gaps without duplicating
-already streamed evidence. Public SSE projection remains in
-`src/fleet_rlm/api/sse.py`.
-
-## Context capsule integrity
-
-Attachments are not interpolated into generated code. Preparation creates an
-authorized manifest under the mounted scope and binds its mount root plus
-SHA-256 to the interpreter/broker before startup. The broker verifies the
-manifest digest, canonical mount root, each Attachment path, byte size, and
-checksum before exposing `context`. Any integrity failure is mapped to
-`ContextIntegrityError`; raw paths and provider details do not cross the API.
-
-## Source and test map
-
-| Abstraction | Full repository-root source path | Focused evidence |
+| Type | File | One-line description |
 | --- | --- | --- |
-| Interpreter lifecycle, output, bridge, and execution bounds | `src/fleet_rlm/daytona/interpreter.py` | `tests/unit/backend/test_daytona_adapter.py` |
-| Broker server source, `SUBMIT`, envelope extraction | `src/fleet_rlm/daytona/broker_source.py` | `tests/unit/backend/test_daytona_adapter.py` |
-| Host-side preview broker, polling, Tool fulfillment, cleanup | `src/fleet_rlm/daytona/http_broker.py` | `tests/live/backend/test_phase1_daytona_stream.py` |
-| Public observation projection | `src/fleet_rlm/daytona/interpreter_output.py` | `tests/unit/backend/test_phase1_daytona_stream_cleanup.py` |
-| Context capsule and RLM integration | `src/fleet_rlm/daytona/run_environment.py` and `src/fleet_rlm/rlm/runner.py` | `tests/live/backend/test_fleet_rlm_daytona_mvp.py` |
+| `DaytonaCodeInterpreter` | `src/fleet_rlm/daytona/interpreter.py` | `CodeInterpreter`-compatible adapter with host-tool and SUBMIT mediation |
+| `InProcessInterpreterBackend` | `src/fleet_rlm/daytona/interpreter.py` | Shared-namespace offline backend for deterministic tests and probes |
+| `_SandboxProcessBackend` | `src/fleet_rlm/daytona/interpreter.py` | Live sandbox handle whose namespace is owned by the co-located broker |
+| `DaytonaHttpToolBroker` | `src/fleet_rlm/daytona/http_broker.py` | Start, register, poll, and fulfill host-tool calls against one sandbox |
+| `BROKER_SERVER_CODE` | `src/fleet_rlm/daytona/broker_source.py` | Stdlib-only HTTPServer program uploaded into the sandbox |
+| `_PublicStdoutProjector` | `src/fleet_rlm/daytona/interpreter_output.py` | Streams public stdout while hiding the private SUBMIT marker frame |
+| `_RepairFeedback` | `src/fleet_rlm/daytona/interpreter_output.py` | Private corrective feedback that never leaks into public frames |
+| `_DSPySyncSandboxView` | `src/fleet_rlm/daytona/dspy_sync_bridge.py` | The allowlisted synchronous view used only by DSPy worker execution |
 
-The deterministic private composition bypasses the HTTP broker entirely:
-`InProcessInterpreterBackend` binds host callables directly in a local
-namespace. That is a credential-free test seam, not evidence that production
-Daytona can call host functions in-process.
+## How it works
+
+DSPy 3.3.x calls `interpreter.execute(code, variables)` synchronously on a worker thread. `DaytonaCodeInterpreter` normalizes the code, binds host tools and SUBMIT support once, and executes through the broker when the backend is a live sandbox. Each call is one iteration of the RLM loop, and the broker keeps one persistent `_namespace`, so Python state survives across iterations within a Run. A later Run gets a fresh sandbox and a fresh namespace.
+
+Host-tool calls inside the sandbox POST to `http://localhost:3000/tool_call` through generated wrappers. The broker records the request, the host polls `/pending` while the execution thread runs, fulfills tools in a `ThreadPoolExecutor` on the host, and POSTs results back to `/result`. The broker server prints the SUBMIT payload as a base64 frame delimited by `__FLEET_FINAL_OUTPUT__`; the projector strips that private frame from the public stream and `_finalize` wraps the parsed payload into the final output.
+
+```mermaid
+graph LR
+    DSPY[dspy.RLM worker thread] --> SYNC[sync_sandbox view]
+    SYNC --> BRIDGE[_SyncBridgeLoop<br/>posts coroutines to service loop]
+    BRIDGE --> EXEC[DaytonaCodeInterpreter.execute]
+    EXEC --> BROKER[DaytonaHttpToolBroker]
+    BROKER --> PROXY[Daytona preview proxy]
+    PROXY --> SERVER[broker server in sandbox<br/>fleet_rlm_broker_server.py]
+    SERVER --> NS[persistent namespace<br/>Python state across iterations]
+    SERVER --> POLL[host poll /pending]
+    POLL --> FULFILL[fulfill tools on host<br/>ThreadPoolExecutor]
+    FULFILL --> RESULT[POST /result]
+    RESULT --> SERVER
+    SERVER --> SUBMIT[SUBMIT marker frame]
+    SUBMIT --> FINAL[wrap_final_output]
+    EXEC --> DELTA[RLMOutput deltas to observer]
+```
+
+## Corrective feedback and no-progress stop
+
+Recoverable mistakes return bounded repair messages instead of stopping the Turn. Empty or oversized code (over `DEFAULT_INTERMEDIATE_CODE_CHARS`, 12 000 chars) returns a direct repair. A runtime error becomes `[Error] ...` feedback with an optional truncated `stderr` tail, categorized as `empty_code`, `code_too_large`, `no_progress`, or a bounded error name. `_RepairFeedback` is a private `str` subclass: the public stream projects only the generic "Execution error" label for it.
+
+No-progress detection tracks `(normalized_code, str(result))` per execution. A repeated identical action that produces no progress returns one bounded repair; a second consecutive identical repeat raises `RunNoProgressError` and terminates the Turn. Any different action resets the counter, and a final output clears it.
+
+## Public output projection
+
+`src/fleet_rlm/daytona/interpreter_output.py` owns how one step's `RLMOutput` stream is projected. `_emit_output_delta` forwards stdout as capped, per-step deltas (observation bound 10 000 chars). `_flush_step_output` closes the stream idempotently without repeating already-streamed content, and distinct terminal texts (the final label, repair feedback) replace the stream with one canonical non-delta frame. Stream closure blocks straggler stdout from late backend callbacks. These events feed the `ObservationObserver` and reach the TUI over SSE.
+
+## The synchronous bridge
+
+`src/fleet_rlm/daytona/dspy_sync_bridge.py` provides `_SyncCodeInterpreter` (`create_context`, `run_code`, `delete_context`), `_SyncProcess` (`code_run`, process sessions), and `_SyncFileSystem`. `sync_sandbox(sandbox, loop)` builds the view, and every method posts the SDK coroutine to the registered composition-wide bridge service loop, then blocks with a 0.5 s poll. The bridge owns no threads, so Turns cannot leak daemon threads; `tombstone_sync_sandbox` makes post-release calls fail typed-fast. It is an allowlisted transport only, not a synchronous Daytona client stack, and the service loop never performs nested synchronous waits.
+
+## Integration points
+
+- `src/fleet_rlm/daytona/run_environment.py` builds the lease interpreter through `_build_interpreter` in `src/fleet_rlm/daytona/session_manager.py` and passes it into the `RunEnvironment` consumed by the RLM runner.
+- `bind_observer` wires `ObservationObserver` to the interpreter; `bind_context_capsule` binds the attachment context manifest before the RLM starts.
+- `src/fleet_rlm/daytona/recursive_child_runtime.py` reuses `DaytonaCodeInterpreter` for child RLMs, each with its own sandbox lease.
+- `src/fleet_rlm/rlm/errors.py` defines `RunNoProgressError` and `RunTerminalError`; the interpreter raises them after the repair budget.
+
+## Entry points for modification
+
+- Change execution caps and timeouts in `src/fleet_rlm/daytona/interpreter.py` (output cap 4 000 chars, timeout 120 s) or through `rlm_max_execution_output_chars` / `rlm_execution_timeout_s` in `config/fleet.toml`.
+- Change broker behavior in `src/fleet_rlm/daytona/http_broker.py` and the generated server in `src/fleet_rlm/daytona/broker_source.py`.
+- Change output projection in `src/fleet_rlm/daytona/interpreter_output.py`.
+- Change the sync bridge routing or guards in `src/fleet_rlm/daytona/dspy_sync_bridge.py`.
+
+## Key source files
+
+| File | What it owns |
+| --- | --- |
+| `src/fleet_rlm/daytona/interpreter.py` | `DaytonaCodeInterpreter`, backends, binding, repair and no-progress policy |
+| `src/fleet_rlm/daytona/interpreter_output.py` | Public stdout projection, step-stream closure, repair-feedback privacy |
+| `src/fleet_rlm/daytona/http_broker.py` | Broker startup, tool registration, poll/fulfill loop, health, stop |
+| `src/fleet_rlm/daytona/broker_source.py` | Broker server source, SUBMIT generation, final-payload extraction |
+| `src/fleet_rlm/daytona/dspy_sync_bridge.py` | Sync views and the composition-wide bridge service loop |
+
+See [Sandboxes and leases](systems--daytona-runtime--sandboxes-and-leases) for how the interpreter gets its lease, [Volumes and workspace](systems--daytona-runtime--volumes-and-workspace) for the files host tools touch, and the [Workspace files feature](features--workspace-files) and [Workspace memory feature](features--workspace-memory) pages for the tool surfaces the broker mediates.

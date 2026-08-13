@@ -1,101 +1,138 @@
-# Configuration reference
-
+# Configuration
 Active contributors: Zachary BENSALEM
 
-The authoritative policy is
-`config/fleet.toml`.
-`[config].default_profile` selects one profile; defaults are deep-merged with
-that profile. Only environment names written in the selected policy are read.
-Process exports win over `.env`, and ambient selectors or unreferenced
-`FLEET_*` values are ignored.
 
-## Profiles and environment matrix
+Runtime policy for fleet-rlm lives in the committed `config/fleet.toml` document. This page describes the exact structure of that file, the defaults sections, every declared profile, the environment-variable policy, the MLflow and storage settings, how the resolver in `src/fleet_rlm/config.py` turns policy into typed `Settings`, and how the loopback-only settings API edits non-secret policy.
 
-| Profile | Root/Sub models | Provider environment names | Other required references |
-| --- | --- | --- | --- |
-| `daytona` | `deepseek-v4-flash` / `deepseek-v4-flash` | `FLEET_DAYTONA_API_KEY`, `FLEET_OPENCODE_GO_API_KEY`, `FLEET_OPENCODE_GO_BASE_URL` | `FLEET_DATABASE_URL` when SQL persistence is configured; local MLflow uses fixed URI/experiment |
-| `daytona-recursive` | `deepseek-v4-flash` / `deepseek-v4-flash` | Same OpenCode Go names | Enables bounded `rlm_query`; default profile |
-| `daytona-managed` | `deepseek-v4-flash` / `deepseek-v4-flash` | `FLEET_DAYTONA_API_KEY`, `DATABRICKS_TOKEN`, `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | `FLEET_DATABASE_URL`, `FLEET_MLFLOW_EXPERIMENT_NAME`, `FLEET_MLFLOW_TRACE_CATALOG`, `FLEET_MLFLOW_TRACE_SCHEMA`, `FLEET_MLFLOW_TRACE_TABLE_PREFIX`, `FLEET_MLFLOW_TRACING_SQL_WAREHOUSE_ID` |
-| `daytona-bench` | `deepseek-v4-flash` / `deepseek-v4-flash` | `FLEET_DAYTONA_API_KEY`, `DATABRICKS_TOKEN`, `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | Benchmark-specific database; MLflow disabled |
-| `daytona-bench-40` | `deepseek-v4-flash` / `deepseek-v4-flash` | Same Databricks names | 40 root iterations; MLflow disabled |
+## Purpose
 
-The inherited model provider service is
-`uscentral.default.zencode-oai`. Interactive roles cap both model roles at
-16,000 tokens and disable caching; managed/benchmark roles cap both at 8,000
-tokens. The immutable Daytona Snapshot default is
-`fleet-rlm-python313-v5`.
+Configuration separates committed policy from runtime values. Secrets and endpoints are never hard-coded in the TOML: each field that needs an external value names an uppercase environment variable, and the resolver reads only those references from the process environment or the repository `.env`. This keeps stale deployment overrides from leaking into the resolved policy. The active profile is chosen by the `[config] default_profile` key, never by ambient selectors.
 
-## Policy keys
+## Policy document structure
 
-| Section | Keys |
-| --- | --- |
-| `application` | `name` |
-| `runtime` | `environment`, `live_enabled`, `turn_timeout_seconds`, `max_active_daytona_leases`, `heartbeat_seconds`, `stale_after_seconds` |
-| `llm.<root|sub>` | `model`, `model_provider_service`, `api_key_env`, `base_url` or `base_url_env`, `max_tokens`, `temperature`, `reasoning_effort`, `cache`, `num_retries` |
-| `rlm` | `max_iterations`, `max_llm_calls`, `max_output_chars`, `max_execution_output_chars`, `execution_timeout_s`, recursion limits, `autonomous_memory_categories`, `verbose` |
-| `storage` | `data_root`, `max_upload_bytes`, `max_url_bytes`, `max_artifact_bytes`, `database_url_env` |
-| `daytona` | `api_key_env`, `snapshot`, `org_id`, `volume_name`, `volume_mount_path` |
-| `logging` | `level` |
-| `mlflow` | `tracing_enabled`, `experiment_name`/`experiment_name_env`, `tracking_uri`, `expose_trace_id`, `async_logging`, `trace_sampling_ratio`, `trace_content_max_chars`, trace location values or env references |
-
-## Default limits
-
-| Setting | Default |
-| --- | ---: |
-| Turn timeout | 1,800 seconds |
-| Active Daytona leases | 8 |
-| Run heartbeat / stale threshold | 10 / 60 seconds |
-| Root iterations / LM calls | 20 / 50 |
-| Root output / execution output | 10,000 / 4,000 characters |
-| Interpreter execution timeout | 120 seconds |
-| Upload, URL source, Artifact bytes | 10 MiB each |
-| Recursive calls / prompt bound | 4 / 50,000 characters |
-| Recursive child iterations / LM calls / output | 8 / 12 / 4,000 characters |
-| MLflow readable field bound | 10,000 characters |
-
-`run_stale_after_seconds` must be at least three times
-`run_heartbeat_seconds`. Autonomous Memory Candidate categories default to an
-empty tuple, which disables proposals.
-
-## MLflow references
-
-The default MLflow policy enables tracing, exposes trace IDs, exports
-asynchronously, samples at `1.0`, and bounds readable content at 10,000
-characters. Local interactive profiles use:
+The root document has three tables: `[config]`, `[defaults.*]`, and `[profiles.*]`. `[config]` holds `schema_version` (must be `1`) and `default_profile`. `[defaults.*]` provides the shared baseline. Each named profile deep-merges over `[defaults.*]` and may override any section.
 
 ```toml
-[profiles.daytona.mlflow]
-tracing_enabled = true
-tracking_uri = "http://127.0.0.1:5001"
-experiment_name = "fleet-rlm"
+[config]
+schema_version = 1
+default_profile = "daytona-recursive"
+
+[defaults.application] name = "fleet-rlm"
+[defaults.runtime] live_enabled = true, turn_timeout_seconds = 1800, ...
+[defaults.llm.root/.sub] model_provider_service = "uscentral.default.zencode-oai"
+[defaults.rlm] max_iterations = 20, recursion_enabled = false, ...
+[defaults.storage] data_root = ".fleet_rlm", ...
+[defaults.daytona] snapshot = "fleet-rlm-python313-v5", ...
+[defaults.mlflow] tracing_enabled = true, ...
 ```
 
-Managed profiles use `tracking_uri = "databricks"` and the six
-`FLEET_MLFLOW_*` names in the matrix. Benchmark profiles override
-`tracing_enabled = false`.
+The resolver validates that unknown keys, invalid environment references, a missing profile, or malformed TOML fail startup. `_TABLE_KEYS` and `_ROLE_KEYS` in `src/fleet_rlm/config.py` define the accepted keys for each section.
 
-## Editing and validation
+## Defaults sections
 
-The loopback Settings API edits only allowlisted non-secret TOML fields. It
-uses a SHA-256 revision, validates all profiles, preserves comments, writes
-atomically, and takes effect after restart. It cannot edit autonomous Memory
-categories through the settings field list and never resolves secret values.
+`[defaults.*]` centralizes the shared policy. The committed values are:
 
-```bash
-uv run python scripts/db_init.py
-uv run alembic check
-make check
-```
+| Section | Key | Value |
+| --- | --- | --- |
+| `application` | `name` | `fleet-rlm` |
+| `runtime` | `live_enabled` | `true` |
+| `runtime` | `turn_timeout_seconds` | `1800` |
+| `runtime` | `max_active_daytona_leases` | `8` |
+| `runtime` | `heartbeat_seconds` | `10` |
+| `runtime` | `stale_after_seconds` | `60` |
+| `llm.root` | `model_provider_service` | `uscentral.default.zencode-oai` |
+| `llm.sub` | `model_provider_service` | `uscentral.default.zencode-oai` |
+| `rlm` | `max_iterations` | `20` |
+| `rlm` | `max_llm_calls` | `50` |
+| `rlm` | `max_output_chars` | `10000` |
+| `rlm` | `max_execution_output_chars` | `4000` |
+| `rlm` | `execution_timeout_s` | `120` |
+| `rlm` | `recursion_enabled` | `false` |
+| `rlm` | `recursion_max_calls` | `4` |
+| `rlm` | `recursion_max_prompt_chars` | `50000` |
+| `rlm` | `recursion_child_max_iterations` | `8` |
+| `rlm` | `recursion_child_max_llm_calls` | `12` |
+| `rlm` | `recursion_child_max_output_chars` | `4000` |
+| `rlm` | `recursion_max_parallel_children` | `2` |
+| `rlm` | `autonomous_memory_categories` | `[]` |
+| `rlm` | `verbose` | `true` |
+| `storage` | `data_root` | `.fleet_rlm` |
+| `storage` | `max_upload_bytes` | `10485760` |
+| `storage` | `max_url_bytes` | `10485760` |
+| `storage` | `max_artifact_bytes` | `10485760` |
+| `storage` | `database_url_env` | `FLEET_DATABASE_URL` |
+| `daytona` | `api_key_env` | `FLEET_DAYTONA_API_KEY` |
+| `daytona` | `snapshot` | `fleet-rlm-python313-v5` |
+| `daytona` | `volume_name` | `fleet-volume` |
+| `daytona` | `volume_mount_path` | `/home/daytona/fleet` |
+| `logging` | `level` | `INFO` |
+| `mlflow` | `tracing_enabled` | `true` |
+| `mlflow` | `expose_trace_id` | `true` |
+| `mlflow` | `async_logging` | `true` |
+| `mlflow` | `trace_sampling_ratio` | `1.0` |
+| `mlflow` | `trace_content_max_chars` | `10000` |
 
-## Source map
+The three storage limits are independent: `max_upload_bytes` bounds uploads and workspace files, `max_url_bytes` bounds fetched public URL sources, and `max_artifact_bytes` bounds artifact bodies.
 
-| Concern | Full path |
+## Profiles
+
+The committed profiles all use `deepseek-v4-flash` for both Root and Sub. The interactive profiles route through OpenCode Go; the managed and benchmark profiles route through the Databricks AI Gateway.
+
+| Profile | Provider | Credential env | Base URL env | Max tokens | Cache | MLflow | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `daytona` | OpenCode Go | `FLEET_OPENCODE_GO_API_KEY` | `FLEET_OPENCODE_GO_BASE_URL` | 16000 | `false` | local `http://127.0.0.1:5001` | non-recursive; `reasoning_effort=low`, Sub `temperature=0` |
+| `daytona-recursive` | OpenCode Go | `FLEET_OPENCODE_GO_API_KEY` | `FLEET_OPENCODE_GO_BASE_URL` | 16000 | `false` | local | default; adds `rlm.recursion_enabled=true` |
+| `daytona-managed` | Databricks AI Gateway | `DATABRICKS_TOKEN` | `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | 8000 | (default) | Databricks, requires managed env names | 8000-token roles |
+| `daytona-bench` | Databricks AI Gateway | `DATABRICKS_TOKEN` | `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | 8000 | `false` | `tracing_enabled=false` | `rlm.verbose=false` |
+| `daytona-bench-40` | Databricks AI Gateway | `DATABRICKS_TOKEN` | `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | 8000 | `false` | `tracing_enabled=false` | `rlm.max_iterations=40` |
+
+The interactive profiles route traces to the local `fleet-rlm` experiment at `http://127.0.0.1:5001`. The managed profile uses `tracking_uri = "databricks"` and requires the Unity Catalog, table-prefix, SQL-warehouse, and database environment names listed below.
+
+## Environment-variable policy
+
+Only environment variables explicitly referenced by the selected policy supply secrets or endpoints. Ambient `FLEET_CONFIG_PROFILE` and `FLEET_RUN_ENVIRONMENT` selectors are ignored. Process exports win over the `.env` file for referenced names. Values are resolved once at startup and applied only after restart.
+
+| Variable | Policy reference | Meaning |
+| --- | --- | --- |
+| `FLEET_DATABASE_URL` | `storage.database_url_env` | Async SQLAlchemy URL; required by managed and durable deployments |
+| `FLEET_DAYTONA_API_KEY` | `daytona.api_key_env` | Daytona provider credential for every profile |
+| `FLEET_OPENCODE_GO_API_KEY` | Root/Sub `api_key_env` in `daytona` / `daytona-recursive` | OpenCode Go credential |
+| `FLEET_OPENCODE_GO_BASE_URL` | Root/Sub `base_url_env` in `daytona` / `daytona-recursive` | OpenCode Go endpoint |
+| `DATABRICKS_TOKEN` | Root/Sub `api_key_env` in managed and benchmark profiles | Databricks AI Gateway credential |
+| `FLEET_DATABRICKS_AI_GATEWAY_BASE_URL` | Root/Sub `base_url_env` in managed and benchmark profiles | Databricks AI Gateway endpoint |
+| `FLEET_MLFLOW_EXPERIMENT_NAME` | `daytona-managed.mlflow.experiment_name_env` | Managed MLflow experiment |
+| `FLEET_MLFLOW_TRACE_CATALOG` / `FLEET_MLFLOW_TRACE_SCHEMA` | `daytona-managed.mlflow.*_env` | Unity Catalog destination |
+| `FLEET_MLFLOW_TRACE_TABLE_PREFIX` / `FLEET_MLFLOW_TRACING_SQL_WAREHOUSE_ID` | `daytona-managed.mlflow.*_env` | Trace table prefix and SQL warehouse |
+
+The managed profile fails startup early when any referenced value is missing, via `_require_managed_profile_environment_values`. The `read_session_history` 256 KiB budget is a host constant, not a `FLEET_*` setting.
+
+## How resolution works
+
+`src/fleet_rlm/config.py` owns strict runtime resolution. `load_runtime_settings()` reads the TOML, validates the root document and each profile table, deep-merges `[defaults.*]` with the selected profile, flattens the merged policy into `Settings` field names, and resolves every `*_env` reference from `os.environ` then `.env`. Secrets become `SecretStr` so public dumps never expose plaintext. `ProfileEnvironmentContract` and `load_profile_environment_contracts()` expose only non-secret provider facts for diagnostics and the credentialed verifier.
+
+`src/fleet_rlm/config_policy.py` owns the committed policy document only. `ConfigPolicyService` reads and edits non-secret TOML for the next restart. It never reads `.env` or process variables, so callers cannot use it to recover credentials. Edits are revision-checked (SHA-256 of the raw document), atomically written, and validated against every profile before saving.
+
+## MLflow settings
+
+The `[mlflow]` defaults keep trace export off the Turn critical path. `async_logging=true`, `trace_sampling_ratio=1.0`, and `trace_content_max_chars=10000`. `mlflow.trace_content_max_chars` bounds each readable field (prompt, reasoning, generated code, tool payloads, response). Trace content is readable by default; there is no hashing "safe" content mode, so treat the trace destination as a sensitive consumer. The benchmark profiles keep tracing disabled. See [Observability](systems--observability) for how policy drives tracing.
+
+## Settings API
+
+The loopback-only `/api/settings` routes read and edit non-secret policy through `ConfigPolicyService`. The editable allowlist is `_FIELDS` in `src/fleet_rlm/config_policy.py`. `set_default_profile()` writes `config.default_profile` for restart. The pi-tui `/settings` and `/profiles` commands drive the same routes. A saved policy takes effect only after Fleet restarts; running composition and active Turns are never changed in place.
+
+## Profile matrix
+
+`scripts/generate_profile_matrix.py` reads `config/fleet.toml` and generates `docs/reference/profile-matrix.md`, showing provider, token, recursion, and environment contract for each profile. Do not hand-edit the generated file; regenerate it with `uv run python scripts/generate_profile_matrix.py`.
+
+## Key source files
+
+| File | Role |
 | --- | --- |
-| Policy file | `config/fleet.toml` |
-| Resolver and profile contracts | `src/fleet_rlm/config.py` |
-| Editable policy service | `src/fleet_rlm/config_policy.py` |
-| Configuration tests | `tests/unit/backend/test_config.py` |
-| Policy editor tests | `tests/unit/backend/test_config_policy.py` |
+| `config/fleet.toml` | Committed runtime policy and profiles. |
+| `src/fleet_rlm/config.py` | Settings model, TOML parsing, env resolution, profile contracts, `load_runtime_settings`. |
+| `src/fleet_rlm/config_policy.py` | `ConfigPolicyService` read/edit and `set_default_profile`. |
+| `scripts/generate_profile_matrix.py` | Profile matrix generator. |
+| `docs/reference/profile-matrix.md` | Generated profile summary. |
+| `docs/reference/configuration.md` | Canonical configuration prose in the source tree. |
 
-See [Configuration system](systems--configuration) and
-[Profiles and policy](features--profiles-and-policy).
+See [Configuration system](systems--configuration) for the resolver behavior and [Persistence](systems--persistence) for how `FLEET_DATABASE_URL` reaches the database layer.

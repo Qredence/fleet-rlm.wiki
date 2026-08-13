@@ -1,156 +1,107 @@
-# Volumes, mounts, and Workspace state
+# Volumes and workspace
 Active contributors: Zachary BENSALEM
 
-Daytona compute is disposable; the Workspace Volume is durable. Fleet mounts
-only a validated Workspace subpath into a Sandbox and addresses bytes through
-logical paths below the configured mount root. The default mount is
-`/home/daytona/fleet`. A mount is never the whole provider Volume and a
-Sandbox filesystem is never the product Workspace.
+## Purpose
 
-## Volume identity and layout
+This page covers the Workspace Volume Scope: the durable volume layout Fleet owns under the mounted subpath, the ephemeral I/O Sandboxes that perform grouped volume operations, the mounted Workspace agent that executes those operations, and the durability semantics that make files survive failed Runs and sandbox replacement.
 
-`VolumeConfig` owns the server-selected Volume name and validated mount path.
-`get_or_create_volume_id()` resolves the provider identity, while
-`VolumePaths` derives all logical roots:
+## Directory layout
 
-```text
-/home/daytona/fleet/
-├── attachments/<attachment-uuid>/{blob,meta.json}
-├── artifacts/<artifact-uuid>/{blob,meta.json}
-├── files/                         # independent Workspace files
-├── projects/<safe-slug>/          # durable model-named deliverables
-├── memory/MEMORIES.md             # canonical Workspace Memory
-└── sessions/<session-uuid>/
-    ├── workspace/                 # immediate Session Workspace
-    └── runs/<run-uuid>/
-        ├── attachments/           # staged inputs
-        ├── artifacts/             # private Run outputs
-        └── result.json             # private typed-result derivative
+```
+src/fleet_rlm/daytona/workspace_gateway.py     # DaytonaWorkspaceGateway, DaytonaWorkspaceVolumeGateway, orphan cleanup
+src/fleet_rlm/daytona/workspace_fs.py          # AsyncDaytonaVolumeFS, DaytonaSandboxVolumeFs, Session Workspace adapters, cache
+src/fleet_rlm/daytona/workspace_agent.py       # host adapter: build code, run_workspace_agent(_async), error mapping
+src/fleet_rlm/daytona/workspace_agent_runtime.py  # stdlib-only remote agent executed inside the sandbox
+src/fleet_rlm/daytona/workspace_memory.py      # memory/MEMORIES.md store over the mounted Volume
+src/fleet_rlm/files/volume_paths.py            # VolumePaths layout and safe path validation
+src/fleet_rlm/files/volume_storage.py          # WorkspaceVolumeGateway and WorkspaceVolumeSession ports
+src/fleet_rlm/api/routes/volume.py             # GET /api/volume/tree
 ```
 
-Provisioning creates shared roots, Session roots, and Run roots with mode
-`700`. Existing path conflicts with files fail closed. Root and child runtime
-mounts are scoped as:
+## Key abstractions
 
-- root: `workspaces/<workspace_uuid>`;
-- recursive child: `recursive/<workspace_uuid>/<run_uuid>/<positive_call_index>`.
+| Type | File | One-line description |
+| --- | --- | --- |
+| `VolumePaths` | `src/fleet_rlm/files/volume_paths.py` | Validated logical layout under the mount root |
+| `DaytonaWorkspaceGateway` | `src/fleet_rlm/daytona/workspace_gateway.py` | Creates one ephemeral, Workspace-subpath-mounted I/O Sandbox per operation group |
+| `DaytonaWorkspaceVolumeGateway` | `src/fleet_rlm/daytona/workspace_gateway.py` | Byte adapter for attachments and artifacts over the same gateway |
+| `AsyncDaytonaVolumeFS` | `src/fleet_rlm/daytona/workspace_fs.py` | Async single source of truth for mounted file operations |
+| `DaytonaSandboxVolumeFs` | `src/fleet_rlm/daytona/workspace_fs.py` | Synchronous bridge for DSPy worker-thread host tools |
+| `run_workspace_agent` | `src/fleet_rlm/daytona/workspace_agent.py` | Executes the packaged remote agent via `code_run` and decodes its response |
+| Remote agent program | `src/fleet_rlm/daytona/workspace_agent_runtime.py` | Stdlib-only agent program: compare-and-mutate, durability fallbacks |
 
-Only non-zero UUID ownership is accepted. `require_scoped_volume_subpath()`
-requires exactly one `workspaces/<uuid>` component; recursive paths have their
-own canonical validator. Volume names and mount paths reject separators,
-traversal, NUL, system directories, filesystem root, and malformed slashes.
+## The volume layout
 
-## Two gateway shapes
+The mount path is `/home/daytona/fleet` (from `config/fleet.toml`; validated by `validate_mount_path`, which rejects `/`, traversal, and system prefixes like `/proc` and `/etc`). Every sandbox mounts only the `workspaces/<workspace_id>` subpath of the shared Volume at that mount point; recursive children mount `recursive/<workspace_id>/<run_id>/<call_index>`. The volume name comes from policy (`volume_name`, `fleet-volume` in the committed TOML; code default `rlm-volume-dspy`).
 
-`DaytonaWorkspaceGateway` creates one purpose-labelled ephemeral I/O Sandbox
-for a bounded operation group. It resolves the Volume, mounts exactly one
-Workspace subpath, refreshes and verifies the Sandbox, ensures shared layout,
-and deletes the I/O Sandbox in `finally` with a 15-second cancellation grace.
-An `async with open_workspace(...)` block therefore batches byte or Workspace
-operations against one mounted scope; independent calls create independent
-I/O Sandboxes. A per-Workspace lock prevents concurrent gateway operations
-from racing provider setup.
+```
+/home/daytona/fleet/
+  files/                                  # public independent Workspace files
+  artifacts/<artifact_id>/blob            # durable Artifacts (blob + meta.json)
+  attachments/<attachment_id>/blob        # durable Attachments
+  projects/<slug>/                        # model-chosen durable deliverables
+  sessions/<session_id>/workspace/        # Session Workspace private files
+  sessions/<session_id>/runs/<run_id>/    # Run state: artifacts/, attachments/, result.json
+  memory/MEMORIES.md                      # Workspace Memory log
+```
 
-`DaytonaWorkspaceVolumeGateway` is the byte adapter used by Attachment,
-Artifact, result-snapshot, and orphan-cleanup services. Its
-`_DaytonaWorkspaceVolumeSession` rejects every logical path outside the
-validated mount before provider I/O. The public `/api/volume/tree` route uses
-the same gateway for a bounded read-only listing: paths and timestamps only,
-never contents, provider paths, or mutation.
+## How it works
+
+Grouped volume operations never reuse the Run's Session Sandbox. `DaytonaWorkspaceGateway.open_workspace(workspace_id, purpose=...)` acquires a per-workspace lock, provisions one ephemeral I/O Sandbox labeled with the purpose, mounts the Workspace subpath, verifies the mount, ensures the shared volume layout, and yields a file session. The finally block deletes the Sandbox with a 15-second grace. Session Workspace file tools (`write`, `append`, `delete`, `edit`, paged `read`), attachments, artifacts, and the `/api/volume/tree` route all go through this gateway.
+
+Inside the sandbox, every operation runs as one mounted-agent `code_run`. `src/fleet_rlm/daytona/workspace_agent.py` prepends typed parameters and appends the packaged `src/fleet_rlm/daytona/workspace_agent_runtime.py` source; the agent decodes the response and maps `ok`/error payloads to typed host exceptions, including `WorkspaceConflictError` with a stable detail (`checksum_mismatch`, `not_empty`, `ambiguous`, `missing`). Compare-and-mutate happens in the same mounted operation under target locks with inode revalidation, so there is no separate host read that could reopen a cross-sandbox TOCTOU window.
 
 ```mermaid
-sequenceDiagram
-    participant S as FastAPI/service
-    participant G as WorkspaceVolumeGateway
-    participant IO as ephemeral I/O Sandbox
-    participant V as Workspace Volume
-
-    S->>G: open_workspace(workspace_id)
-    G->>V: resolve Volume ID
-    G->>IO: create + mount workspaces/<uuid>
-    G->>IO: verify Snapshot, labels, mount, layout
-    S->>IO: grouped read/write/list
-    IO->>V: durable bytes
-    S-->>G: context exit
-    G->>IO: bounded delete
+graph TD
+    TOOL[Workspace / file / memory tools] --> GW[DaytonaWorkspaceGateway.open_workspace]
+    GW --> IO[ephemeral I/O Sandbox<br/>ephemeral=True]
+    IO --> MOUNT[mount workspaces/&lt;workspace_id&gt;<br/>at /home/daytona/fleet]
+    MOUNT --> AGENT[workspace_agent_runtime via code_run]
+    AGENT --> OP[one compare-and-mutate operation<br/>target locks + inode check]
+    OP --> DUR[durable rewrite: replace to O_TRUNC to recreate]
+    TOOL --> VOL[DaytonaWorkspaceVolumeGateway]
+    VOL --> IO
+    API[/api/volume/tree] --> VOL
+    API --> TREE[bounded read-only path view]
 ```
 
-## Session Workspace resource lifecycle
+## Durability semantics
 
-Session Workspace lives at `sessions/{session_id}/workspace/`. It is immediate
-private state, not Session History, an Artifact, or a Turn Commit side effect.
-Writes and appends survive failed/cancelled Runs, interpreter shutdown, and
-Sandbox replacement. The Daytona Run preparation binds this root into
-Workspace host Tools, alongside a separate `projects/` root for deliverables.
+Mutations degrade in capability order: atomic `os.replace` first, then `O_TRUNC` overwrite, then unlink-and-recreate; a failed recreate restores the previous bytes. Backends that reject atomic `os.replace` fall back to the non-atomic overwrite, keeping new content when only the file `fsync` fails. Each rewrite fsyncs the file and the parent directory. Workspace Memory appends are serialized process-locally under a bounded idle lock cache and are immediate workspace-wide state; append serialization is process-local to one Fleet host, so appends from multiple host processes are not coordinated today.
 
-The supported operations are list, stat, paged text read, bounded write,
-append, delete, and one-unique-occurrence text edit. Deletes remove a regular
-file or an empty directory only; they never recurse, follow symlinks, or
-operate on FIFOs and other non-regular nodes. Edits and deletes can carry an
-optional expected SHA-256. The provider-side Workspace Agent compares and
-mutates inside one mounted operation, using locks and inode revalidation;
-there is no host read followed by a second-Sandbox write TOCTOU window.
+Session Workspace files under `sessions/{session_id}/workspace/` are immediate private state that survive failed Runs and Sandbox replacement independently of Turn Commit. `Artifact` publication is commit-gated: only `RunLifecycle.finish()` promotes Artifact Candidates to UUID-unique durable paths. The private `result.json` derivative is retained per successful Run and is not an Artifact or API resource.
 
-Workspace writes are UTF-8 and bounded by policy. Reads use cursors for
-large files. If a Volume backend rejects atomic `os.replace`, the agent uses a
-non-atomic overwrite fallback and retains the new content when only final
-file `fsync` fails; unrelated replacement failures fail closed. Mutations
-never target Attachment or Artifact roots.
+## Orphan cleanup
 
-## Workspace memory
+`cleanup_orphan_bytes` in `src/fleet_rlm/daytona/workspace_gateway.py` scans the artifacts and sessions roots (depth 2 and 6) after a one-hour grace and removes only uncommitted artifact-candidate blobs (`artifacts/<uuid>/blob`) and run-scoped files, retaining committed, completed, and active ones. `run_deferred_orphan_cleanup` in `src/fleet_rlm/composition/daytona.py` runs it as a background task after readiness with a 60-second timeout; a fresh Volume with no durable candidates skips provisioning an I/O Sandbox entirely.
 
-Daytona-only Workspace Memory is the canonical
-`memory/MEMORIES.md` log. On first access, a legacy root `MEMORIES.md` is
-migrated into `memory/` by the mounted agent without losing content. Reads are
-tolerant with bounded warnings; writes are strict, process-locally serialized
-by a sidecar lock, and publish one fsync-backed rewrite. V2/v3 identities and
-provenance prevent ambiguous targeting; duplicate IDs fail closed. `remember`
-is idempotent for the same record, while edit and forget perform one
-read-modify-publish operation.
+## The volume tree route
 
-Turn preparation may inject at most a 4 KiB digest containing relevant matches
-followed by newest active records. Full Memory remains behind host-mediated
-Tools. Memory is immediate Workspace state and survives Turn failure or
-Sandbox replacement. Multi-process append serialization is not coordinated;
-the deployment contract currently assumes one Fleet host writer.
+`GET /api/volume/tree` in `src/fleet_rlm/api/routes/volume.py` returns a bounded read-only logical path view with `root`, `max_depth` (1-32, default 8), and `max_files` (1-10 000, default 2 000) query bounds. It lists files through the gateway and projects the root directories `artifacts`, `attachments`, `files`, `projects`, `sessions` by default. Invalid input returns `volume_tree_invalid` (400) and gateway failure returns `volume_unavailable` (503). It is a path view, not a general-purpose filesystem browser.
 
-## Safety model
+## Integration points
 
-`validate_mount_path`, UUID/project-slug validators, and
-`resolve_under_root` handle logical path construction. The generated
-`workspace_agent.py` then opens directory chains without symlink following,
-locks the target or sidecar, checks regular-file identity, and performs the
-operation inside the mounted Sandbox. This two-layer design protects both
-against malformed model/tool input and against provider-side path races.
+- `src/fleet_rlm/composition/daytona.py` constructs both gateways and wires the attachment lifecycle, artifact reader, and workspace file service to them.
+- `src/fleet_rlm/daytona/run_environment.py` builds the Run sink (`_DaytonaRunSink`) and the file, project, URL, and memory tool hosts over `DaytonaSandboxVolumeFs`.
+- `src/fleet_rlm/files/workspace_tools.py` exposes the workspace Tools (`write_workspace_text`, `append_workspace_text`, `read_workspace_text`, `delete_workspace_path`, `edit_workspace_text`) and project pairs over these adapters.
+- `src/fleet_rlm/daytona/workspace_memory.py` implements the memory Tools over the same mounted-agent machinery.
 
-The sync and async filesystem adapters share a cache generation. Reads can
-reuse bounded content/list metadata only when the path is cacheable; every
-mutation invalidates the generation so an in-flight stale read cannot repopulate
-the cache. Provider 404 is interpreted as absence only at the adapter boundary.
+## Entry points for modification
 
-## Attachments, Artifacts, and snapshots
+- Change the layout in `src/fleet_rlm/files/volume_paths.py` and the layout verification in `src/fleet_rlm/daytona/provisioning.py`.
+- Change I/O Sandbox policy (ephemeral, labels, delete grace) in `src/fleet_rlm/daytona/workspace_gateway.py`.
+- Change mutation fallbacks in `src/fleet_rlm/daytona/workspace_agent_runtime.py`.
+- Change the tree route bounds in `src/fleet_rlm/api/routes/volume.py`.
 
-Attachments are staged into a Run-scoped directory and Artifact Candidates are
-written privately before `RunLifecycle.finish()` promotes them. A successful
-Daytona Run may write one private `result.json` under its Run root; it is
-commit-gated, is not an Artifact, and is not replay source. Failed or stale
-Run bytes are eligible for the deferred orphan sweep after the grace period,
-while committed Artifact references, active Runs, and completed snapshots are
-retained.
+## Key source files
 
-## Source and test map
+| File | What it owns |
+| --- | --- |
+| `src/fleet_rlm/files/volume_paths.py` | Layout, path validation, `VolumePaths` |
+| `src/fleet_rlm/daytona/workspace_gateway.py` | I/O Sandbox lifecycle, byte gateway, orphan cleanup |
+| `src/fleet_rlm/daytona/workspace_fs.py` | File adapters, cache, session workspace projections |
+| `src/fleet_rlm/daytona/workspace_agent.py` | Remote agent invocation and error mapping |
+| `src/fleet_rlm/daytona/workspace_agent_runtime.py` | Remote mutation semantics and durability fallbacks |
+| `src/fleet_rlm/api/routes/volume.py` | `/api/volume/tree` |
 
-| Abstraction | Full repository-root source path | Focused evidence |
-| --- | --- | --- |
-| Logical Volume layout and mount validators | `src/fleet_rlm/files/volume_paths.py` and `src/fleet_rlm/daytona/provisioning.py` | `tests/unit/backend/test_volume_paths.py` |
-| Ephemeral mounted gateway and orphan cleanup | `src/fleet_rlm/daytona/workspace_gateway.py` | `tests/unit/backend/daytona/test_workspace_gateway.py`, `tests/unit/backend/daytona/test_workspace_volume_call_counts.py` |
-| Async and sync byte/filesystem adapters | `src/fleet_rlm/daytona/workspace_fs.py` | `tests/unit/backend/files/test_workspace_fs.py`, `tests/unit/backend/daytona/test_workspace_fs_cache.py` |
-| Mounted-agent path safety and atomic mutation | `src/fleet_rlm/daytona/workspace_agent.py` | `tests/unit/backend/daytona/test_workspace_agent_delete_patch.py` |
-| Workspace Memory lifecycle | `src/fleet_rlm/daytona/workspace_memory.py` | `tests/unit/backend/daytona/test_workspace_memory.py`, `tests/unit/backend/daytona/test_workspace_memory_concurrency.py` |
-| Run-bound sinks and capability registration | `src/fleet_rlm/daytona/run_environment.py` | `tests/contracts/backend/test_workspace_turn_flow.py` |
-
-The deterministic private composition uses a host filesystem mirror and
-in-memory run sink from
-`src/fleet_rlm/composition/testing.py`.
-It is deliberately credential-free and does not claim to prove Daytona mount
-isolation or provider durability.
+See [Daytona runtime](systems--daytona-runtime) for the subsystem overview, [Sandboxes and leases](systems--daytona-runtime--sandboxes-and-leases) for how sandboxes mount this scope, and the [Workspace files feature](features--workspace-files) and [Workspace memory feature](features--workspace-memory) pages for the user-facing capabilities.

@@ -1,131 +1,57 @@
-# Policy and settings API
+# Settings and policy
 Active contributors: Zachary BENSALEM
 
-`/api/settings` is a local administration surface for the committed
-`config/fleet.toml` policy. It never reads `.env` or process secrets and never
-changes a running composition. A policy edit is validated against every
-configured profile, written atomically, and takes effect after restart.
 
-## Access boundary
+The settings surface is a loopback-only administration endpoint that reads and edits the committed non-secret runtime policy in `config/fleet.toml`. It is separate from the general Session-first API and is deliberately narrow: it can never display or change `.env` values, process secrets, or any referenced provider credential.
 
-Both endpoints depend on `require_loopback_client`:
+## Purpose
 
-- the connected client address must be loopback;
-- `X-Forwarded-For`, `Forwarded`, and `X-Real-IP` are rejected even when empty;
-- forwarding a remote request through a local proxy does not turn it into a
-  local settings request.
+fleet-rlm resolves one required runtime profile from `config/fleet.toml` at startup. `src/fleet_rlm/config.py` owns strict runtime resolution, `src/fleet_rlm/config_policy.py` owns the editable policy snapshot, and the loopback-only `src/fleet_rlm/api/routes/settings.py` exposes read and revision-update operations on that policy. Ambient `FLEET_CONFIG_PROFILE` and `FLEET_RUN_ENVIRONMENT` selectors are ignored; only environment variables explicitly referenced by the policy supply secrets or endpoints. The settings endpoint gives an operator a way to inspect and change that policy without touching the TOML by hand, with the change applied on the next restart.
 
-The normal API may be bound elsewhere for development, but this route remains
-local-only. The endpoint is not an authentication system and does not expose
-secret values.
+## How it works
 
-## Endpoints
+`GET /api/settings` returns a `SettingsPolicyResponse` snapshot: a `revision` (the 64-hex fingerprint used for optimistic concurrency), `active_profile`, `default_profile`, `available_profiles`, `restart_required` (always true today), and `scopes` with editable `fields`. Each field carries a `path`, `group`, `label`, `value`, an `editor` type (`text`, `number`, `boolean`, `single_choice`, `multi_choice`, `string_list`), `choices`, and `environment_overridden`.
 
-### `GET /api/settings`
+`PATCH /api/settings` requires a matching `revision` (64 hex) and one of two intents:
 
-Returns:
+- `profile` set: select a new `default_profile` from the available set.
+- `scope` + `path` + `value` set: update one non-secret policy value.
 
-```json
-{
-  "revision": "sha256-of-current-TOML",
-  "active_profile": "daytona-recursive",
-  "default_profile": "daytona-recursive",
-  "available_profiles": [
-    "daytona",
-    "daytona-recursive",
-    "daytona-managed",
-    "daytona-bench",
-    "daytona-bench-40"
-  ],
-  "restart_required": true,
-  "scopes": [
-    {
-      "name": "defaults",
-      "fields": [
-        {
-          "path": "rlm.max_iterations",
-          "group": "RLM",
-          "label": "Maximum iterations",
-          "value": 20,
-          "editor": "number",
-          "choices": [],
-          "environment_overridden": false
-        }
-      ]
-    }
-  ]
-}
-```
+A stale revision returns `409` with code `settings_revision_conflict` (`"Settings changed; reload before saving"`). `PolicyConflictError`, `PolicyAccessError`, and `FleetConfigurationError` map to closed HTTP responses that never leak exception text. See `src/fleet_rlm/config_policy.py` and `src/fleet_rlm/config.py`.
 
-Scopes include `defaults` and every named profile. A field describes its TOML
-path, editor kind (`text`, `number`, `boolean`, `single_choice`, or
-`multi_choice`), current non-secret value, and any allowed choices. Environment
-variable references are shown as names only.
+## What it never does
 
-### `PATCH /api/settings`
+The settings surface never displays `.env` values or referenced secret values. It edits only non-secret policy for the next restart and rejects non-loopback clients, including when the API has been explicitly bound to a network interface. This keeps the BYOK contract intact: provider credentials stay host-side and never reach an authenticated user. See [Reference configuration](systems--configuration) and [Composition](systems--composition).
 
-The request must include the current 64-character lowercase SHA-256 `revision`.
-It performs one of two operations.
+## Restart semantics
 
-Update one policy field:
+Policy edits are revision-guarded writes to `config/fleet.toml` and take effect on the next process restart. `restart_required` is always true in the current response, and the TUI signals "restart to apply". The running process does not hot-reload secret resolution from an edit mid-Turn.
 
-```json
-{
-  "revision": "...",
-  "scope": "defaults",
-  "path": "rlm.max_iterations",
-  "value": 21
-}
-```
+## TUI commands
 
-Select the next profile:
+The maintained terminal client (`tools/fleet-tui/`) exposes two commands in `tools/fleet-tui/src/tui/commands.ts`:
 
-```json
-{
-  "revision": "...",
-  "profile": "daytona"
-}
-```
+- `/settings`: edits policy values through the settings endpoint.
+- `/profiles`: lists available profiles, distinguishes the running profile from the restart-selected one, opens a profile picker, and `PATCH`es the selection as the new `default_profile`. Cancelling, reselecting the pending default, or reselecting the running profile are no-ops.
 
-The response is the same `SettingsPolicyResponse` shape as GET, with a new
-revision. Callers should send either a profile selection or one scope/path/value
-update; invalid or unsupported fields return `422`.
+Both operate through `tools/fleet-tui/src/fleet-api-client.ts`, which reads `GET /api/settings` and sends `PATCH /api/settings`. The commands read `available_profiles`, `active_profile`, and the restart-selected `default_profile` from the policy snapshot.
 
-## Failure contract
+## Integration points
 
-| Condition | Status and code | Behavior |
-| --- | --- | --- |
-| Non-loopback client or forwarding header | `403` `settings_local_only` | No policy read/write |
-| Policy unavailable or unreadable | `503` `settings_unavailable` | No partial data |
-| Revision differs from current file | `409` `settings_revision_conflict` | Caller must GET and retry |
-| Unknown scope/path, wrong editor type, invalid choice, invalid TOML policy | `422` `settings_policy_invalid` | File remains unchanged |
+- Loopback gating: `require_loopback_client` in `src/fleet_rlm/api/dependencies.py`.
+- Policy snapshot: `src/fleet_rlm/config_policy.py`.
+- Profile selection at startup: `src/fleet_rlm/config.py` resolving the required profile from `config/fleet.toml`.
+- TUI commands: `tools/fleet-tui/src/tui/commands.ts` and `tools/fleet-tui/src/fleet-api-client.ts`.
+- Runtime resolution and the BYOK model are described in [Configuration](systems--configuration).
 
-Writes use a temporary file, flush/fsync, atomic replace, and directory fsync.
-Validation happens before replacement and includes merged defaults plus every
-profile. A stale editor therefore cannot overwrite a newer setting, and a
-failed validation cannot leave a partially edited policy.
+## Key source files
 
-## What policy controls
-
-The editor exposes application identity; runtime live switch, timeouts,
-heartbeat and stale-claim limits; Root/Sub model IDs, endpoints and secret
-variable names; RLM iteration/call/output limits; one-level recursion limits;
-storage bounds; Daytona snapshot/Volume settings; logging; and MLflow
-sampling/content/trace-ID policy. It does not expose `.env` contents or
-replace explicit environment references with ambient `FLEET_*` overrides.
-
-`config.default_profile` is the selector used at the next process startup.
-`FLEET_CONFIG_PROFILE` is ignored. Existing Turns retain their runtime and
-active profile; the settings route is not a hot-reload mechanism.
-
-## Source and tests
-
-| Responsibility | Full repository-root path |
+| File | Role |
 | --- | --- |
-| Settings routes | `src/fleet_rlm/api/routes/settings.py` |
-| Loopback dependency | `src/fleet_rlm/api/dependencies.py` |
-| Policy service and revision writes | `src/fleet_rlm/config_policy.py` |
-| Public settings schemas | `src/fleet_rlm/api/schemas.py` |
-| Committed policy | `config/fleet.toml` |
-| Configuration reference | `docs/reference/configuration.md` |
-| Loopback/revision contract | `tests/contracts/backend/test_settings_api.py` |
+| `src/fleet_rlm/api/routes/settings.py` | Loopback-only settings GET/PATCH routes |
+| `src/fleet_rlm/api/dependencies.py` | `require_loopback_client` and `ConfigPolicyDep` |
+| `src/fleet_rlm/api/schemas.py` | Settings policy request and response models |
+| `src/fleet_rlm/config_policy.py` | Editable policy snapshot and revision updates |
+| `src/fleet_rlm/config.py` | Strict runtime profile resolution |
+| `tools/fleet-tui/src/tui/commands.ts` | `/settings` and `/profiles` handlers |
+| `tools/fleet-tui/src/fleet-api-client.ts` | Settings API client |

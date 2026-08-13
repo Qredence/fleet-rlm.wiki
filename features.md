@@ -1,47 +1,42 @@
-# Features
+# Fleet RLM features
 Active contributors: Zachary BENSALEM
 
-Fleet RLM is a backend-first recursive language-model workspace. Its
-user-visible capabilities are organized around durable Sessions, one claimed
-Turn at a time, live native execution evidence, and a terminal client that
-replays only committed results.
 
-## Capability map
+Feature pages describe user- and operator-facing capabilities: what each capability does, then how it works. They cross-link to [systems](systems) pages for the internal building blocks and to the [API](api) contract for the exact HTTP/SSE surface.
 
-| Capability | What the user sees | Deeper page |
-| --- | --- | --- |
-| Turn execution | A request becomes a bounded native RLM Run, then a committed answer | [Turn execution](features--turn-execution) |
-| Idempotency and replay | Retrying the same key replays the committed Turn without rerunning | [Idempotency and cancellation](features--idempotency-cancellation) |
-| Cancellation | One owned Run can be cancelled and leaves a bounded history tombstone | [Idempotency and cancellation](features--idempotency-cancellation) |
-| Native streaming | Reasoning, code, output, Tools, Skills, usage, and answer evidence appear live | [Native streaming](features--native-streaming) |
-| Profiles and policy | Explicit TOML profiles, named secret references, loopback settings editor | [Profiles and policy](features--profiles-and-policy) |
-| Recursive Turns | An enabled profile can delegate bounded subproblems to isolated child RLMs | [Recursive Turns](features--recursive-turns) |
+## Turn execution
 
-The wider API surfaces Attachments, Artifacts, Session Workspace files,
-Workspace Memory, Skills, MLflow trace IDs, and a read-only Volume tree. These
-features remain separated from the core live/durable Turn contracts: a
-Workspace write can survive a failed Run, while an Artifact becomes public only
-after successful Turn Commit.
+- [Turn execution](features--turn-execution): the user-facing lifecycle of one Turn: request, stream, commit, and what the operator sees.
 
-## Product invariants
+## Idempotency and cancellation
 
-- one fresh native `dspy.RLM` per Turn;
-- one caller-owned Interpreter Lease, shut down by Fleet;
-- one process-local deterministic User and Workspace scope;
-- one active Run claim per Session;
-- one terminal Runtime Event per stream;
-- committed history, not SSE frames, is the replay source;
-- Artifact publication and Turn Commit are atomic from the public contract;
-- public errors are closed and sanitized; and
-- recursive native child depth is fixed at one.
+- [Idempotency and cancellation](features--idempotency-cancellation): `Idempotency-Key`, Run Claims, replay, the cancellation API, heartbeats, and startup recovery.
 
-## Source map
+## Files and storage
 
-| Domain | Full repository-root path |
-| --- | --- |
-| API and SSE | `src/fleet_rlm/api/` |
-| Coordination and Commit | `src/fleet_rlm/chat/` |
-| Native RLM and Runtime Events | `src/fleet_rlm/rlm/` |
-| Daytona execution | `src/fleet_rlm/daytona/` |
-| Durable Sessions and Runs | `src/fleet_rlm/sessions/` and `src/fleet_rlm/persistence/` |
-| Maintained client | `tools/fleet-tui/` |
+- [Attachments](features--attachments): durable upload, integrity verification, Run staging, and byte budgets.
+- [Artifacts publication](features--artifacts-publication): private Artifact Candidate to committed Artifact, atomic publication, reads, and TUI download validation.
+- [Workspace files](features--workspace-files): Session Workspace and Project tools from the user's perspective, checksum preconditions, and delete/edit semantics.
+
+## Workspace memory
+
+- [Workspace memory](features--workspace-memory): the durable `memory/MEMORIES.md` log, `remember`/`read_workspace_memory`/`edit_memory`/`forget` tools, and the per-Turn digest.
+- [Memory candidates](features--memory-candidates): autonomous learning proposals and their post-commit best-effort promotion.
+
+## Skills and policy
+
+- [Skills progressive disclosure](features--skills-progressive-disclosure): the bundled Skill catalog, Cards, version-pinned selections, and progressive loading.
+- [Profiles and policy](features--profiles-and-policy): runtime profiles in `config/fleet.toml`, the loopback settings API, and BYOK secrets.
+- [BYOK](features--byok): bring-your-own-key, the deterministic local scope, and credential isolation.
+
+## Observability
+
+- [MLflow tracing](features--mlflow-tracing): fail-soft Databricks MLflow tracing and optional public `traceId` exposure.
+- [Native streaming](features--native-streaming): live reasoning, code, and output projection over the SSE path.
+- [Recursive turns](features--recursive-turns): the delegation ladder and isolated child RLMs.
+- [Routing evaluation](features--routing-evaluation): how delegation routing is evaluated.
+- [Live verification](features--live-verification): credentialed Daytona proof and durability checks.
+
+## Overview of the Turn pipeline
+
+The feature pages map onto the core request path. A single Turn flows through claim, preparation, execution, and commit; the pages below describe each slice from the operator's point of view. For the full component walkthrough, see [architecture](overview--architecture) and [Turn pipeline system](systems--turn-pipeline).

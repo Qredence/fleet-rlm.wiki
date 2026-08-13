@@ -1,143 +1,99 @@
-# Persistence and schema
+# Persistence
 Active contributors: Zachary BENSALEM
 
-Fleet persistence is the durable half of the Turn contract. SQL stores
-ownership, Session metadata, Run claims, committed Turns, and Artifact metadata;
-the Workspace Volume stores bytes such as Attachments, Artifacts, Session
-Workspace files, and Memory. A SQL row is never treated as a substitute for
-the Volume object it references.
 
-## Boundary and commit path
+The persistence layer stores Sessions, Turns, Runs, Sandbox bindings, Attachments, Artifacts, and Skills in a SQLAlchemy async database. Live schema evolution is owned by Alembic through one canonical baseline; the in-memory and SQL run state stores share one pure claim-transition policy so behavior stays identical across test and production.
+
+## Purpose
+
+Persistence gives the RLM backend a durable record of every Turn and its ownership lifecycle. It is the contract between a live `dspy.RLM` execution and the replayable, committed history the pi-tui client reloads. The design keeps two concerns apart: the domain lifecycle code in `src/fleet_rlm/chat/` decides what a Run should do, and the persistence repositories apply those decisions inside the locks, `AsyncSession`s, and transactions that only facades own. SQLite is the offline/test database, PostgreSQL is the live target, and `src/fleet_rlm/persistence/database.py` normalizes both URLs onto their async drivers.
+
+## Directory layout
+
+```
+src/fleet_rlm/persistence/
+├── __init__.py
+├── database.py          # async engine, URL normalization, compatibility checks, SQLite create_tables
+├── models.py            # SQLAlchemy ORM rows (User, Workspace, Session, Turn, Run, SandboxBinding, Attachment, Artifact, Skill)
+└── repositories/
+    ├── __init__.py      # re-exports concrete adapters
+    ├── artifacts.py     # SqlAlchemyArtifactCatalog
+    ├── attachments.py   # SqlAlchemyAttachmentCatalog
+    ├── run_claim_decisions.py  # pure idempotency / active-Run fencing decisions
+    ├── run_codec.py     # ORM <-> domain and durable JSON conversion
+    ├── run_final_state.py      # commit / settlement transitions
+    ├── run_liveness.py         # heartbeat, recovery ownership, cancellation, tombstones
+    ├── run_queries.py          # replay / history projections
+    ├── sandbox_bindings.py     # SqlAlchemySandboxBindingStore
+    ├── session_catalog.py      # SqlAlchemySessionCatalog, InMemorySessionCatalog
+    └── turns.py                # InMemoryRunStateStore, SqlAlchemyRunStateStore
+migrations/
+├── versions/
+│   ├── 019f5b3c96bd_canonical_coordinated_turn_baseline.py
+│   ├── 019f7950a1b2_add_turn_settling_recovery.py
+│   └── 019f8c1d2e3f_add_run_recovery_scan_index.py
+alembic.ini
+```
+
+## Key abstractions
+
+| Type | File | Description |
+| --- | --- | --- |
+| ORM base | `src/fleet_rlm/persistence/models.py` | Declarative `Base` and all table rows, portable UUID keys and JSON columns. |
+| Engine helper | `src/fleet_rlm/persistence/database.py` | `create_async_engine_from_url`, `create_session_factory`, `check_database_compatibility`, `ensure_database_compatible`. |
+| Run codec | `src/fleet_rlm/persistence/repositories/run_codec.py` | Central conversion between `ClaimState`/`CommittedTurn` domain values and SQL rows or JSON. |
+| Claim decisions | `src/fleet_rlm/persistence/repositories/run_claim_decisions.py` | Pure replay, active-Run conflict, and fresh-claim construction rules. |
+| Liveness | `src/fleet_rlm/persistence/repositories/run_liveness.py` | Heartbeat, recovery ownership, fencing, cancellation marking, tombstone persistence. |
+| Final state | `src/fleet_rlm/persistence/repositories/run_final_state.py` | Commit and settlement transitions for both stores. |
+| Query projections | `src/fleet_rlm/persistence/repositories/run_queries.py` | Durable replay and Session-history reads. |
+| In-memory store | `src/fleet_rlm/persistence/repositories/turns.py` | `InMemoryRunStateStore` sharing the same atomic claim contract as SQL. |
+| SQL store | `src/fleet_rlm/persistence/repositories/turns.py` | `SqlAlchemyRunStateStore` owning the `AsyncSession` and transactions. |
+| Session catalog | `src/fleet_rlm/persistence/repositories/session_catalog.py` | SQL read-oriented Session and Turn page projection. |
+
+## How it works
 
 ```mermaid
-sequenceDiagram
-    participant C as TurnCoordinator
-    participant R as RunStateStore facade
-    participant V as Workspace Volume
-    participant DB as SQL transaction
-    C->>R: begin(idempotency key, fingerprint)
-    R-->>C: replay or claimed Run
-    C->>V: stage candidate bytes
-    C->>R: commit(CommittedTurn, promoted artifacts)
-    R->>DB: lock Run + Session
-    R->>DB: insert user/assistant Turns and Artifact rows
-    R->>DB: advance checkpoint and release claim
-    DB-->>R: committed receipt
-    R-->>C: durable replay receipt
+flowchart TD
+    LIFE[chat/run_lifecycle.py RunLifecycleService] -->|ClaimCommand| FACADE[InMemoryRunStateStore / SqlAlchemyRunStateStore]
+    FACADE -->|pure decisions| DEC[run_claim_decisions.py]
+    FACADE -->|conversion| CODEC[run_codec.py]
+    FACADE -->|final transitions| FINAL[run_final_state.py]
+    FACADE -->|liveness| LIVE[run_liveness.py]
+    FACADE -->|replay/history| QUERY[run_queries.py]
+    CODEC -->|TurnRow / ArtifactRow / RunRow| DB[(SQLAlchemy async DB)]
+    DB -->|Alembic head| AL[alembic.ini + migrations/versions]
 ```
 
-`RunLifecycle.finish()` owns the successful commit boundary: it validates the
-result, promotes Artifact Candidates, optionally writes the private
-commit-gated `result.json` derivative, and commits the Turn. The
-`TurnCoordinator` owns stream settlement and cleanup, not database row
-construction. A failed commit must not publish a Turn or Artifact identity.
+The two state stores expose the same `transition_claim()` operation. They route each `ClaimCommand` through the pure decision helpers in `run_claim_decisions.py`, translate domain values with `run_codec.py`, apply liveness in `run_liveness.py`, and settle final states in `run_final_state.py`. `run_codec.py` is the single place ORM rows become domain values and durable JSON. `run_liveness.py` implements startup recovery: it loads bounded nonterminal `running`/`settling` rows, takes conditional recovery ownership, and either completes the stale-claim transition or restores the original owner with retry metadata when a provider fence fails.
 
-## Canonical SQL tables
+`CommittedTurn` is the only replay source. On a successful commit, the SQL store writes one `user` and one `assistant` `TurnRow` (plus `ArtifactRow`s) and advances the Session `checkpoint_version` inside one transaction, gated by `_validate_sql_claim` in `src/fleet_rlm/persistence/repositories/run_claim_decisions.py` to reject stale or foreign claims. Cancellations persist a bounded tombstone through `_cancel_tombstone_rows`.
 
-The ORM in
-`src/fleet_rlm/persistence/models.py`
-defines the current model. UUID primary keys and portable JSON columns keep the
-schema usable with SQLite test databases and PostgreSQL deployment databases.
+## Integration points
 
-| Table | Durable responsibility | Important invariants |
-| --- | --- | --- |
-| `fleet_users` | Local or future external user scope | `external_subject` is optional and unique |
-| `fleet_workspaces` | Workspace ownership and creation metadata | Parent of Sessions, Attachments, Artifacts, and retained Skills |
-| `fleet_sessions` | Session title/status and checkpoint | User/Workspace foreign keys; `(workspace_id, updated_at)` index |
-| `fleet_turns` | Ordered user and assistant replay records | Unique `(session_id, sequence)` and `(run_id, role)`; role-shaped JSON check |
-| `fleet_runs` | Idempotency, claim ownership, liveness, outcome, recovery | Status/claim shape checks; one live idempotency key and one active Run per Session |
-| `fleet_sandbox_bindings` | Session-to-Sandbox/Volume binding metadata | One row per Session; unique `session_id` |
-| `fleet_attachments` | Authorized uploaded-byte metadata | Non-negative size and 64-character SHA-256 checks |
-| `fleet_artifacts` | Committed Artifact metadata | Written in successful Turn commit; size and checksum checks |
-| `fleet_skills` | Retained metadata for older/custom records | Active bundled catalog is in memory, not this table |
+- Alembic owns the live schema. `src/fleet_rlm/persistence/database.py` never applies migrations at startup; `ensure_database_compatible` fails closed if the database is not at the canonical Alembic head, and the remediation is `uv run python scripts/db_init.py`. Run `uv run alembic upgrade head` and `uv run alembic check` to evolve and verify.
+- `create_tables` in `src/fleet_rlm/persistence/database.py` is restricted to explicit SQLite test/offline helpers and is never called by live startup.
+- Composition wires the stores: the Daytona composition builds `SqlAlchemyRunStateStore`, `SqlAlchemySessionCatalog`, `SqlAlchemySandboxBindingStore`, and the artifact/attachment catalogs in `src/fleet_rlm/composition/daytona.py`. The local composition in `src/fleet_rlm/composition/common.py` picks the in-memory store when no session factory exists.
+- Startup recovery calls `reconcile_settling` on the run-state store with a bounded fence, owned by the composition layer.
 
-`fleet_runs.status` is one of `running`, `settling`, `completed`, `failed`,
-`cancelled`, or `timeout`. A running or settling row retains `claim_owner` and
-`claim_heartbeat_at`. A completed row has a commit checkpoint and no live
-claim. Terminal failure rows retain a bounded failure code/message and release
-the claim. A cancellation can also create a durable bounded tombstone in
-`fleet_turns`, so history records that an attempt occurred.
+## Entry points for modification
 
-## Repository facades
+- Change the schema by writing a new Alembic revision under `migrations/versions/`, then run `uv run alembic upgrade head` and `uv run alembic check`.
+- Add a domain state transition by editing the pure policy in `src/fleet_rlm/persistence/repositories/run_claim_decisions.py` and the corresponding encoding in `src/fleet_rlm/persistence/repositories/run_codec.py`.
+- Add a read or replay projection in `src/fleet_rlm/persistence/repositories/run_queries.py`.
+- Change the pool, timeout, or compatibility behavior in `src/fleet_rlm/persistence/database.py`.
 
-Repositories own `AsyncSession` scope, locks, transactions, and mapping between
-ORM rows and domain values. Internal helpers in
-`src/fleet_rlm/persistence/repositories/`
-do not open independent sessions or commit behind the facade.
+## Key source files
 
-| Facade | Contract |
+| File | Role |
 | --- | --- |
-| `SqlAlchemySessionCatalog` | Creates, lists, updates, archives, and paginates owned Sessions and ordered Turn history |
-| `SqlAlchemyRunStateStore` | Begins/replays idempotent Runs, commits Turns, transitions claims, requests cancellation, and reconciles stale settling work |
-| `SqlAlchemyAttachmentCatalog` | Owns Attachment metadata and access checks; byte storage stays behind a blob gateway |
-| `SqlAlchemyArtifactCatalog` | Reads committed Artifact metadata and enumerates storage references/completed or active Runs for cleanup |
-| `SqlAlchemySandboxBindingStore` | Gets/upserts validated per-Session Sandbox/Volume bindings, retrying a first-write race |
-| `InMemoryRunStateStore` | Lock-backed deterministic parity adapter for private tests |
-| `InMemorySessionCatalog` | Deterministic Session/history adapter registered with the private composition |
+| `src/fleet_rlm/persistence/models.py` | All SQLAlchemy table rows and constraints. |
+| `src/fleet_rlm/persistence/database.py` | Async engine, URL normalization, compatibility check, SQLite test helper. |
+| `src/fleet_rlm/persistence/repositories/turns.py` | In-memory and SQL run state store facades. |
+| `src/fleet_rlm/persistence/repositories/run_codec.py` | ORM/domain and durable JSON conversion. |
+| `src/fleet_rlm/persistence/repositories/run_claim_decisions.py` | Idempotency and active-Run fencing. |
+| `src/fleet_rlm/persistence/repositories/run_liveness.py` | Heartbeat, recovery, cancellation, tombstones. |
+| `src/fleet_rlm/persistence/repositories/run_final_state.py` | Commit and settlement transitions. |
+| `migrations/versions/019f5b3c96bd_canonical_coordinated_turn_baseline.py` | Canonical baseline for the live schema. |
+| `alembic.ini` | Alembic configuration pointing at `migrations`. |
 
-Run claim decisions are shared between the SQL and in-memory adapters. The
-pure policy in `run_claim_decisions.py` checks idempotency fingerprints, rejects
-an active Session conflict, validates the claim owner and checkpoint, and
-constructs new claim tokens. `run_final_state.py` applies the same transition
-shapes to either storage implementation.
-
-## Claims, replay, and recovery
-
-1. `begin()` locks the owned Session, checks the `(session_id,
-   idempotency_key)` live index, and compares the request fingerprint.
-2. A matching completed Run returns its committed receipt; a matching active
-   Run returns an in-progress error; a different fingerprint returns an
-   idempotency conflict.
-3. A fresh Run snapshots `base_checkpoint_version`, records a heartbeat-backed
-   claim, and reads committed Session history.
-4. `commit()` locks the Run and Session, fences stale owners and checkpoint
-   versions, inserts the user/assistant pair and promoted Artifact rows, then
-   advances the Session checkpoint in the same transaction.
-5. Cancellation and failures use the claim transition state machine. Settling
-   state allows cleanup/recovery to finish without publishing a successful
-   Turn.
-6. Startup recovery loads bounded `running`/`settling` candidates ordered by
-   heartbeat, conditionally claims a recovery owner, fences provider Session
-   state, and either finalizes stale failure/cancellation or restores ownership
-   for a later retry.
-
-The recovery scan is bounded to 100 rows per batch and runs under the startup
-recovery deadline. Provider fence failures are counted and logged without
-exposing provider exception text.
-
-## Alembic ownership
-
-`migrations/versions/019f5b3c96bd_canonical_coordinated_turn_baseline.py`
-creates the canonical tables. The later revisions add `settling`,
-`terminal_intent`, recovery metadata, and the `(status, claim_heartbeat_at)`
-recovery index. Live startup verifies that `alembic_version` matches the
-current head and fails closed; it does not run migrations.
-
-`create_tables()` in
-`src/fleet_rlm/persistence/database.py`
-is explicitly limited to private SQLite/offline tests. For a real database:
-
-```bash
-uv run python scripts/db_init.py
-uv run alembic check
-```
-
-The database helper normalizes `postgres://` and synchronous-looking SQLite
-URLs to async drivers. PostgreSQL engines use pre-ping, a 30-minute recycle,
-and a bounded 30-second connect timeout for scale-to-zero Lakebase behavior.
-
-## Source map
-
-| Concern | Full path |
-| --- | --- |
-| ORM tables | `src/fleet_rlm/persistence/models.py` |
-| Engine, URL normalization, compatibility | `src/fleet_rlm/persistence/database.py` |
-| Session and history facade | `src/fleet_rlm/persistence/repositories/session_catalog.py` |
-| Run facade | `src/fleet_rlm/persistence/repositories/turns.py` |
-| Claim decisions and liveness | `src/fleet_rlm/persistence/repositories/run_claim_decisions.py` and `src/fleet_rlm/persistence/repositories/run_liveness.py` |
-| Commit transitions and codecs | `src/fleet_rlm/persistence/repositories/run_final_state.py` and `src/fleet_rlm/persistence/repositories/run_codec.py` |
-| Migrations | `migrations/versions/` |
-
-See [Sessions and history](systems--sessions-history), [Turn lifecycle and
-commit](turn-pipeline/lifecycle-and-commit.md), and
-[Artifacts](systems--artifacts).
+See the [Turn pipeline](turn-pipeline/index.md) for how persistence is driven at runtime, and [Configuration](systems--configuration) for how the database URL is selected per profile.

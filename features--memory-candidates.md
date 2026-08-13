@@ -1,82 +1,63 @@
 # Memory candidates
 Active contributors: Zachary BENSALEM
 
-Memory Candidates are optional Root-only proposals for durable cross-Session
-learning. They are not Workspace Memory writes. A proposal is host state owned
-by one Run and is promoted only after the Turn has already committed.
 
-## Propose
+Memory candidates are the autonomous-learning path into Workspace memory. Where `remember` writes a record immediately, `propose_memory` records an immutable, bounded proposal in host Run state that is only promoted into durable memory after a successful Turn commit. The seam keeps learning off the Turn critical path and gives settlement an explicit, reversible promotion step.
 
-When policy enables an allowlist of autonomous categories, the Run receives:
+## Purpose
 
-```text
-propose_memory(
-  key_learning="The project uses compact Markdown reports.",
-  category="Project",
-  supersedes_id=null
-)
-```
+A user asking the model to remember something calls `remember`, which appends immediately. An agent learning something on its own is a different case: it may be speculative, so Fleet does not write it straight to the durable log. The Root RLM instead calls `propose_memory`, which records the candidate with no Volume, database, or Workspace-memory write. Only after the assistant Turn commits durably does lifecycle settlement best-effort-promote valid candidates as `agent_candidate` v3 rows.
 
-The Tool is intentionally narrow. It rejects disallowed categories, invalid
-IDs, empty or oversized learnings, and policy-unsafe content. It deduplicates
-an identical pending proposal, assigns a 12-hex candidate acknowledgment ID,
-and never touches `memory/MEMORIES.md`. The candidate may optionally name an
-active eight-hex Memory ID to supersede later.
+Autonomous proposals are off by default. Policy controls which canonical categories the Root may use through `[defaults.rlm] autonomous_memory_categories`; an empty list disables the tool.
 
-Bounds are per Run: at most 16 candidates, at most 16 allowed categories, at
-most 16,384 candidate-learning bytes total, and a per-record learning budget
-reserved for the v3 envelope. Candidate IDs are references only; they are not
-durable Memory IDs.
+## How it works
 
-## Post-commit promotion
-
-After `RunLifecycle.finish()` commits the Turn, the Daytona environment drains
-the candidate collector and runs best-effort promotion:
-
-1. normalize the policy category allowlist and every candidate;
-2. take one bounded active-memory snapshot;
-3. drop denied or malformed candidates;
-4. deduplicate exact active `(category, learning)` content;
-5. require a named `supersedes_id` to be active at promotion time;
-6. create a fresh v3 `agent_candidate` record with a new eight-hex Memory ID;
-7. append through the mounted store, preserving its lock and conflict gate; and
-8. continue after per-candidate conflicts where possible.
-
-The outcome reports only proposed, promoted, duplicate, dropped, failed, byte,
-and bounded reason counts. A store-full, race, or provider failure never rolls
-back the already committed Turn. A failed promotion is logged and remains
-fail-soft.
+A proposal produces one immutable `MemoryCandidate` owned by exactly one live Run. The collector enforces bounds: at most 16 candidates, at most 16 KiB total, one learning capped to leave room for the v3 record envelope, and an optional `supersedes_id` that targets an existing durable eight-hex Workspace memory row. Candidate ids are twelve-hex acknowledgment references, not durable memory ids.
 
 ```mermaid
-sequenceDiagram
-    participant R as Run collector
-    participant C as Turn Commit
-    participant M as Memory store
-    R->>R: validate + hold proposal
-    R->>C: commit successful Turn
-    C->>M: snapshot active IDs
-    C->>M: append agent_candidate v3 row
-    M-->>C: promote / duplicate / drop / fail
+flowchart TD
+    ROOT[dspy.RLM Root] -->|propose_memory| COLL[MemoryCandidateCollector<br/>run-scoped, bounded]
+    COLL -->|candidate in host state| RUN[Run state]
+    ROOT -->|SUBMIT / finish| TURN[Turn lifecycle]
+    TURN -->|atomic durable assistant-Turn commit| COMMIT{Commit ok?}
+    COMMIT -->|no| DISCARD[discard proposals]
+    COMMIT -->|yes| SETTLE[post-commit settlement]
+    SETTLE --> PROMOTE[promote_memory_candidates]
+    PROMOTE -->|valid, deduped, supersession honored| MEM[(memory/MEMORIES.md<br/>agent_candidate rows)]
+    PROMOTE -->|conflict or failure| WARN[bounded warning; never rolls back Turn]
 ```
 
-## When to use it
+Gating and discard rules:
 
-Use Candidates only for stable, non-secret evidence likely to help future
-workflows: a project convention, a durable preference, or a repeatable
-workflow. Use explicit `remember` when the user asked for persistence. Use
-Session Workspace for temporary state and Artifacts for generated output.
-Never propose credentials, raw source documents, transient task details, or
-ordinary conversational facts.
+- **Policy gates at proposal and at promotion.** The collector is constructed with the allowlisted categories and refuses proposals outside them. Promotion re-checks category and content, exact-dedupes against the active-memory view, and honors active supersession.
+- **Recursive children cannot call it.** `propose_memory` is Root-only; a child RLM never sees the tool.
+- **Failed Runs discard.** Failed, cancelled, timed-out, or settlement-failed Runs drop their proposals outright.
+- **Promotion is best-effort and non-blocking on commit.** It runs as owned work through `OwnedPostCommitMemoryPromotion` with a bounded post-commit deadline. A failed promotion records a bounded warning and never rolls back the committed Turn.
+- **Replay never re-runs proposal or promotion.** Proposals live in Run state and are not replayed from committed history.
 
-## Source map
+Promotion outcomes are summarized by `MemoryCandidatePromotionResult` (proposed, promoted, duplicate, dropped, failure counts, bytes, and bounded reasons). `WorkspaceMemoryConflictError` (such as `memory_id_collision` or `supersedes_not_active`) is handled as a drop rather than a failure.
 
-| Responsibility | Source |
+## Integration points
+
+- The optional Root-only tool is bound by `MemoryCandidateToolHost.as_tools()` in `src/fleet_rlm/files/memory_candidate_tools.py`.
+- Policy drives availability: `autonomous_memory_categories` from the selected TOML profile reaches the collector through the execution spec and is editable in the loopback settings API.
+- The promotion seam runs in lifecycle settlement after a durable assistant-Turn commit (`src/fleet_rlm/chat/post_commit_memory.py`), and the owned wait keeps started promotion work settled before Run resources release.
+- Promotion writes through the same `WorkspaceMemoryStore` used by `remember`, so the resulting rows are ordinary active-memory records with `source: agent_candidate`. See [Workspace memory](features--workspace-memory).
+
+## Entry points for modification
+
+- Change proposal bounds, normalization, or the collector in `src/fleet_rlm/files/memory_candidates.py`.
+- Change the `propose_memory` Tool description or event view in `src/fleet_rlm/files/memory_candidate_tools.py`.
+- Change when and how promotion is owned and waited on in `src/fleet_rlm/chat/post_commit_memory.py`.
+- Change promotion policy or dedupe behavior in `src/fleet_rlm/files/memory_candidates.py`.
+
+## Key source files
+
+| File | Role |
 | --- | --- |
-| Candidate collector and promotion policy | `src/fleet_rlm/files/memory_candidates.py` |
-| `propose_memory` Tool | `src/fleet_rlm/files/memory_candidate_tools.py` |
-| Run wiring and post-commit call | `src/fleet_rlm/daytona/run_environment.py` and `src/fleet_rlm/chat/run_lifecycle.py` |
-| Durable Memory record contract | `src/fleet_rlm/files/memory_models.py` |
-| Candidate tests | `tests/unit/backend/files/test_memory_candidates.py` and `tests/unit/backend/daytona/test_memory_candidate_promotion_flow.py` |
+| `src/fleet_rlm/files/memory_candidates.py` | Candidate model, collector, normalization, and `promote_memory_candidates`. |
+| `src/fleet_rlm/files/memory_candidate_tools.py` | Root-only `propose_memory` DSPy Tool and event view. |
+| `src/fleet_rlm/chat/post_commit_memory.py` | Owned post-commit promotion with a bounded deadline. |
+| `src/fleet_rlm/files/memory_models.py` | Shared record formats and the durable store port. |
 
-See [Workspace Memory](features--workspace-memory), [Memory system](systems--workspace-memory),
-and [Turn lifecycle](systems--turn-pipeline--lifecycle-and-commit).
+Related: [Workspace memory](features--workspace-memory), [Turn execution](features--turn-execution), [Idempotency and cancellation](features--idempotency-cancellation), and the [Workspace memory system](systems--workspace-memory).

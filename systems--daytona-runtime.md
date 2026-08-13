@@ -1,116 +1,100 @@
 # Daytona runtime
 Active contributors: Zachary BENSALEM
 
-The Daytona runtime is Fleet RLM's provider-backed execution subsystem. It
-turns a Run into a fresh, scoped Daytona Interpreter Lease while keeping
-Workspace-owned bytes on a durable Volume. The subsystem is deliberately
-narrow: Daytona SDK imports, provider state normalization, Sandbox lifecycle,
-interpreter mediation, and mounted-volume access live under
-`src/fleet_rlm/daytona/`.
+## Purpose
 
-This is not a second application composition. The FastAPI lifespan installs one
-complete [Daytona composition](systems--composition), and routes receive its
-provider-neutral services through the runtime inventory. The maintained client
-does not talk to Daytona directly; it consumes Runtime Events projected by the
-API. See [system architecture](overview--architecture) for the wider
-Turn path.
+The Daytona runtime subsystem is how Fleet RLM gets compute. The backend runs one fresh native `dspy.RLM` per Turn, and each of those RLMs executes inside a Daytona sandbox with a caller-owned interpreter. The subsystem owns the exclusive boundary to the daytona SDK, the one process-scoped `AsyncDaytona` client, the composition that installs the runtime into the FastAPI lifespan, the interpreter lease lifecycle, and the Workspace Volume Scope that survives sandbox replacement.
 
-## Production and private-test composition
+Two rules frame the whole design. First, every daytona SDK import lives inside `src/fleet_rlm/daytona/`; nothing else in the backend touches the SDK. Second, provisioning, lifecycle, filesystem, and FastAPI-facing workspace operations stay native async, and only DSPy's synchronous interpreter seam gets an explicit allowlisted async-to-sync view that blocks a single worker thread.
 
-| Composition | Provider behavior | State and purpose |
-| --- | --- | --- |
-| `daytona` | `AsyncDaytona`, real Sandboxes, scoped Volume mounts, native Daytona interpreter | Production/local BYOK runtime; requires the selected TOML policy, Daytona credentials, a fixed Snapshot, database, and model credentials |
-| deterministic private composition | `TestingRunEnvironmentProvider`, `TestingInterpreter`, in-memory sink and `HostVolumeMirror` | Credential-free unit/contract/e2e tests; not a public Run Environment and not a Daytona fallback |
+## Directory layout
 
-The private composition is intentionally explicit in
-`src/fleet_rlm/composition/testing.py`.
-It does not emulate provider availability, Sandbox replacement, or the HTTP
-broker. Tests that need those contracts use focused fakes under
-`tests/unit/backend/`.
-
-## Resource graph
-
-```mermaid
-flowchart TD
-    APP["FastAPI lifespan"] --> INV["RuntimeInventory"]
-    INV --> RES["DaytonaRuntimeResources"]
-    RES --> CLIENT["one process-scoped AsyncDaytona"]
-    RES --> MANAGER["DaytonaSessionManager"]
-    MANAGER --> ADMIT["DaytonaAdmission<br/>max 8 active leases"]
-    MANAGER --> BIND["SandboxBinding store"]
-    MANAGER --> SANDBOX["retained root Sandbox"]
-    SANDBOX --> LEASE["fresh InterpreterLease per Run"]
-    LEASE --> RLM["native DSPy RLM"]
-    RLM --> INTERP["DaytonaCodeInterpreter"]
-    INTERP --> BROKER["HTTP-in-Sandbox host-tool broker"]
-    RES --> VOL["Workspace Volume"]
-    VOL --> SCOPE["workspaces/<workspace UUID>"]
-    SCOPE --> DATA["files, projects, sessions, attachments, artifacts, memory"]
-    GATEWAY["DaytonaWorkspaceGateway"] --> IO["ephemeral mounted I/O Sandbox"]
-    IO --> VOL
+```
+src/fleet_rlm/composition/daytona.py                  # process-scoped Daytona inventory, installed by FastAPI lifespan
+src/fleet_rlm/daytona/platform.py                     # AsyncDaytona client + LiveDaytonaPlatform/VolumeClient adapters
+src/fleet_rlm/daytona/provisioning.py                 # sandbox spec, volume config, layout, SandboxProvisioner
+src/fleet_rlm/daytona/session_manager.py              # Interpreter Lease acquire/release, admission, idle stop
+src/fleet_rlm/daytona/interpreter.py                  # DaytonaCodeInterpreter, DSPy-compatible execute()
+src/fleet_rlm/daytona/interpreter_output.py           # public RLMOutput deltas and step-stream closure
+src/fleet_rlm/daytona/dspy_sync_bridge.py             # allowlisted synchronous view for DSPy worker threads
+src/fleet_rlm/daytona/http_broker.py                  # in-sandbox HTTP broker for host-tool mediation
+src/fleet_rlm/daytona/broker_source.py                # generated broker server + SUBMIT source
+src/fleet_rlm/daytona/workspace_gateway.py            # ephemeral mounted I/O Sandboxes for Volume operations
+src/fleet_rlm/daytona/workspace_fs.py                 # async/sync Session Workspace file adapters + cache
+src/fleet_rlm/daytona/workspace_agent.py              # host adapter for the remote stdlib workspace agent
+src/fleet_rlm/daytona/workspace_agent_runtime.py      # stdlib-only agent program executed in the sandbox
+src/fleet_rlm/daytona/workspace_memory.py             # memory/MEMORIES.md store over the mounted Volume
+src/fleet_rlm/daytona/run_environment.py              # DaytonaRuntimeResources + Run preparation adapter
+src/fleet_rlm/daytona/recursive_child_runtime.py      # disposable runtimes for native recursive child RLMs
+src/fleet_rlm/daytona/optimization_evaluator.py       # no-volume evaluator sandbox lifecycle
+src/fleet_rlm/daytona/diagnostics.py                  # fleet doctor daytona
+src/fleet_rlm/daytona/errors.py                       # sanitized provider error types
+src/fleet_rlm/daytona/bindings.py                     # provider-neutral SandboxBinding re-exports
+src/fleet_rlm/daytona/snapshot-requirements.txt       # exact == pins baked into the snapshot image
 ```
 
-The root execution Sandbox is retained by Session binding and normally stopped
-after five minutes of idleness. The Interpreter object is never reused across
-Runs: release shuts it down, clears the active lease, and schedules idle
-stopping. The durable Volume and its Workspace subpath are the continuity
-boundary when a Sandbox is replaced.
+## Key abstractions
 
-## One Run through Daytona
-
-1. `DaytonaSessionManager.acquire()` validates the non-zero Workspace UUID,
-   takes process admission, and claims the Session's one active lease.
-2. The manager resolves or creates the named Volume, computes
-   `workspaces/<workspace_id>`, and reuses only a binding whose Snapshot,
-   labels, mount, and provider state can be verified.
-3. A missing, stopped, or unrecoverable Sandbox is started or replaced. New
-   Sandboxes are checked for exact Snapshot provenance, mount metadata, and the
-   required Volume layout before the lease is persisted.
-4. `DaytonaCodeInterpreter` gives the fresh DSPy RLM a persistent namespace for
-   that Run. Generated code, host Tools, and `SUBMIT` cross the broker boundary
-   without exposing provider credentials to the Sandbox.
-5. Preparation registers bounded Attachment, Artifact, Session Workspace,
-   Project, URL, Skill, and Workspace Memory capabilities. Native execution
-   emits transport-neutral evidence; the Turn pipeline owns commit and replay.
-6. Cleanup shuts down the broker and interpreter, releases admission, and
-   leaves durable Workspace bytes intact. A late acquisition is adopted by the
-   cleanup supervisor and quarantined before ownership is released.
-
-## Contracts at the provider boundary
-
-The Daytona package is the only SDK import boundary. `platform.py` lazily
-constructs the client and maps provider errors; all other packages consume
-protocols or composed services. Missing is recognized only for explicit
-provider not-found. Authentication, network, timeout, quota, 5xx, validation,
-mount, and interpreter failures remain typed failures rather than silently
-creating replacements. Public messages are sanitized for credentials and
-private paths.
-
-The [Sandbox and lease page](systems--daytona-runtime--sandboxes-and-leases) covers admission and
-replacement. [Interpreter and broker](systems--daytona-runtime--interpreter-and-broker) covers the
-sync/async bridge and host-tool channel. [Volumes and Workspace](systems--daytona-runtime--volumes-and-workspace)
-covers mounts, path safety, file operations, and durable Workspace state.
-[Provisioning and Snapshots](systems--daytona-runtime--provisioning-and-snapshots) covers image
-provenance, diagnostics, recovery, and cleanup.
-
-## Source and test map
-
-| Concern | Full repository-root source path | Focused evidence |
+| Type | File | One-line description |
 | --- | --- | --- |
-| Runtime resource graph and Run preparation | `src/fleet_rlm/daytona/run_environment.py` | `tests/unit/backend/test_daytona_lifecycle_benchmark.py` |
-| SDK adapters and provider states | `src/fleet_rlm/daytona/platform.py` | `tests/unit/backend/test_sandbox_lifecycle.py` |
-| Admission, bindings, and leases | `src/fleet_rlm/daytona/session_manager.py` | `tests/unit/backend/test_daytona_admission.py` |
-| Composition ownership | `src/fleet_rlm/composition/daytona.py` | `tests/contracts/backend/test_daytona_import_boundary.py` |
-| Workspace mount and byte gateway | `src/fleet_rlm/daytona/workspace_gateway.py` | `tests/unit/backend/test_workspace_volume_gateway.py` |
+| `RuntimeInventory` | `src/fleet_rlm/composition/daytona.py` | The complete route-facing runtime graph installed and detached by the FastAPI lifespan |
+| `AsyncDaytona` | `src/fleet_rlm/daytona/platform.py` | The one process-scoped SDK client; platform and volume adapters wrap it |
+| `DaytonaRuntimeResources` | `src/fleet_rlm/daytona/run_environment.py` | Provider-owned clients, admission, and session manager for one process |
+| `DaytonaSessionManager` | `src/fleet_rlm/daytona/session_manager.py` | Acquire/release Interpreter Leases, sandbox reuse, replace, idle stop |
+| `InterpreterLease` | `src/fleet_rlm/daytona/session_manager.py` | One Run's interpreter binding with caller-owned shutdown |
+| `DaytonaCodeInterpreter` | `src/fleet_rlm/daytona/interpreter.py` | DSPy-compatible `execute()` with host-tool and SUBMIT mediation |
+| `DaytonaWorkspaceGateway` | `src/fleet_rlm/daytona/workspace_gateway.py` | Ephemeral, Workspace-subpath-mounted I/O Sandboxes for Volume operations |
+| `DaytonaWorkspaceVolumeGateway` | `src/fleet_rlm/daytona/workspace_gateway.py` | Byte adapter (attachments, artifacts) over the same I/O Sandboxes |
+| `DefaultRunPreparer` | `src/fleet_rlm/daytona/run_environment.py` | Prepares each Run: environment lease, tools, memory digest, attachments |
 
-## Invariants worth preserving
+## How it works
 
-- A public Daytona mount is always scoped to one non-zero Workspace UUID.
-- A Run owns a fresh Interpreter Lease; no interpreter namespace crosses Runs.
-- The durable Volume, not the Sandbox filesystem, owns Workspace continuity.
-- Provider replacement preserves Volume identity and Workspace subpath.
-- Grouped Volume operations use one ephemeral I/O Sandbox and delete it on
-  context exit.
-- Runtime Events, public SSE chunks, and durable Turn parts remain separate.
-- Daytona failure messages never expose credentials, raw provider internals, or
-  provider paths.
+`create_app()` in `src/fleet_rlm/app.py` installs handlers and the static Skill catalog. The FastAPI lifespan then calls `install_daytona_composition()` from `src/fleet_rlm/composition/daytona.py`, which validates settings, registers the bridge service loop, builds every runtime module, reconciles stale settling Runs from a previous process, and returns a `RuntimeInventory`. Shutdown drains pending Turn cleanup, disposes resources, and unregisters the bridge loop.
+
+When a Turn arrives, the flow below shows how Daytona resources serve it. The `_DaytonaEnvironmentProvider` in `src/fleet_rlm/daytona/run_environment.py` acquires an `InterpreterLease`, mounts the Workspace Volume subpath, and hands the interpreter to the fresh RLM.
+
+```mermaid
+graph TD
+    API[POST /api/sessions/{id}/turns] --> TC[TurnCoordinator]
+    TC --> PREP[DefaultRunPreparer]
+    PREP --> SM[DaytonaSessionManager.acquire<br/>admission permit cap 8]
+    SM --> PLAT[LiveDaytonaPlatform]
+    PLAT --> SBX[Sandbox from snapshot]
+    SBX --> MOUNT[VolumeMount workspaces/&lt;id&gt;]
+    SM --> LEASE[InterpreterLease]
+    LEASE --> RLM[dspy.RLM per Turn]
+    RLM --> EXEC[interpreter.execute]
+    EXEC --> BROKER[HTTP broker in sandbox]
+    BROKER --> TOOLS[Host tools + SUBMIT]
+    RLM --> EVT[RuntimeEvents to SSE]
+    SM --> RELEASE[release + idle stop]
+```
+
+Within one Run the interpreter calls reuse one context, so Python state persists across RLM iterations. Every later Run gets a fresh context. Replacing a Sandbox remounts the Workspace Volume but drops Python globals.
+
+## Integration points
+
+- `src/fleet_rlm/composition/daytona.py` is the only composition that builds a live inventory; `src/fleet_rlm/composition/testing.py` installs the credential-free private test composition instead.
+- `TurnCoordinator` in `src/fleet_rlm/chat/turn_coordinator.py` owns stream orchestration and terminal ordering; it receives the RLM and preparation from the inventory.
+- `RunLifecycleService` in `src/fleet_rlm/chat/run_lifecycle.py` owns the atomic Turn Commit; `RunCleanupSupervisor` in `src/fleet_rlm/chat/run_cleanup.py` owns late sandbox acquisition cleanup.
+- `src/fleet_rlm/api/routes/volume.py` exposes the read-only `/api/volume/tree` path view through the workspace volume gateway.
+- `scripts/check_codebase_tree.py` and `tests/contracts/backend/test_daytona_import_boundary.py` mechanically enforce the SDK import boundary.
+
+## Entry points for modification
+
+- To change what resources a Run gets, edit `build_daytona_composition()` and `DaytonaRuntimeResources` in `src/fleet_rlm/daytona/run_environment.py`.
+- To change lease or sandbox policy, edit `src/fleet_rlm/daytona/session_manager.py`.
+- To add a new daytona module, keep it under `src/fleet_rlm/daytona/` and extend `EXPECTED_DAYTONA_MODULES` in `tests/contracts/backend/test_daytona_import_boundary.py`.
+- Run `make check-codebase-tree` and `make check` after touching the boundary or composition.
+
+## Key source files
+
+| File | What it owns |
+| --- | --- |
+| `src/fleet_rlm/composition/daytona.py` | Settings validation, inventory build, startup settling recovery, deferred orphan cleanup, install/dispose |
+| `src/fleet_rlm/daytona/platform.py` | `AsyncDaytona` client construction, `LiveDaytonaPlatform`, `LiveDaytonaVolumeClient`, state normalization |
+| `src/fleet_rlm/daytona/run_environment.py` | `DaytonaRuntimeResources`, `_DaytonaEnvironmentProvider`, `build_run_preparation` |
+| `src/fleet_rlm/daytona/session_manager.py` | `DaytonaSessionManager`, `DaytonaAdmission`, `ActiveLeaseRegistry`, `InterpreterLease` |
+| `src/fleet_rlm/daytona/interpreter.py` | `DaytonaCodeInterpreter`, backends, corrective feedback, no-progress stop |
+
+See [Sandboxes and leases](systems--daytona-runtime--sandboxes-and-leases), [Interpreter and broker](systems--daytona-runtime--interpreter-and-broker), [Volumes and workspace](systems--daytona-runtime--volumes-and-workspace), and [Provisioning and snapshots](systems--daytona-runtime--provisioning-and-snapshots) for the detail. The broader [architecture](overview--architecture) page shows where this subsystem sits in the Turn flow, and the [Turn pipeline](systems--turn-pipeline) and [RLM runtime](systems--rlm-runtime) pages cover the layers that consume it.

@@ -1,54 +1,58 @@
-# Domain primitives
+# Primitives
 Active contributors: Zachary BENSALEM
 
-## Purpose
 
-These pages describe the stable values and invariants that cross Fleet's HTTP,
-runtime, persistence, and storage boundaries. They intentionally describe
-ownership and lifecycle semantics rather than duplicating implementation
-details.
+Primitives are the foundational domain objects that appear across three or more subsystems in fleet-rlm. This lens describes the object model and invariants of each primitive and where it shows up, and links to the systems pages for implementation depth. The companion [glossary](overview--glossary) defines the shared vocabulary.
 
-## Primitive map
+## What counts as a primitive
 
-| Primitive | Meaning | Detail |
-| --- | --- | --- |
-| Session and Turn | Durable conversation, ordered history, and one user intent | [Sessions and Turns](primitives--sessions-and-turns) |
-| Run and claim | One execution attempt, ownership fencing, and settlement | [Runs and Claims](primitives--runs-and-claims) |
-| Attachment and Artifact | Input identity, private candidates, and committed output | [Artifacts and Attachments](primitives--artifacts-and-attachments) |
-| Skill and profile | Version-pinned instructions and explicit runtime policy | [Skills and Profiles](primitives--skills-and-profiles) |
+A primitive is a domain value with a stable shape, enforced invariants, and a presence that spans multiple systems. In fleet-rlm the primitives are:
 
-## Cross-cutting rules
+- **Sessions and Turns**: the conversation container and one user request executed by a fresh RLM.
+- **Runs and Claims**: the execution record behind a Turn, including idempotent identity acquisition and transition policy.
+- **Artifacts and Attachments**: durable uploaded input staged before a Run, and verified published Run output.
+- **Skills and Profiles**: bounded discovery metadata for model workflows, and named runtime policy.
+- **Runtime Events**: transport-neutral records of what happened during a Turn.
 
-- **Workspace** is the deterministic application namespace. It owns Sessions,
-  Skills, Attachments, and Artifacts; it is not a Daytona Sandbox or provider
-  Volume.
-- **Committed Turns are the replay source.** Live Runtime Events and SSE
-  frames are projections, not durable history.
-- **Runs are attempts, not conversation records.** A Run may fail, time out, or
-  be cancelled without producing a successful Committed Turn.
-- **Publication is commit-gated.** Artifact Candidates and successful results
-  become public only after validation and Turn Commit.
-- **Profiles are explicit policy.** The TOML-selected profile supplies runtime
-  and model roles; ambient selector variables do not override it.
+The primitives share a spine: a Session owns an ordered list of committed Turns, each Turn is backed by one Run, each Run claims an identity and produces an Artifact at commit, and every Turn emits Runtime Events while it runs.
 
-## Related system and feature pages
+## How the primitives interrelate
 
-- [Turn pipeline](systems--turn-pipeline)
-- [Lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit)
-- [Sessions and history](systems--sessions-history)
-- [Artifacts](systems--artifacts)
-- [Skills](systems--skills)
-- [Configuration](systems--configuration)
-- [Turn execution](features--turn-execution)
-- [Idempotency and cancellation](features--idempotency-cancellation)
+```mermaid
+graph LR
+    S[Session<br/>sessions/models.py] -->|owns ordered committed Turns| T[Turn<br/>sessions/committed_turn.py]
+    T -->|backed by one Run| R[Run + Claim<br/>chat/run_claim.py]
+    R -->|idempotent claim, transition policy| C[ClaimState<br/>running/settling/terminal]
+    R -->|publishes at Turn Commit| A[Artifact<br/>artifacts/promotion.py]
+    R -->|emits during execution| E[RuntimeEvents<br/>rlm/events.py]
+    T -->|selected input| P[Profile<br/>config/fleet.toml]
+    T -->|bounded discovery| SK[Skill Card<br/>skills/models.py]
+    E -->|projected by| SSE[SSE stream<br/>api/sse.py]
+    A -->|verified bytes| DL[GET /api/artifacts/{id}]
+```
+
+Reading left to right, a Turn request binds a Session, a Run claim, and selected Skills to a chosen Profile. The Run's RLM execution produces Runtime Events that are projected over SSE. On commit the same Run publishes Artifacts into the Session history, and only then does the committed Turn become replayable.
+
+## Pages in this lens
+
+- [Sessions and Turns](primitives--sessions-and-turns): the conversation container and the committed durable result.
+- [Runs and Claims](primitives--runs-and-claims): execution identity, liveness, and pure transition policy.
+- [Artifacts and Attachments](primitives--artifacts-and-attachments): staged input and published output.
+- [Skills and Profiles](primitives--skills-and-profiles): discovery metadata and named runtime policy.
+- [Runtime Events](primitives--runtime-events): transport-neutral delivery records and the SSE projection.
+
+## Systems links
+
+For implementation depth, see the systems pages: [Turn pipeline](systems--turn-pipeline), [Sessions and history](systems--sessions-history), [Artifacts](systems--artifacts), [Skills](systems--skills), and [Configuration](systems--configuration).
 
 ## Key source files
 
-| Source | Role |
+| File | Role |
 | --- | --- |
-| `CONTEXT.md` | Canonical product vocabulary |
-| `src/fleet_rlm/sessions/models.py` | Session, Turn input, and history values |
-| `src/fleet_rlm/chat/run_lifecycle.py` | Run settlement and Turn Commit boundary |
-| `src/fleet_rlm/artifacts/models.py` | Attachment/Artifact-facing metadata values |
-| `src/fleet_rlm/skills/models.py` | Skill selection and discovery values |
-| `src/fleet_rlm/config.py` | Explicit profile and environment policy |
+| `src/fleet_rlm/sessions/models.py` | Session, Turn input, and History domain values. |
+| `src/fleet_rlm/sessions/committed_turn.py` | The durable committed Turn aggregate. |
+| `src/fleet_rlm/sessions/assistant_parts.py` | Closed Pydantic vocabulary for durable assistant content. |
+| `src/fleet_rlm/chat/run_claim.py` | Pure Run claim transition policy. |
+| `src/fleet_rlm/artifacts/promotion.py` | Pure Artifact promotion policy. |
+| `src/fleet_rlm/rlm/events.py` | Closed Runtime Event delivery records. |
+| `src/fleet_rlm/skills/models.py` | Skill Card and selection domain types. |

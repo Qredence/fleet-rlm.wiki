@@ -1,71 +1,35 @@
 # Fleet RLM overview
+Active contributors: Zachary BENSALEM
 
-Fleet RLM is a Daytona-backed recursive language-model workbench. The Python
-backend in `src/fleet_rlm/` runs one native `dspy.RLM` per Turn, persists
-Sessions and committed history, and streams typed Runtime Events through FastAPI
-SSE. The maintained operator client is the pi-tui terminal in
-`tools/fleet-tui/`; it does not contain a model, provider credentials, or
-Sandbox runtime.
+Fleet RLM is an RLM-native backend from Qredence: a FastAPI service that runs one fresh native `dspy.RLM` (Recursive Language Model / REPL code agent) per Turn inside Daytona sandboxes, backed by workspace-scoped durable volumes and a SQLAlchemy/Alembic persistence layer. The only maintained client is a TypeScript pi-tui terminal application under `tools/fleet-tui/`; there is no web frontend.
 
-## What the repository contains
+The project is a backend-first workspace for adaptive recursive language model execution. Operators talk to the backend through the terminal client: start a Session, send a Turn, and watch the RLM reason, run Python code in a sandboxed interpreter, use host tools (files, memory, skills), and submit a final answer. Every Turn is idempotent, cancellable, and committed atomically; every artifact and workspace file is durable across sandbox replacement.
 
-| Area | Purpose |
-| --- | --- |
-| `src/fleet_rlm/` | Canonical Python package and FastAPI service |
-| `tools/fleet-tui/` | TypeScript terminal client using pi-tui |
-| `config/fleet.toml` | Required, non-secret runtime policy |
-| `migrations/` | Alembic-owned live database schema |
-| `scripts/` | Validation, live-proof, benchmark, evaluation, and release tools |
-| `tests/` | Unit, contract, end-to-end, database, live, and benchmark tests |
-| `docs/` | Maintained engineering guides and reference material |
+## Who this is for
 
-## Core flow
+- **Operators** who want to run an RLM agent loop against their own LLM credentials (BYOK) and Daytona sandboxes.
+- **Backend engineers** working on the Turn pipeline, the DSPy contract, Daytona integration, or persistence.
+- **Client engineers** maintaining the pi-tui terminal client and its SSE contract.
 
-One Turn starts at `POST /api/sessions/{session_id}/turns`. The API validates
-the deterministic local User and Workspace scope, idempotency key, Attachments,
-and Skill selections. `src/fleet_rlm/chat/turn_coordinator.py` opens or
-replays a Run, `src/fleet_rlm/chat/run_preparation.py` builds its bounded
-execution context, and `src/fleet_rlm/rlm/runner.py` invokes a fresh native
-DSPy RLM. `src/fleet_rlm/chat/run_lifecycle.py` validates the outcome and owns
-Artifact promotion and atomic Turn Commit.
+## Quick links
 
-Live progress is transport-neutral until
-`src/fleet_rlm/api/sse.py` projects it into the AI SDK UI v1 stream. The TUI
-validates the same contract before rendering reasoning, code, interpreter
-output, Tool activity, results, and Artifacts in native terminal scrollback.
-Committed Turns use a separate durable `AssistantPart` contract and can be
-projected back into the same display model without re-running the RLM.
+- [Architecture](overview--architecture): system components and the Turn data flow
+- [Getting started](overview--getting-started): install, configure, run
+- [Glossary](overview--glossary): domain vocabulary
+- [How to contribute](how-to-contribute): working in this codebase
+- [Applications](applications): backend, CLI, and terminal client
+- [Systems](systems): internal building blocks
+- [Features](features): cross-cutting capabilities
+- [API](api): HTTP/SSE contract
+- [Reference](reference): configuration, data models, dependencies
 
-## Start here
+## Key facts
 
-- [Architecture](overview--architecture) traces the application, runtime, persistence,
-  SSE, and terminal boundaries.
-- [Getting started](overview--getting-started) covers local setup and validation.
-- [Glossary](overview--glossary) defines the vocabulary used in source and docs.
-- [Turn execution](features--turn-execution) follows a request through
-  preparation, native execution, commit, and replay.
-- [HTTP API](api) groups public routes and their failure contracts.
-- [Testing](how-to-contribute--testing) explains the repository's quality
-  lanes.
-
-## Runtime vocabulary
-
-Fleet distinguishes several kinds of state:
-
-- A **Session** owns ordered committed **Turns**.
-- A **Run** is one execution attempt for a Turn. It owns claims, heartbeats,
-  cancellation, and cleanup.
-- A **Sandbox** is Daytona compute. A **Workspace** is the process-local
-  application namespace and is not a Sandbox checkout.
-- **Session Workspace** files and **Workspace Memory** are immediate durable
-  Volume state. They are not Session History.
-- An **Artifact Candidate** is private until `RunLifecycle.finish()` promotes it
-  during Turn Commit.
-
-See [Sessions and Turns](primitives--sessions-and-turns), [Runs and
-claims](primitives--runs-and-claims), and [Artifacts and
-Attachments](primitives--artifacts-and-attachments) for the domain
-contracts.
+- Backend: `src/fleet_rlm/` (173 Python files), FastAPI 0.141.1, DSPy 3.3.x pinned, daytona SDK 0.202.0
+- Client: `tools/fleet-tui/`, pi-tui 0.84.0, Node >= 22.19, pnpm
+- Policy: `config/fleet.toml` selects the runtime profile (`daytona-recursive` by default)
+- Validation: `make check` plus generated-contract sync (`make api-sync`)
+- Status: 0.7.0, Beta, MIT license
 
 ---
 

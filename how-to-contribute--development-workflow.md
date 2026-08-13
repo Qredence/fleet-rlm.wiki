@@ -1,83 +1,86 @@
 # Development workflow
+Active contributors: Zachary BENSALEM
 
-## Set up
+The branch, code, test, PR, and merge cycle for fleet-rlm, including pre-commit hooks, commit message style, and the no-amend-after-push rule. Start with the setup and run instructions in [Getting started](overview--getting-started) and the quality gate summary in [How to contribute](how-to-contribute).
 
-The backend supports Python 3.11–3.13. From
-`` run:
+## Purpose
 
-```bash
-uv sync --all-extras --dev
-uv run fleet-rlm --help
+Define a repeatable change cycle that keeps the codebase green and reviewable: branch off the right base, code against the per-directory conventions, run the right test lane, open a PR with a conventional commit, and merge without rewriting pushed history.
+
+## How it works
+
+For the current Codex Cloud delivery sequence, branch from `dev-0.7`, never from `main` or `master`. The Cloud branch guard in `.codex/cloud-preflight.zsh` refuses to run from `main`/`master` and checks that `HEAD` descends from `origin/dev-0.7`. For ordinary local development the workspace still checks out a branch; the default branch for delivery work is `dev-0.7`.
+
+1. **Branch**: create a topic branch off `dev-0.7`. Prefer small, focused branches that map to one planning note under `.scratch/<feature>/`.
+2. **Code**: follow the closest `AGENTS.md`. Use `uv run` for Python commands, not bare `python3`. Reach LLM providers through `dspy.LM`, not direct `litellm`; the `tests/unit/test_litellm_invariant.py` test forbids direct application LiteLLM use. Keep provider enum Literals wire-protocol-named (`openai_responses`, `openai_chat_completion`, `anthropic_messages`).
+3. **Test**: run the smallest lane that covers the change, then escalate when contracts move. See [Testing](how-to-contribute--testing) for the matrix.
+4. **PR**: push the branch, open a pull request against `dev-0.7`, describe what the branch adds relative to the base, and let CI run the same non-live surface that `make check` enforces locally.
+5. **Merge**: land with squash or rebase as the repo prefers, then narrow follow-up commits for any fix discovered after push.
+
+## Commit message style
+
+Commit messages follow Conventional Commits. Common prefixes from the repository history: `fix:`, `feat:`, `docs:`, `chore:`, `test:`, `refactor:`, `ci:`, `build:`, `perf:`, `style:`, plus scoped forms such as `fix(tui):`, `feat(rlm):`, `test(live):`, `refactor(server):`. Keep the subject sentence case and imperative, and scope by subsystem where it helps. Examples:
+
+```text
+fix: resolve code-quality scanner findings in rlm and benchmark script
+feat(rlm): Add bounded recursive fan-out
+test(live): forbid explore-first detours in mvp first turn
+chore(deps): bump pypdf in the uv group across 1 directory
 ```
 
-The maintained terminal client requires Node 22.19+ and pnpm:
+Two hard rules:
+
+- Never amend commits already pushed to remote. Use a narrow follow-up commit for fixes discovered after push.
+- Run `git diff --check` before committing so whitespace errors do not reach the tree.
+
+## Pre-commit
+
+Install the hooks once, then let them run automatically:
 
 ```bash
-pnpm --dir tools/fleet-tui install --frozen-lockfile
+make precommit-install      # installs pre-commit and pre-push hooks
+make precommit-run          # runs pre-commit on all files
 ```
 
-Use authorized local `.env` values only. Runtime policy comes from
-`config/fleet.toml`; only
-variable names declared by the selected profile are read.
+`.pre-commit-config.yaml` wires:
 
-## Implement narrowly
+- pre-commit-hooks v6.0.0 (large files, case and merge conflict checks, EOF and trailing whitespace fixers, YAML check)
+- ruff-check (with `--fix`) and ruff-format on `pre-commit`
+- a local `ty-check` hook running `make typecheck` on `pre-commit`
+- a local `backend-fast-tests` hook running `make test-fast` on `pre-push`
 
-Routes in `src/fleet_rlm/api/routes/` translate HTTP and retrieve composed
-services through `src/fleet_rlm/api/dependencies.py`. They do not construct
-engines, repositories, models, or Daytona clients. Daytona SDK imports stay in
-`src/fleet_rlm/daytona/`. Runtime Events remain transport-neutral and
-`src/fleet_rlm/api/sse.py` owns their public projection.
+The pre-push hook runs the fast backend lane before every push, so pushed branches carry a green fast-lane result.
 
-For backend changes, start with:
+## Full gate before commits
 
-```bash
-uv run pytest tests/unit/backend/path_to_test.py -q
-uv run ruff check path/to/changed.py
-uv run ty check src/fleet_rlm
-
-For terminal changes:
+When the user or phase completion requires it, run the complete validation before committing:
 
 ```bash
-pnpm --dir tools/fleet-tui run format:check
-pnpm --dir tools/fleet-tui run lint
-pnpm --dir tools/fleet-tui run typecheck
-pnpm --dir tools/fleet-tui run test
+make check
+make check-security
+make build-release
+make check-release
+git diff --check
 ```
 
-## Generated contracts and schema
+`make check` runs lint, format-check, typecheck, the canonical non-live test lane with Daytona branch coverage, `api-check`, `tui-check`, `check-codebase-tree`, and `check-docs`. Run `make check-docs` again whenever docs, commands, Codex config, generated contracts, or scripts change.
 
-Never hand-edit `openapi.yaml` or
-`tools/fleet-tui/src/generated/openapi.ts`. After an HTTP shape change run:
+## Entry points for modification
 
-```bash
-make api-sync
-make api-check
-```
+- Commit policy: `.pre-commit-config.yaml`, `Makefile`
+- Cloud delivery base and guard: `.codex/cloud-preflight.zsh`, `.codex/workspace-bootstrap.zsh`
+- Per-area conventions: root `AGENTS.md`, `src/fleet_rlm/AGENTS.md`, `tools/fleet-tui/AGENTS.md`, `scripts/AGENTS.md`
 
-Use `make stream-sync` and `make stream-check` for the deterministic TUI stream
-fixture. Alembic owns live schema evolution:
+## Key source files
 
-```bash
-uv run alembic upgrade head
-uv run alembic check
-```
+| File | Role |
+| --- | --- |
+| `Makefile` | quality, test, release, pre-commit, utility targets |
+| `.pre-commit-config.yaml` | pre-commit and pre-push hook definitions |
+| `.codex/cloud-preflight.zsh` | Cloud branch guard and preflight checks |
+| `.codex/workspace-bootstrap.zsh` | locked-deps bootstrap for Cloud workspaces |
+| `.circleci/config.yml` | CI workflow and job definitions |
+| `.circleci/test-suites.yml` | smart test-selection suite definitions |
+| `docs/how-to-guides/testing-strategy.md` | validation lanes by change type |
 
-`create_tables` is restricted to explicit SQLite test/local helpers.
-
-## Review and integration
-
-Before review, run `make check`, `make check-release`, and `git diff --check`
-when repository contracts move. Use focused conventional commits (`feat:`,
-`fix:`, `test:`, `docs:`, `refactor:`, or `chore:`). Do not deploy, push,
-migrate a shared database, or run credentialed tests without explicit
-authorization. Record skipped live evidence in the pull request.
-
-## Ownership checkpoints
-
-| Change | Primary owner | Checkpoint |
-| --- | --- | --- |
-| HTTP route or SSE shape | `src/fleet_rlm/api/` | Keep routes as translators; run `make api-sync` and `make api-check`. |
-| Daytona integration | `src/fleet_rlm/daytona/` | Keep SDK imports in `daytona/`; use deterministic tests unless live evidence is authorized. |
-| Turn lifecycle | `src/fleet_rlm/chat/` and `sessions/` | Preserve `RunLifecycle.finish()` commit/publication ownership and `TurnCoordinator` settlement/cleanup. |
-| Schema | `alembic/` and `migrations/` | Use Alembic; do not add startup `create_all`. |
-| Terminal UI | `tools/fleet-tui/` | Run pnpm format, lint, typecheck, and test lanes. |
+See [Patterns and conventions](how-to-contribute--patterns-and-conventions) for commit and validation workflow details, and [Tooling](how-to-contribute--tooling) for the underlying commands.

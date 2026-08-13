@@ -1,146 +1,143 @@
-# Fleet TUI rendering and state projection
+# Rendering
 Active contributors: Zachary BENSALEM
 
-Fleet TUI keeps the data model independent from pi-tui widgets. SSE chunks
-and committed Turn parts both become store events, the reducer produces one
-state shape, and renderers turn that state into native terminal scrollback.
-This is the client-side counterpart to the backend's separation between live
-Runtime Events, public SSE chunks, and durable Turn parts.
 
-See [Fleet TUI](applications--fleet-tui), [native streaming](features--native-streaming),
-and [sessions and history](systems--sessions-history).
+How the TUI draws the operator timeline: the pi-tui main-screen lifecycle, the alternate-screen layout, message rendering, syntax highlighting, themes, keybindings, and the working icon.
 
-## Store and reducer
+## Purpose
 
-`tools/fleet-tui/src/tui/store.ts`
-defines the renderer-neutral `ConversationStore`. Its state contains:
+The TUI renders one chronological white-and-gray execution timeline in an alternate-screen viewport. Every message kind (text, reasoning, code, output, tool, result, skill, attachment, artifact, usage, warning, error) has a distinct renderer, and all of them go through one theme engine that adapts contrast to the actual terminal background. The transcript is a follow-end scroll view: new output re-follows the end, and the operator scrolls with PgUp/PgDn/Home/End or the mouse wheel.
 
-- the active Session identity, title, status, and resumed/new marker;
-- ordered `Message` values;
-- Run phase, delivery (`live` or `replay`), outcome, timing, checkpoint,
-  trace ID, Tool count, and step counters;
-- pending exact Skill selections for the next Turn.
+## Directory layout
 
-State changes go through `store.dispatch()`. `reduce()` is pure, and listeners
-are notified only when the resulting state object changes. There is no direct
-widget mutation or second mutable transcript model.
+```text
+tools/fleet-tui/src/tui/
+├── application.ts        # pi-tui main-screen lifecycle + input handling
+├── screen.ts             # alternate-screen layout (VStack regions)
+├── transcript.ts         # transcript rendering with message cache
+├── message-renderer.ts   # per-kind message renderers
+├── terminal-text.ts      # terminal-safe text sanitization
+├── syntax-highlight.ts   # highlight.js subset + scope mapping
+├── theme.ts              # theme engine, adaptive surfaces, ANSI factories
+├── themes/palette.ts     # tokens, builtin palettes, custom JSON themes
+├── keybindings.ts        # fleet binding names + default keys
+├── keybinding-hints.ts   # dim key-hint formatting
+├── working-icon.ts       # ◇ ◈ ◆ ◈ pulse frames
+├── format.ts             # duration/bytes/tokens/short-id formatters
+└── tests/                # message-renderer, theme, transcript, viewport tests
+```
 
-The Run phases are `idle`, `submitting`, `running`, `cancelling`,
-`completed`, and `error`. Terminal transitions settle streaming assistant
-text, code, and interpreter-output messages so a partial card does not remain
-marked live after a finish, cancellation, or interruption. `message/upsert`
-replaces by message ID, increments Tool counts only for new Tool messages, and
-inserts reasoning before same-step code/output when reconciliation evidence
-arrives out of display order.
+## Key abstractions
 
-Session hydration reduces a supplied event list over a fresh state, then
-resets the transient Run state. This makes `/resume` and startup replay atomic:
-committed history replaces the local view without pretending the historical
-Run is still active. Pending Skill selections are restored separately when
-switching Sessions.
+| Type | File | Description |
+| --- | --- | --- |
+| Application lifecycle | `tools/fleet-tui/src/tui/application.ts` | `createFleetTui` start/stop, keybindings, theme init, draft restore. |
+| Layout | `tools/fleet-tui/src/tui/screen.ts` | `FleetScreen` VStack and its pinned regions. |
+| Transcript | `tools/fleet-tui/src/tui/transcript.ts` | `TranscriptComponent` with an identity-keyed render cache. |
+| Message rendering | `tools/fleet-tui/src/tui/message-renderer.ts` | `renderMessage` per kind, Markdown cache, cards/panels/surfaces. |
+| Text safety | `tools/fleet-tui/src/tui/terminal-text.ts` | `terminalSafeText`/`terminalSafeLine`. |
+| Syntax highlighting | `tools/fleet-tui/src/tui/syntax-highlight.ts` | highlight.js subset mapped to theme tokens. |
+| Theme engine | `tools/fleet-tui/src/tui/theme.ts` | `FleetTheme` ANSI factory, adaptive surface blending, selection contrast. |
+| Palettes | `tools/fleet-tui/src/tui/themes/palette.ts` | Token vocabulary, dark/light builtins, custom JSON themes + watcher. |
+| Keybindings | `tools/fleet-tui/src/tui/keybindings.ts` | Fleet binding declarations. |
+| Hints | `tools/fleet-tui/src/tui/keybinding-hints.ts` | `keyHint`/`keyText` formatting. |
+| Working icon | `tools/fleet-tui/src/tui/working-icon.ts` | `◇ ◈ ◆ ◈` still-working pulse frames. |
 
-## Live projection
+## Main-screen lifecycle
 
-`tools/fleet-tui/src/tui/projection.ts`
-contains `LiveTurnProjector`, which is stateful for one stream. It maps:
+`tools/fleet-tui/src/tui/application.ts` is the pi-tui main screen. `createFleetTui` constructs the terminal, the `TuiAltScreen`, the `RunController`, the `Editor` with autocomplete, and the `ConversationStore`; it hydrates the store with the initial durable events and wires the `FleetScreen` as the layout root. `start()` subscribes to store changes, installs the input listener, queries the terminal color scheme and background color, and focuses the editor. `stop()` cancels a busy Run, flushes the draft, stops the theme watcher, disposes the screen, and drains terminal input.
 
-| UI chunk | Store result |
+The input listener maps the fleet keybindings: Esc interrupts a busy Run, Ctrl+C clears the editor (pressed twice while empty it exits), Ctrl+D exits from an empty editor, Ctrl+Z suspends the process, and Ctrl+O toggles the latest foldable card. Submit routes through `parseInput` and then either a command handler or `submitText`, which hands the prompt to `RunController`.
+
+## Alternate-screen layout
+
+`tools/fleet-tui/src/tui/screen.ts` builds the viewport as a `VStack` with four pinned regions:
+
+- The transcript `ScrollView` (`follow: "end"`, primary, auto scrollbar) grows into every free row.
+- The activity strip shows a bordered loader with a pulsing frame, names the current action (preparing, tool, RLM step, replay, cancellation), and lists secondary metrics (steps, tool count, short trace id, Esc cancel).
+- The editor sits below the strip.
+- The footer reports committed input/output tokens, execution metrics, outcome, and delivery mode, memoized on the messages array reference so keystrokes and loader ticks cost O(1).
+
+The transcript viewport is app-owned: the mouse wheel scrolls it and drag selects text for copy. `tools/fleet-tui/src/tui/transcript.ts` renders the message list with a per-message cache keyed on object identity plus width, so frames that touch no message return the previous render unchanged.
+
+## Message rendering
+
+`tools/fleet-tui/src/tui/message-renderer.ts` renders every message kind. Narrative text (user, assistant, system) is rendered as pi-tui Markdown with a `MessageRenderCache` that reuses the parsed component across frames. Reasoning, code, output, result, skill, attachment, artifact, usage, warning, and error each have a dedicated renderer. Tool cards share one panel surface with input/output previews bounded to 4,000 characters; multi-line tool errors collapse to their last meaningful line by default. Code and output cards cap at 200 wrapped lines with a skip marker. Streaming text appends a dimmed cursor block. Structured results render as label/value rows with a prominent scalar.
+
+`tools/fleet-tui/src/tui/terminal-text.ts` sanitizes every untrusted string before it reaches the terminal: `terminalSafeText` strips terminal control sequences and non-printing characters, and `terminalSafeLine` collapses whitespace for single-line metadata.
+
+## Syntax highlighting
+
+`tools/fleet-tui/src/tui/syntax-highlight.ts` runs highlight.js 10.7.3 with a core subset of languages (python, bash, css, go, javascript, json, markdown, rust, sql, typescript, xml, yaml). It maps highlight scopes to theme tokens (`syntaxComment`, `syntaxKeyword`, `syntaxFunction`, and so on), wraps each line in the theme's ANSI colors, and falls back to the code-block token when a language is unknown or highlighting throws.
+
+## Themes
+
+`tools/fleet-tui/src/tui/theme.ts` is the theme engine. `FleetTheme` produces ANSI truecolor or 256-color sequences from a `Palette`. Adaptive contrast is the distinctive part: `surfaceBackgroundColor` blends a surface token away from the terminal's reported background (from the OSC 11 query) until the luminance delta passes a threshold, so user-message and panel surfaces stay visible on dark and light terminals alike. `selectionBackgroundColor` does the same for selection with a higher contrast floor. `initTheme` resolves `FLEET_TUI_THEME` first, then the persisted selection; `setTheme` applies and persists a theme; `onThemeChange` re-renders the screen.
+
+`tools/fleet-tui/src/tui/themes/palette.ts` defines the token vocabulary (46 color and background tokens), the builtin `dark` and `light` palettes, and custom JSON themes from `$FLEET_TUI_STATE_DIR/themes/*.json` with optional `vars` references. A malformed custom theme is ignored, and a file watcher hot-reloads the active custom theme. The selection persists to `$FLEET_TUI_STATE_DIR/theme`.
+
+## Keybindings
+
+`tools/fleet-tui/src/tui/keybindings.ts` declares the fleet bindings on top of pi-tui's `KeybindingsManager`:
+
+- `fleet.interrupt`: Escape, cancel the active Run
+- `fleet.clearOrExit`: Ctrl+C, clear the editor; twice while empty exits
+- `fleet.exit`: Ctrl+D, exit when the editor is empty
+- `fleet.suspend`: Ctrl+Z, suspend the process
+- `fleet.toggleFold`: Ctrl+O, toggle the latest tool/code/output card
+
+`tools/fleet-tui/src/tui/keybinding-hints.ts` formats dim key hints (Esc/↑↓/PgUp) for footers and fold hints.
+
+## Working icon
+
+`tools/fleet-tui/src/tui/working-icon.ts` exports the `◇ ◈ ◆ ◈` pulse frames at 250 ms; the activity strip and running markers use them to show progress without redrawing text.
+
+## Render pipeline
+
+```mermaid
+graph TD
+    STORE[ConversationStore state] --> SCREEN[FleetScreen VStack]
+    SCREEN --> TX[TranscriptComponent]
+    TX --> RENDER[renderMessage per kind]
+    RENDER --> MD[pi-tui Markdown + MessageRenderCache]
+    RENDER --> HL[highlightCode syntax-highlight.ts]
+    RENDER --> SAFE[terminalSafeText / terminalSafeLine]
+    MD --> THEME[FleetTheme ANSI factory]
+    HL --> THEME
+    SAFE --> THEME
+    THEME --> PAL[palette.ts dark/light + custom JSON]
+    STORE --> ACTIVITY[ActivityComponent pulse + loader]
+    STORE --> FOOTER[FooterComponent memoized metrics]
+    ACTIVITY --> ICON[working-icon.ts frames]
+```
+
+## Integration points
+
+- Store: `tools/fleet-tui/src/tui/store.ts` is the renderer-neutral source of truth; `FleetScreen` subscribes to it.
+- API: theme selection persists to `$FLEET_TUI_STATE_DIR/theme`; `FLEET_TUI_THEME` overrides it at startup.
+- Backend: rendered tool names and statuses come from the SSE projection (`src/fleet_rlm/api/sse.py`); usage and trace data come from `messageMetadata` and `data-usage`.
+
+## Entry points for modification
+
+- Change the viewport layout or pinned regions in `tools/fleet-tui/src/tui/screen.ts`.
+- Add a message kind renderer in `tools/fleet-tui/src/tui/message-renderer.ts` (and its message type in `tools/fleet-tui/src/tui/store.ts`).
+- Add a theme token in `tools/fleet-tui/src/tui/themes/palette.ts` and its value in both builtin palettes.
+- Change adaptive blending thresholds in `tools/fleet-tui/src/tui/theme.ts`.
+- Change the language set or scope mapping in `tools/fleet-tui/src/tui/syntax-highlight.ts`.
+
+## Key source files
+
+| File | Role |
 | --- | --- |
-| `start` | Run ID, live/replay delivery, and optional trace |
-| `start-step` / `finish-step` | Started/completed step counters |
-| `data-status` | Activity phase and detail |
-| reasoning start/delta/end | One accumulated reasoning message per stream |
-| text start/delta/end | Streaming assistant text, later converted to Result narrative when needed |
-| Tool input/output/error | One Tool card with running/success/error status |
-| `data-rlm-code` / `data-rlm-output` | Stable per-step code/output cards with delta accumulation |
-| Skill, Attachment, warning, Artifact, usage | Typed evidence messages |
-| `data-structured-result` | Structured Result with schema identity and optional narrative |
-| `finish` / `abort` | Completed, failed, or cancelled Run state |
-| `error` | Error message plus error state on a later finish |
+| `tools/fleet-tui/src/tui/application.ts` | Main-screen lifecycle and input handling. |
+| `tools/fleet-tui/src/tui/screen.ts` | Alternate-screen layout. |
+| `tools/fleet-tui/src/tui/transcript.ts` | Transcript rendering with caching. |
+| `tools/fleet-tui/src/tui/message-renderer.ts` | Per-kind message rendering. |
+| `tools/fleet-tui/src/tui/terminal-text.ts` | Terminal-safe text sanitization. |
+| `tools/fleet-tui/src/tui/syntax-highlight.ts` | highlight.js subset. |
+| `tools/fleet-tui/src/tui/theme.ts` | Theme engine and adaptive contrast. |
+| `tools/fleet-tui/src/tui/themes/palette.ts` | Palettes and custom theme loading. |
+| `tools/fleet-tui/src/tui/keybindings.ts` | Fleet keybindings. |
+| `tools/fleet-tui/src/tui/working-icon.ts` | Pulse frames. |
 
-The projector canonicalizes reasoning IDs when the backend emits a
-`:canonical` reconciliation occurrence, tracks repeated evidence IDs without
-collapsing distinct occurrences, and gives stream code/output stable IDs.
-Structured Results replace scalar-only narrative duplication: if assistant
-text merely repeats a single scalar result, the duplicate narrative is
-omitted; otherwise the narrative is retained.
-
-## Durable replay projection
-
-`projectDurableTurns()` converts generated API `FleetTurn` parts into the
-same `Message` union. It tracks the current RLM step from `data-step`, maps
-durable text, reasoning, dynamic Tools, code/output, Skills, Attachments,
-warnings, Artifacts, usage, and structured Results, and never re-runs the
-model.
-
-Durable replay also surfaces a persisted MLflow trace ID as a warning-style
-trace marker. Usage messages receive an execution summary derived from the
-projected evidence. A committed Turn is therefore rendered with the same
-cards as a live Turn while preserving the `replay` delivery state.
-
-## Timeline components
-
-`FleetScreen` is a pi-tui `Container` with four children:
-
-1. `TranscriptComponent`, which renders the Session header, pending Skills,
-   and ordered messages;
-2. an activity loader;
-3. the pi-tui editor;
-4. a footer with controls and observed usage.
-
-The activity component starts the loader only while the Run is busy. Its
-action text prioritizes a running Tool, status detail, replay, active RLM
-step, and generic RLM execution. The footer reports observed committed
-input/output tokens, iteration/sub-LM/host/error metrics, duration, outcome,
-and replay. Missing telemetry remains `—`.
-
-`TranscriptComponent` retains all messages and renders them in order. It
-uses two caches: a message cache keyed by message object identity and width,
-and a Markdown component cache keyed by message identity. Streaming dispatches
-create new message objects, so only changed content invalidates; unchanged
-cards are reused. Removed messages are evicted from both caches.
-
-## Native terminal presentation
-
-`message-renderer.ts` renders:
-
-- user and assistant/system text through pi-tui Markdown, including lists,
-  links, quotes, fenced code, and tables;
-- reasoning as an italic muted card;
-- RLM code as syntax-highlighted Python and interpreter output as a code card;
-- Tool input/output as redacted JSON with status-specific surfaces;
-- structured Results as prominent scalars, labeled rows, and optional
-  narrative;
-- Skill, Attachment, Artifact, usage, warning, and error lines.
-
-The theme supports dark/light terminal schemes and truecolor/256-color
-capabilities. `terminalSafeText` removes terminal control sequences and
-control-format characters while preserving Markdown newlines/tabs.
-Single-line metadata goes through `terminalSafeLine`. Structured and Tool
-values are redacted by sensitive-key patterns before JSON display.
-
-The client deliberately uses native terminal scrollback rather than a
-transcript viewport. It does not capture the mouse, clip old evidence, or
-collapse cards. Partial text, code, and output retain stable streaming cards
-until the reducer settles them.
-
-## Source and test map
-
-| Concern | Full repository-root path |
-| --- | --- |
-| Store state, events, reducer, hydration | `tools/fleet-tui/src/tui/store.ts` |
-| Live and durable projection | `tools/fleet-tui/src/tui/projection.ts` |
-| Screen, activity loader, footer | `tools/fleet-tui/src/tui/screen.ts` |
-| Transcript ordering and render cache | `tools/fleet-tui/src/tui/transcript.ts` |
-| Message cards and Markdown | `tools/fleet-tui/src/tui/message-renderer.ts` |
-| Themes and terminal capabilities | `tools/fleet-tui/src/tui/theme.ts` |
-| Formatting, redaction, and terminal safety | `tools/fleet-tui/src/tui/format.ts`, `tools/fleet-tui/src/tui/terminal-text.ts` |
-| Execution and usage summaries | `tools/fleet-tui/src/tui/execution-summary.ts`, `tools/fleet-tui/src/tui/usage-summary.ts` |
-| Store/projection/render tests | `tools/fleet-tui/src/tui/tests/store.test.ts`, `tools/fleet-tui/src/tui/tests/projection.test.ts`, `tools/fleet-tui/src/tui/tests/transcript.test.ts`, `tools/fleet-tui/src/tui/tests/message-renderer.test.ts` |
-
-## Related pages
-
-- [SSE pipeline](applications--fleet-tui--sse-pipeline)
-- [Commands and operator controls](applications--fleet-tui--commands)
-- [Runtime Events and Tools](systems--rlm-runtime--events-and-tools)
-- [Artifacts](systems--artifacts)
+See the [fleet-tui index](applications--fleet-tui) for the full client and its entry points, and [Patterns and conventions](how-to-contribute--patterns-and-conventions) for the TypeScript style rules.

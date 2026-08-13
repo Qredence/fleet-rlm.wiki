@@ -1,120 +1,88 @@
-# Attachments and Artifacts storage
+# Artifacts
 Active contributors: Zachary BENSALEM
 
-Fleet has two complementary file lifecycles. An **Attachment** is immutable
-user input that can be selected for a Turn. An **Artifact Candidate** is
-generated output staged by one Run. An **Artifact** exists only after
-`RunLifecycle.finish()` validates the candidate and the successful Turn commit
-publishes its metadata.
 
-## Volume layout
+## Purpose
 
-The Workspace Volume is addressed through validated logical paths, not host
-paths:
+This page covers durable generated output in `src/fleet_rlm/artifacts/`: the lifecycle from private Artifact Candidate to committed Artifact, integrity-checked content reads, and the durability and orphan semantics of the blob store. An Artifact Candidate is private Run output. It becomes a public Artifact only when a successful Turn Commit promotes it, because Turn Commit is the single publication boundary. There is no public Artifact creation endpoint.
 
-```text
-<volume>/
-├── attachments/<attachment-id>/{blob,meta.json}
-├── artifacts/<artifact-id>/{blob,meta.json}
-└── sessions/<session-id>/runs/<run-id>/
-    ├── attachments/<attachment-id>/<filename>
-    ├── artifacts/<candidate-id>.<ext>
-    └── result.json
+## Directory layout
+
+```
+src/fleet_rlm/artifacts/
+├── __init__.py
+├── errors.py                 # ArtifactError, ArtifactNotFoundError, ArtifactValidationError
+├── local_catalog.py          # LocalArtifactCatalog + reader/blob adapters
+├── models.py                 # ArtifactCandidate, ArtifactRef, ArtifactAccess, ArtifactContent
+├── promotion.py              # ArtifactPromotion policy, PromotedArtifact, RunArtifactSink
+├── reader.py                 # ArtifactReader + catalog/blob gateway protocols
+├── safety.py                 # kind/title/size/content validation
+└── workspace_storage.py      # WorkspaceArtifactBlobGateway over mounted Volume
 ```
 
-`result.json` is an optional private result snapshot and is not an Artifact,
-API resource, or replay source. The public API returns opaque IDs, metadata,
-checksums, and content; it does not disclose these logical or host storage
-references.
+The HTTP surface is `src/fleet_rlm/api/routes/artifacts.py` (metadata and content download only).
 
-## Attachment lifecycle
+## Key abstractions
 
-1. `POST /api/attachments` streams an upload in bounded chunks.
-2. The filename is sanitized, the byte limit is enforced, and SHA-256 is
-   computed over the complete bytes.
-3. The blob is written before catalog metadata. If metadata creation fails,
-   the blob is removed best-effort.
-4. `GET /api/attachments/{id}` returns metadata only, authorized against the
-   local User and Workspace.
-5. Turn preparation reauthorizes the selected IDs as one batch, reads each
-   blob, verifies byte count and checksum, and stages a private copy under the
-   Run.
-6. `read_attachment` rechecks the staged opaque ID on every Tool call. Text is
-   returned as UTF-8; binary data is returned as base64. Public evidence keeps
-   only Attachment ID, filename, size, content type, and encoding.
+| Type | File | Description |
+| --- | --- | --- |
+| `ArtifactCandidate` | `src/fleet_rlm/artifacts/models.py` | Private Run output: id, ownership, kind, title, media type, size, checksum, staging and durable paths. |
+| `ArtifactRef` | `src/fleet_rlm/artifacts/models.py` | Safe metadata returned to API clients and Turn context; never exposes host paths. |
+| `ArtifactPromotion` | `src/fleet_rlm/artifacts/promotion.py` | Pure policy validating one complete candidate batch before durable byte writes. |
+| `PromotedArtifact` | `src/fleet_rlm/artifacts/promotion.py` | Private publication metadata passed into the atomic state transaction. |
+| `RunArtifactSink` | `src/fleet_rlm/artifacts/promotion.py` | Private bounded byte access scoped to one acquired Run environment. |
+| `LocalArtifactCatalog` | `src/fleet_rlm/artifacts/local_catalog.py` | Atomic local blob store; writes blob plus `.meta.json` under a session write guard. |
+| `LocalArtifactReaderCatalog` | `src/fleet_rlm/artifacts/local_catalog.py` | Async `ArtifactCatalog` adapter over the local catalog. |
+| `LocalArtifactBlobGateway` | `src/fleet_rlm/artifacts/local_catalog.py` | Resolves opaque local storage references without exposing host paths. |
+| `ArtifactReader` | `src/fleet_rlm/artifacts/reader.py` | Authorized, integrity-checked reads of committed metadata and content. |
+| `WorkspaceArtifactBlobGateway` | `src/fleet_rlm/artifacts/workspace_storage.py` | Reads artifact bytes from mounted Workspace Volume storage. |
+| `ArtifactContent` | `src/fleet_rlm/artifacts/models.py` | Metadata plus verified bytes for a committed artifact. |
 
-Selection preserves request order. Duplicate IDs and missing or cross-scope
-IDs fail closed. If staging one of several Attachments fails, already-staged
-Run copies are rolled back.
+## How it works
 
-## Artifact Candidate lifecycle
-
-`create_artifact(kind, content, title)` accepts only text, markdown, or JSON.
-It encodes and validates the body, sanitizes the title, writes the bytes under
-the Run's private artifact staging directory, and returns a candidate ID,
-kind, title, size, and checksum. `publish_workspace_artifact(path, kind, ...)`
-performs the same staging step from an existing Session Workspace text file;
-an optional expected SHA-256 guards against publishing a changed file.
-
-Candidates carry ownership (`user_id`, `workspace_id`, `session_id`, `run_id`),
-kind, media type, byte size, checksum, staging path, and durable path.
-`ArtifactPromotion.validate()` checks the complete batch before publication:
-
-- all ownership fields match the claimed Run;
-- candidate IDs, staging paths, and durable paths are unique;
-- staging and durable locations differ and contain no traversal, backslash, or
-  NUL;
-- size is between one byte and the configured artifact limit; and
-- checksums are exactly 64 hexadecimal characters.
-
-After validation, `RunLifecycle.finish()` reads staged bytes, verifies both
-size and SHA-256, writes durable artifact blobs, builds the committed result,
-and atomically commits Turn state plus Artifact metadata. A failure at any
-pre-commit stage removes published bytes, staging bytes, and any snapshot
-bytes best-effort, then records a closed commit failure. Staging cleanup may be
-delegated to the cleanup supervisor after a successful commit.
+A Run stages bytes as private Artifact Candidates. `RunLifecycle.finish()` in `src/fleet_rlm/chat/run_lifecycle.py` owns promotion: it validates the candidate batch through `ArtifactPromotion`, verifies the bytes reach UUID-unique durable paths, and then passes `PromotedArtifact` values into the atomic Turn commit. The commit writes the artifact metadata row and the committed `ArtifactPart` together, so publication and history advance in one transaction.
 
 ```mermaid
-flowchart LR
-    T[Run Tool] --> S[private staging path]
-    S --> V{ownership, size, path, checksum}
-    V -- reject --> R[rollback]
-    V -- accept --> P[durable artifact blob]
-    P --> C[Turn Commit + ArtifactRow]
-    C --> D[metadata/content download]
+flowchart TD
+    RUN[Run output bytes] --> CAND[ArtifactCandidate<br/>models.py]
+    CAND --> PROM[ArtifactPromotion.validate<br/>promotion.py]
+    PROM --> CAT[LocalArtifactCatalog.create<br/>local_catalog.py]
+    CAT --> VERIFY[bytes at UUID-unique durable path]
+    VERIFY --> COMMIT[Atomic Turn Commit<br/>RunLifecycle.finish]
+    COMMIT --> PUB[public committed Artifact]
+    PUB --> META[GET metadata<br/>routes/artifacts.py]
+    PUB --> READ[ArtifactReader.content<br/>reader.py]
+    READ --> CHECK[verify byte_size + sha256]
+    CHECK --> OUT[download bytes]
 ```
 
-## Reading committed Artifacts
+The catalog stores content as a `.bin` blob and a `.meta.json` record, both under UUID-unique paths, written through a temporary-file plus `os.replace` sequence so the blob is never observed half-written. When a Volume filesystem is configured, the same bytes are also mirrored to Workspace Volume Scope (`artifacts/{id}/blob` and `artifacts/{id}/meta.json`) and the run-scoped logical sandbox path. The record holds private fields (`storage_key`, `sandbox_path`, `volume_blob_path`) that never leave the module.
 
-`ArtifactReader` first authorizes the opaque Artifact ID through the catalog,
-then reads the private blob and verifies byte size and checksum again. Missing
-or corrupt bytes are intentionally mapped to `artifact_not_found`; storage
-failures use the closed unavailable category.
+Reads are integrity-checked. `ArtifactReader.content()` reauthorizes the requester against the stored `user_id`/`workspace_id`, reads the blob, then rejects the result if the byte length or SHA-256 checksum does not match the committed metadata. A mismatch surfaces as `ArtifactNotFoundError`, so a client can never fetch corrupted bytes as a successful download. `src/fleet_rlm/api/routes/artifacts.py` serves metadata at `GET /api/artifacts/{id}` and content at `GET /api/artifacts/{id}/content`, the latter setting `ETag` to the quoted checksum and `X-Content-Type-Options: nosniff`.
 
-| Endpoint | Result |
+Durability and orphans follow from the two-phase design. Metadata commits with the Turn, so a failed metadata commit can leave GC-eligible orphan bytes but never a public row: an artifact row only exists after a committed Turn, and only a committed Turn references its durable paths. Because there is no public create route, all artifacts originate from candidate promotion owned by the lifecycle.
+
+## Integration points
+
+- **Run lifecycle**: `RunLifecycle.finish()` calls `ArtifactPromotion.validate` and owns the atomic commit; see [Turn pipeline](turn-pipeline/index.md).
+- **Turn content**: a committed `ArtifactPart` (in `src/fleet_rlm/sessions/assistant_parts.py`) records `artifact_id`, kind, title, media type, size, and checksum inside the committed Turn.
+- **Volume layout**: durable paths come from `VolumePaths` in `src/fleet_rlm/files/volume_paths.py`; see [Files and workspace](systems--files-workspace).
+- **Attachments**: Attachments are the upload-time counterpart; see [Attachments feature](features--attachments).
+
+## Entry points for modification
+
+- Change candidate validation or size policy in `src/fleet_rlm/artifacts/promotion.py` and `src/fleet_rlm/artifacts/safety.py`.
+- Change blob/catalog storage in `src/fleet_rlm/artifacts/local_catalog.py` and `src/fleet_rlm/artifacts/workspace_storage.py`.
+- Change read integrity or error mapping in `src/fleet_rlm/artifacts/reader.py` and `src/fleet_rlm/api/routes/artifacts.py`.
+
+## Key source files
+
+| File | Role |
 | --- | --- |
-| `GET /api/artifacts/{id}` | Metadata: Session, Run, kind, title, media type, size, checksum |
-| `GET /api/artifacts/{id}/content` | Verified bytes with content type, length, ETag, attachment filename, and `nosniff` |
-
-The ETag is the quoted SHA-256 checksum. Download filenames are derived from a
-sanitized title and the kind extension (`.txt`, `.md`, or `.json`). There is
-deliberately no public Artifact-create route: publication is a Run-owned
-commit operation.
-
-## Source map
-
-| Responsibility | Source |
-| --- | --- |
-| Attachment domain values and staging ports | `src/fleet_rlm/files/models.py` |
-| Attachment upload, authorization, integrity, and staging | `src/fleet_rlm/files/lifecycle.py` |
-| Attachment and Artifact logical paths | `src/fleet_rlm/files/volume_paths.py` |
-| Attachment/Artifact Tools | `src/fleet_rlm/files/tools.py` |
-| Candidate policy | `src/fleet_rlm/artifacts/promotion.py` |
-| Artifact metadata values and reader | `src/fleet_rlm/artifacts/models.py` and `src/fleet_rlm/artifacts/reader.py` |
-| Commit ownership | `src/fleet_rlm/chat/run_lifecycle.py` |
-| HTTP routes | `src/fleet_rlm/api/routes/attachments.py` and `src/fleet_rlm/api/routes/artifacts.py` |
-| Lifecycle and integrity tests | `tests/unit/backend/test_attachment_lifecycle.py` and `tests/unit/backend/test_artifact_reader_and_promotion.py` |
-
-See [Attachment workflows](features--attachments), [Artifact
-publication](features--artifacts-publication), and [Turn
-pipeline](turn-pipeline/index.md).
+| `src/fleet_rlm/artifacts/models.py` | Candidate, ref, access, and content domain types. |
+| `src/fleet_rlm/artifacts/promotion.py` | Candidate validation policy and promotion metadata. |
+| `src/fleet_rlm/artifacts/local_catalog.py` | Atomic local blob store and reader/blob adapters. |
+| `src/fleet_rlm/artifacts/reader.py` | Authorized, integrity-checked artifact reads. |
+| `src/fleet_rlm/artifacts/safety.py` | Kind, title, size, and content validation. |
+| `src/fleet_rlm/artifacts/workspace_storage.py` | Volume-backed artifact blob reads. |
+| `src/fleet_rlm/api/routes/artifacts.py` | Metadata and content download routes. |
