@@ -1,54 +1,47 @@
-# How to monitor
-Active contributors: Zachary BENSALEM
+# Monitoring
 
+Fleet RLM has no dashboards, SLOs, or alerting beyond CI. What exists is process logging, fail-soft MLflow tracing, policy-gated PostHog analytics, benchmark report scripts, and a disposable diagnostics probe. This page is the operator guide to each of them. For the implementation internals see [Observability](systems--observability) and [MLflow tracing](features--mlflow-tracing).
 
-Monitoring fleet-rlm today means two things: reading the supervised backend logs under `.fleet_rlm/logs/`, and reading fail-soft Databricks-backed MLflow traces. There is no metrics or alerting infrastructure beyond CI. No dashboards, no SLOs, no pager. This page is the operator guide to what exists and how to use it, and it is honest about what does not exist.
+## Logging
 
-## Purpose
+The backend logs to host stdout/stderr using Python's standard `logging` at the level set in `[defaults.logging]` of `config/fleet.toml` (committed default `INFO`). Logged events cover lifecycle edges rather than Turn content: startup and composition outcomes, lifespan install/rollback, profile resolution failures, MLflow tracing setup results (including the "MLflow tracing is unavailable; continuing without traces" warnings), PostHog init, supervisor readiness checks, and sanitized failure classifications from `src/fleet_rlm/observability/failure_diagnostics.py`. Model-generated code and interpreter output are not echoed into host logs; product evidence flows through RuntimeEvents on the SSE stream instead.
 
-A running backend writes process logs through the supervised `fleet cli`, and live Turns may write sanitized MLflow traces. Both are engineering observability: tracing is policy-controlled and must never change a Turn outcome. The goal is to let an operator answer three questions: is the process up, did a specific Turn succeed or fail, and can a returned `traceId` be correlated back to a trace in the tracking backend.
+When you run `fleet cli`, the supervisor in `src/fleet_rlm/cli/supervisor.py` writes the backend's stdout/stderr to `.fleet_rlm/logs/backend-<timestamp>.log` and points `.fleet_rlm/logs/latest.log` at it (replaced as a symlink each launch). Read `tail -f .fleet_rlm/logs/latest.log` for the current run. When the selected profile uses the local tracking server, the supervisor also launches `mlflow server` against `http://127.0.0.1:5001` and logs it to `.fleet_rlm/logs/mlflow-<timestamp>.log` with an `mlflow-latest.log` symlink. `fleet web` and `fleet-rlm serve-api` are backend-only and log directly to the console.
 
-## How it works
+## Tracing
 
-```mermaid
-flowchart TD
-    SUP[supervised fleet cli] --> APP[uvicorn fleet_rlm.main:app]
-    SUP --> MLF[mlflow server --host 127.0.0.1]
-    APP --> APP_LOG[.fleet_rlm/logs/latest.log]
-    MLF --> MLF_LOG[.fleet_rlm/logs/mlflow-latest.log]
-    APP --> POLICY[selected TOML profile mlflow]
-    POLICY -->|interactive| LOCAL[tracking_uri http://127.0.0.1:5001]
-    POLICY -->|managed| DBRX[tracking_uri databricks]
-    POLICY --> TURN[turn_trace fleet_turn root span per live Turn]
-    TURN --> TRACEID[traceId on SSE messageMetadata / TUI status]
-    TRACEID --> VAL[scripts/validate_mlflow_tracing.py]
-```
+MLflow tracing is engineering observability only, configured fail-soft by the selected TOML profile in `config/fleet.toml` through `src/fleet_rlm/observability/tracing.py`. `mlflow.tracing_enabled` gates everything; if the tracking backend is unreachable or required settings are missing, the backend logs a warning and continues without traces. Tracing must never change a Turn outcome.
 
-The supervisor starts the backend as `uvicorn fleet_rlm.main:app` and, when the selected profile enables tracing, a local `mlflow server` as a subprocess. Backend logs go to `latest.log` and the MLflow server log to `mlflow-latest.log`, both under `.fleet_rlm/logs/`.
+Two destinations exist:
 
-## Key details
+- Interactive profiles (`daytona`, `daytona-recursive`) set `tracking_uri = "http://127.0.0.1:5001"`, the local server the supervisor starts. `configure_tracing` probes HTTP(S) URIs with a 0.5-second socket connect first, so a dead local server never becomes the process-global tracking target.
+- The managed profile (`daytona-managed`) uses `tracking_uri = "databricks"` with a Unity Catalog trace location (`trace_catalog`, `trace_schema`, `trace_table_prefix`, plus `tracing_sql_warehouse_id`). Auth stays on `DATABRICKS_HOST` / `DATABRICKS_TOKEN` or databricks-cli, outside Fleet secrets.
 
-- Log locations: `.fleet_rlm/logs/latest.log` for the backend, `.fleet_rlm/logs/mlflow-latest.log` for the local MLflow server, both managed by the supervised `fleet cli`.
-- Tracing destination is profile-selected. Interactive profiles (for example `daytona`) set `tracking_uri = "http://127.0.0.1:5001"` for the supervised local server. Managed profiles (`daytona-managed`) set `tracking_uri = "databricks"` and write traces to the Databricks experiment. Benchmark profiles disable tracing.
-- Tracing is fail-soft and policy-controlled via `FLEET_MLFLOW_*` settings and the `[mlflow]` TOML table: `tracing_enabled`, `tracking_uri`, `experiment_name`, `expose_trace_id`, `async_logging`, `trace_sampling_ratio`, `trace_content_max_chars`, and Unity Catalog `trace_catalog`/`trace_schema`/`trace_table_prefix`.
-- Each live Turn opens a `fleet_turn` root span (`src/fleet_rlm/observability/turn_tracing.py`). When `expose_trace_id` is on, the `traceId` may appear as optional `messageMetadata` on existing SSE `start`/`finish` chunks, in the TUI status, and in durable assistant UI metadata.
-- Tracing never changes Turn outcomes. If MLflow or the tracking backend is unavailable, the backend continues without traces, and Turn spans are not opened into MLflow's HTTP retry loop.
-- Databricks auth stays on `DATABRICKS_HOST`/`DATABRICKS_TOKEN` or databricks-cli, outside FLEET secrets. The bundle target is declared in `databricks.yml`.
-- Verification: `scripts/validate_mlflow_tracing.py` emits one trace using the selected policy and validates that the trace state is `OK`, has a root span, has request and response previews, and has no error spans. `scripts/deployment_observability.py` writes release observability summaries and optional PostHog deploy markers from the release workflow.
-- What does not exist: no metrics dashboards, no SLOs, no alerting beyond CI and the MLflow traces themselves. Logging and tracing are the only monitoring content in the system today.
+The trace sampler is pinned from policy: `configure_tracing` sets `MLFLOW_TRACE_SAMPLING_RATIO` from `mlflow.trace_sampling_ratio` so an ambient environment variable cannot change trace volume. Every exported span passes a sanitizing span processor that redacts credential keys and bounds readable content to `mlflow.trace_content_max_chars`.
 
-## Key source files
+Each live Turn opens one `fleet_turn` root span via `src/fleet_rlm/observability/turn_tracing.py`, tagged with `fleet.run_id` and `fleet.session_id`, with nested phase spans and standard DSPy autolog spans underneath. When policy sets `mlflow.expose_trace_id = true`, `src/fleet_rlm/api/sse.py` attaches the trace id as optional `messageMetadata.traceId` on the existing `start` and `finish` SSE chunks, and the TUI shows it in the status line and durable assistant metadata. To investigate a Turn: copy the `traceId` from the SSE chunk or TUI, open the tracking UI (`http://127.0.0.1:5001` locally, or the Databricks experiment for managed), and search that id. `scripts/validate_mlflow_tracing.py` is the standing probe: it emits one GenAI trace under the selected policy and validates an `OK` state, root span, and request/response previews.
 
-| File | Role |
-| --- | --- |
-| `src/fleet_rlm/cli/supervisor.py` | Starts backend + local MLflow server, writes `latest.log` and `mlflow-latest.log`. |
-| `src/fleet_rlm/observability/mlflow_runtime.py` | Lifespan-owned MLflow startup state and flush. |
-| `src/fleet_rlm/observability/tracing.py` | Tracing configuration, sanitization, content bounds. |
-| `src/fleet_rlm/observability/turn_tracing.py` | `fleet_turn` root span and `traceId` exposure. |
-| `src/fleet_rlm/config.py` | `FLEET_MLFLOW_*` settings and `[mlflow]` policy resolution. |
-| `config/fleet.toml` | Profile `mlflow` tables (interactive, managed, benchmark). |
-| `scripts/validate_mlflow_tracing.py` | Emit and validate one MLflow GenAI trace. |
-| `scripts/deployment_observability.py` | Release observability summaries and PostHog markers. |
-| `databricks.yml` | Databricks bundle target for managed tracing. |
+## Metrics and analytics
 
-The tracing internals (sanitization, spans, content bounds) are described in [Observability](systems--observability) and [MLflow tracing](features--mlflow-tracing). The debug and release observability markers are run from the [Deployment](deployment) workflow.
+PostHog product analytics live in `src/fleet_rlm/posthog_client.py`, initialized from the FastAPI lifespan and gated by `[posthog]` policy (`enabled`, `project_token_env`, `host`; the committed default targets the EU ingestion endpoint). Routes under `src/fleet_rlm/api/routes/` capture events (for example `turn_created` and `turn_failed` in `src/fleet_rlm/api/routes/turns.py`) through `get_client()` and `get_distinct_id()`. All events share one persistent per-installation identity stored at `<data_root>/analytics-instance-id`; init is idempotent, a no-op when disabled, and exception autocapture is off.
+
+Recursive-delegation counters are separate, Run-scoped, and content-free: `src/fleet_rlm/rlm/delegation_metrics.py` (`DelegationMetrics`) records Root/Sub LM calls by role and depth, token totals, latency, recursive-call and batch counts, depth fallback, child settlement, and peak sibling concurrency. Snapshots feed traces and benchmarks; they never enter the public Turn schema.
+
+## Benchmarks
+
+Two Make targets produce dated JSON reports under `.scratch/benchmark-reports/` (local-only and git-ignored):
+
+- `make benchmark-oolong` runs `scripts/benchmarks/run_prime_oolong.py` against a live backend (`OOLONG_LIMIT ?= 12`, `OOLONG_PROFILE ?= daytona-bench`, output `prime-oolong-<date>.json`).
+- `make benchmark-native-long-context` runs `scripts/benchmarks/run_native_long_context.py`, measuring native whole-value URL context at 1/5/10 MiB (output `native-long-context-<date>.json`).
+
+Benchmarks stay traceless and analytics-free: the `daytona-bench` and `daytona-bench-40` profiles in `config/fleet.toml` explicitly set `mlflow.tracing_enabled = false` and `posthog.enabled = false` against the on-by-default global policy, so numbers are not distorted by observability overhead.
+
+## Diagnostics
+
+`fleet doctor daytona` runs the opt-in, disposable probe in `src/fleet_rlm/daytona/diagnostics.py`. It creates one ephemeral, purpose-labelled Sandbox and never touches Fleet domain rows or Sandbox bindings. Seven steps report in order: `settings` (required Daytona settings valid), `database` (connection and Alembic revision compatible), `provider` (Daytona auth and Volume access), `rlm` (configured Root LM satisfies the pinned DSPy RLM action contract), `sandbox` (disposable scoped Volume mount verified), `interpreter` (snapshot diagnostic code runs and prints `fleet-doctor-ok`), and `cleanup` (disposable Sandbox deleted). Each failure maps to a closed category (`auth`, `quota`, `network_timeout`, `provider_5xx`, `mount_mismatch`, `rlm_provider`, `interpreter`, `cleanup`, ...) with a safe user-displayable message, so the doctor never leaks provider internals or credentials while telling you exactly which stage broke.
+
+## See also
+
+- [Observability system internals](systems--observability)
+- [MLflow tracing feature](features--mlflow-tracing)
+- [Deployment](deployment)

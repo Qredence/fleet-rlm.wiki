@@ -1,131 +1,109 @@
 # Commands
-Active contributors: Zachary BENSALEM
 
+Active contributors: Zachary BENSALEM, Zochory
 
-The slash-command surface: the registry, loopback-only TOML policy editing, autocomplete, the command presenter overlays, the draft store, and the artifact download path.
+The command surface covers three things: slash commands registered in `tools/fleet-tui/src/tui/commands.ts`, the keybinding layer, and the non-interactive CLI paths (artifact download) in `tools/fleet-tui/src/cli-core.ts`. Submission, cancellation, and the active Run belong to `RunController` in `tools/fleet-tui/src/tui/runner.ts`.
 
 ## Purpose
 
-Slash commands give operators control over the client and the loopback backend: managing Sessions, pinning Skills and Attachments, browsing the Session Workspace, downloading Artifacts, switching profiles, editing policy settings, and re-running prompts. Commands are parsed from the editor line, dispatched to a handler, and report results as system messages in the same store. A second surface, the standalone `artifact` CLI mode, downloads and verifies committed Artifacts without starting the interactive screen.
+Everything an operator types or presses routes through `parseInput` (message vs. slash command vs. unknown command), a pi-tui `KeybindingsManager`, or the `RunController`. Presentation of command UIs (help lists, pickers) goes through the renderer-neutral `CommandPresenter` interface backed by pi-tui overlays, keeping `commands.ts` free of pi-tui imports except for formatting.
 
 ## Directory layout
 
 ```text
 tools/fleet-tui/src/
-├── cli-core.ts         # parseArgs, saveArtifact, writeFileAtomic
-├── fleet-api-client.ts # HTTP client (settings, skills, files, artifacts)
+├── cli.ts                    # entry: run() → createFleetTui
+├── cli-core.ts               # parseArgs, tuiUsage, saveArtifact, writeFileAtomic
 └── tui/
-    ├── commands.ts          # registry, parseInput, handlers
-    ├── command-presenter.ts # overlay-based presenter + settings editors
-    ├── autocomplete.ts      # slash-command autocomplete
-    ├── draft-store.ts       # per-Session draft persistence
-    └── tests/
-        ├── commands.test.ts
-        └── command-presenter.test.ts
+    ├── commands.ts           # registerCommand registry, parseInput, CommandContext (867 lines)
+    ├── command-presenter.ts  # PiCommandPresenter: overlay pickers for help/session/skill/settings/theme/profile
+    ├── autocomplete.ts       # FleetAutocompleteProvider: slash + session/skill argument completion
+    ├── keybindings.ts        # fleet.* binding registrations
+    ├── keybinding-hints.ts   # keyHint/keyText formatting
+    └── runner.ts             # RunController: start, cancel, cancelAndWait, error mapping
 ```
 
 ## Key abstractions
 
-| Type | File | Description |
+| Type / function | File | Role |
 | --- | --- | --- |
-| Command registry | `tools/fleet-tui/src/tui/commands.ts` | `registerCommand`, `parseInput`, and all handlers. |
-| Command presenter | `tools/fleet-tui/src/tui/command-presenter.ts` | `PiCommandPresenter` overlays, `SkillSelector`, settings editors. |
-| Autocomplete | `tools/fleet-tui/src/tui/autocomplete.ts` | `FleetAutocompleteProvider` plus argument completions. |
-| Draft store | `tools/fleet-tui/src/tui/draft-store.ts` | Debounced per-Session persistence. |
-| Download path | `tools/fleet-tui/src/cli-core.ts` | `saveArtifact`, `writeFileAtomic`, `runArtifactDownload`. |
-| HTTP surface | `tools/fleet-tui/src/fleet-api-client.ts` | Settings, skills, sessions, files, and artifact requests. |
+| `registerCommand`, `parseInput`, `CommandSpec`, `CommandContext` | `tools/fleet-tui/src/tui/commands.ts` | Command registry and input classification |
+| `CommandPresenter` (interface), `PiCommandPresenter` | `tools/fleet-tui/src/tui/commands.ts`, `tools/fleet-tui/src/tui/command-presenter.ts` | Renderer-neutral picker contract; pi-tui overlay implementation |
+| `FleetAutocompleteProvider` | `tools/fleet-tui/src/tui/autocomplete.ts` | `/` trigger; session and skill argument completion |
+| `fleetKeybindings` | `tools/fleet-tui/src/tui/keybindings.ts` | escape, ctrl+c, ctrl+d, ctrl+z, ctrl+o registrations |
+| `RunController` | `tools/fleet-tui/src/tui/runner.ts` | Owns the active Run, submission, and cancellation |
+| `saveArtifact`, `writeFileAtomic`, `runArtifactDownload` | `tools/fleet-tui/src/cli-core.ts` | Verified atomic artifact downloads |
 
-## Command registry
+## Slash command registry
 
-`tools/fleet-tui/src/tui/commands.ts` owns the registry. `registerCommand` adds a `CommandSpec` (name, description, usage, handler) to a map; `parseInput` trims the line, splits on whitespace, and returns a parsed command, a plain message, an unknown-command error, or empty. Handlers receive `CommandContext` with the store, the API client, cancellation, exit, submit, and an optional presenter. `tools/fleet-tui/src/tui/application.ts` wires the presenter (`PiCommandPresenter`) so commands with choices open overlays instead of dumping text.
+`parseInput` splits on whitespace after a leading `/`; an unknown name becomes an error message in the transcript, and anything else is a Turn prompt. Registered commands (name — description):
 
 | Command | Purpose |
 | --- | --- |
-| `/help` | List all commands (overlay or text). |
-| `/clear` | Reset the local view without touching durable history. |
-| `/sessions [search]` | List active Sessions; switch through the presenter. |
-| `/resume <uuid>` | Resume a different Session. |
-| `/rename <title>` | Rename the current Session. |
-| `/cancel` | Request durable Run cancellation. |
-| `/skills`, `/skill` | List Skills; pin up to four exact selections for the next Turn. |
-| `/settings` | View and edit local TOML policy (loopback-only). |
-| `/profiles` | Switch the active Fleet profile for the next restart. |
-| `/volume [root]` | Show the Workspace Volume file tree. |
-| `/status` | Session, Run, trace, token, tool, and step summary. |
-| `/attach <path>…` | Upload local files as Attachments pinned to the next Turn; `list`/`clear` manage pins. |
-| `/files [path]`, `/file <path>` | List and preview Session Workspace files. |
-| `/file <path> save <local>` | Page through and atomically write a Workspace file locally. |
-| `/artifact <id> <local>` | Download and verify a committed Artifact. |
-| `/artifacts` | List Artifact ids from the current conversation. |
-| `/redo` | Resubmit the last prompt with a fresh idempotency key. |
-| `/reload` | Re-fetch committed Turns for the current Session. |
-| `/trace` | Print the full MLflow trace ID. |
-| `/theme [name]` | List or switch themes. |
-| `/exit` | Exit the TUI. |
+| `/help` | Overlay list of all commands |
+| `/clear` | Reset local view; durable history untouched |
+| `/sessions`, `/resume`, `/rename` | Find/switch sessions, rehydrate committed Turns, rename current session |
+| `/cancel` | Cancel the current run |
+| `/skills`, `/skill` | List or pin/clear Skills for the next Turn (max 4 pinned) |
+| `/settings` | View/edit non-secret `config/fleet.toml` policy via the loopback API; restart required |
+| `/profiles` | PATCH `config.default_profile`; restart required |
+| `/volume`, `/files`, `/file` | Workspace Volume tree; list/stat/read the `files/` root via `/api/files` |
+| `/attach` | Upload local files as Attachments pinned to the next Turn (max 8) |
+| `/artifact`, `/artifacts` | List conversation Artifacts; download and verify one to a local path |
+| `/redo` | Resubmit the last prompt under a fresh idempotency key |
+| `/reload` | Re-fetch committed Turns and rehydrate |
+| `/status` | Session, run, and token usage summary |
+| `/trace` | Show the full MLflow trace id of the current Run |
+| `/theme` | List or switch the color theme |
+| `/exit` | Exit the TUI |
 
-## /settings and /profiles: loopback TOML policy editing
+## Keybindings
 
-`/settings` reads `GET /api/settings` and edits non-secret `config/fleet.toml` policy through `PATCH /api/settings` with a revision, scope, path, and value. The presenter builds a `SettingsList` of scopes and typed field editors: boolean and single-choice value pickers, a multi-choice toggle list, and a minimal text editor for text and string-list fields. `/profiles` reads `available_profiles` and `default_profile`, opens a dropdown, and PATCHes `config.default_profile` to switch the profile for the next restart.
+`tools/fleet-tui/src/tui/keybindings.ts` registers five `fleet.*` actions through pi-tui's `KeybindingsManager` with module augmentation:
 
-Two constraints matter: the client never displays `.env` values, and saved changes require a Fleet restart to apply. The backend side is the loopback-only settings surface enforced by `require_loopback_client` in `src/fleet_rlm/api/dependencies.py`.
+- `fleet.interrupt` (Escape): cancel the active Run, unless an overlay or autocomplete is open
+- `fleet.clearOrExit` (Ctrl+C): clear the editor; pressed twice within 750 ms while empty, exits
+- `fleet.exit` (Ctrl+D): exit when the editor is empty
+- `fleet.suspend` (Ctrl+Z): SIGTSTP the process, restart the UI on SIGCONT
+- `fleet.toggleFold` (Ctrl+O): fold/unfold the newest tool/code/output card
+
+`keyHint`/`keyText` in `tools/fleet-tui/src/tui/keybinding-hints.ts` format these registrations into footer text such as `esc cancel`.
+
+## Run submission and cancellation
+
+`RunController.start()` in `tools/fleet-tui/src/tui/runner.ts` allows one active Run at a time (a second `start` while active returns the existing controller). It dispatches `user/submit` with pending skill selections and attachment ids, stores the `AbortController` in the store, and consumes `streamFleetTurn` chunks through `LiveTurnProjector`. Submission of pending pins is consumed only on `onStreamOpen`; on a pre-stream failure the draft is restored to the editor via `onPreStreamFailure`.
+
+Cancellation has two levels: `controller.abort()` stops the local stream, and `ensureCancellation` issues exactly one `PUT /api/runs/{runId}/cancellation` once the run id is known (from the `X-Fleet-Run-ID` header or, authoritatively, the `start` chunk's `messageId`). A stream that fails after opening dispatches `run/interrupted` and appends an error message suggesting `/resume <sessionId>`; the prompt is never replayed automatically. `cancelAndWait(1000)` is used by `/exit` and overlay presenters so a busy Run settles before teardown.
+
+## Artifact downloads
+
+`saveArtifact` in `tools/fleet-tui/src/cli-core.ts` is shared by the CLI (`pnpm start -- artifact <uuid> --output <path>`) and the `/artifact` slash command. It requires the response's `content-length` and `etag` headers, streams to a hidden `.{name}.{uuid}.part` sibling, verifies byte count and SHA-256 against the ETag, fsyncs, and renames into place. Any failure closes and removes the temp file; a partial artifact can never appear at the target path. `writeFileAtomic` provides the same temp+rename discipline for raw bytes (used by `/file` save).
 
 ## Autocomplete
 
-`tools/fleet-tui/src/tui/autocomplete.ts` provides slash-command completion through pi-tui's `CombinedAutocompleteProvider`. It builds a `SlashCommand` list from the registry and adds argument completions for `/resume` (Session ids via `listSessions`) and `/skill` (Skill names via `listSkills`). Completion triggers on a leading `/`; file-path completion is disabled.
-
-## Command presenter
-
-`tools/fleet-tui/src/tui/command-presenter.ts` implements the renderer-neutral `CommandPresenter` with pi-tui overlays: `showHelp`, `chooseSession`, `chooseSkills`, `chooseSetting`, `chooseTheme`, and `chooseProfile`. `SkillSelector` is a custom overlay component with fuzzy filtering and Space-to-toggle (max four selections). `TextSettingEditor` and `MultiChoiceEditor` are the small keyboard editors used by the settings flow. Every overlay restores editor focus when it closes.
-
-## Draft store
-
-`tools/fleet-tui/src/tui/draft-store.ts` persists the editor draft, pinned Skills, pinned Attachments, and the last prompt per Session to `$FLEET_TUI_STATE_DIR/<session-id>.json` (default `~/.local/share/fleet/tui/`). Writes are debounced (500 ms default), atomic (temp file plus rename), and best-effort: a failed write never crashes the TUI. Resuming a Session restores exactly what that Session had. `tools/fleet-tui/src/tui/application.ts` schedules debounced saves and flushes on exit.
-
-## Artifact download and atomic writes
-
-`tools/fleet-tui/src/cli-core.ts` owns the verified download path. `saveArtifact` calls `downloadArtifact`, requires `content-length` and `etag` (SHA-256) headers, streams to a `.part` temp file while hashing, fsyncs, verifies byte size and digest, then atomically renames. Any integrity failure removes the partial file. `writeFileAtomic` is the same temp-file-plus-fsync-plus-rename pattern used by `/file save`. `parseArgs` and `runArtifactDownload` implement the standalone mode: `pnpm start -- artifact <uuid> --output <path>` downloads without opening the interactive screen.
-
-## Command flow
-
-```mermaid
-graph TD
-    EDITOR[Editor line] --> PARSE[parseInput commands.ts]
-    PARSE -->|plain message| RUNNER[RunController submit]
-    PARSE -->|command| HANDLER[CommandSpec.handler]
-    HANDLER --> API[FleetApiClient]
-    API -->|PATCH /api/settings| POL[config/fleet.toml policy]
-    API -->|GET /api/files| WS[Session Workspace]
-    API -->|downloadArtifact| ART[saveArtifact cli-core.ts<br/>verify + atomic rename]
-    HANDLER --> PRESENTER[PiCommandPresenter overlay]
-    PRESENTER --> UI[SelectList / SettingsList / SkillSelector]
-    HANDLER --> STORE[system message + store dispatch]
-    DRAFT[DraftStore schedule/flush] --> FS["<session-id>.json"]
-```
+`FleetAutocompleteProvider` in `tools/fleet-tui/src/tui/autocomplete.ts` triggers on `/` and wraps pi-tui's `CombinedAutocompleteProvider` with one SlashCommand per registered spec. Argument completions exist for `/resume` (searches `listSessions`, limit 20) and `/skill` (filters `listSkills` by name). File completion is disabled regardless of context.
 
 ## Integration points
 
-- HTTP: `tools/fleet-tui/src/fleet-api-client.ts` covers settings, skills, sessions, attachments, workspace files, and artifact content endpoints.
-- Backend: `/api/settings` and `/api/files` routes are the loopback-only policy and Session Workspace surfaces.
-- Store: command output lands as system or error messages via `tools/fleet-tui/src/tui/store.ts`.
-- Validation: `tools/fleet-tui/src/tui/tests/commands.test.ts` and `tools/fleet-tui/src/tui/tests/command-presenter.test.ts`.
+- Backend endpoints called from commands: sessions, turns, skills, settings, volume, files, attachments, artifacts, runs — all through `FleetApiClient` in `tools/fleet-tui/src/fleet-api-client.ts`; see [REST endpoints](api--rest-endpoints).
+- The chunk stream consumed by `RunController` is documented in [SSE pipeline](applications--fleet-tui--sse-pipeline).
+- Drafts pinned by these commands persist via `DraftStore` in `tools/fleet-tui/src/tui/draft-store.ts`; rendering of the resulting messages is described in [Rendering](applications--fleet-tui--rendering).
+- The `fleet cli` supervisor that launches this client is documented in [Fleet CLI](applications--fleet-cli).
 
 ## Entry points for modification
 
-- Add a command with `registerCommand` in `tools/fleet-tui/src/tui/commands.ts`; it appears automatically in `/help` and autocomplete.
-- Add argument completions in `tools/fleet-tui/src/tui/autocomplete.ts`.
-- Add a new overlay or settings editor in `tools/fleet-tui/src/tui/command-presenter.ts`.
-- Change draft shape or persistence in `tools/fleet-tui/src/tui/draft-store.ts` and `tools/fleet-tui/src/tui/store.ts`.
-- Change download verification in `tools/fleet-tui/src/cli-core.ts`.
+- Add a command: `registerCommand({ name, description, usage, handler })` in `tools/fleet-tui/src/tui/commands.ts`; it appears in `/help`, CLI usage, and autocomplete without further wiring.
+- Add a picker UI: extend the `CommandPresenter` interface in `commands.ts` and implement it in `tools/fleet-tui/src/tui/command-presenter.ts` using `ui.showOverlay`.
+- Change cancellation semantics: `tools/fleet-tui/src/tui/runner.ts`; tests in `tools/fleet-tui/src/tui/tests/runner.test.ts` (581 lines) cover abort-before-start, header run-id fallback, and interrupted-stream recovery hints.
 
 ## Key source files
 
-| File | Role |
+| File | Purpose |
 | --- | --- |
-| `tools/fleet-tui/src/tui/commands.ts` | Command registry and handlers. |
-| `tools/fleet-tui/src/tui/command-presenter.ts` | Overlay-based command UI. |
-| `tools/fleet-tui/src/tui/autocomplete.ts` | Slash-command autocomplete. |
-| `tools/fleet-tui/src/tui/draft-store.ts` | Per-Session draft persistence. |
-| `tools/fleet-tui/src/cli-core.ts` | Arg parsing, artifact download, atomic writes. |
-| `tools/fleet-tui/src/fleet-api-client.ts` | HTTP client for settings, files, artifacts. |
-
-See the [fleet-tui index](applications--fleet-tui) for the client entry points and the [SSE pipeline](applications--fleet-tui--sse-pipeline) for the stream behind `/cancel` and `/redo`. The loopback-only settings policy is described on the [backend service](applications--backend-service) page.
+| `tools/fleet-tui/src/tui/commands.ts` | Slash command registry and handlers (867 lines) |
+| `tools/fleet-tui/src/tui/command-presenter.ts` | Overlay pickers for help/session/skill/settings/theme/profile (471 lines) |
+| `tools/fleet-tui/src/tui/autocomplete.ts` | Slash and argument completion provider (83 lines) |
+| `tools/fleet-tui/src/tui/keybindings.ts` | `fleet.*` keybinding registrations (23 lines) |
+| `tools/fleet-tui/src/tui/keybinding-hints.ts` | Hint formatting (43 lines) |
+| `tools/fleet-tui/src/tui/runner.ts` | Run lifecycle and cancellation (175 lines) |
+| `tools/fleet-tui/src/cli-core.ts` | CLI args, usage text, atomic artifact downloads (146 lines) |

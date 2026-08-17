@@ -1,14 +1,22 @@
 # Cleanup opportunities
-Active contributors: Zachary BENSALEM
 
+This section is a maintenance ledger, not a blame ledger. Every entry was
+verified against the checkout on 2026-08-17 with `rg`, `git blame`, and file
+inspection; items that turned out to be live during verification were dropped
+rather than listed. Read each page as a queue of small, low-risk changes with
+the caveats attached, not as criticism of the code that shipped.
 
-This section catalogs concrete cleanup work in the `fleet-rlm` repository. Every page is grounded in read-only commands run against the current checkout, so the findings are verifiable and the effort is scoped. None of this is a blocker; it is a queue of low-risk, mostly mechanical tidy-ups that can be folded into ordinary maintenance work.
+## Sub-pages
 
-| Page | What it covers |
-|------|----------------|
-| [Dead ends](cleanup-opportunities--dead-ends) | 19 empty directories under `src/fleet_rlm/` with no files, and where dead-code detection would live |
-| [TODOs and fixmes](cleanup-opportunities--todos-and-fixmes) | The marker situation in source: zero TODO/FIXME/HACK/XXX in code, with the only markers in build tooling |
-| [Complexity hotspots](cleanup-opportunities--complexity-hotspots) | The largest source files by line count, the nested-ternary clarity check, and the coverage floor |
-| [Dependency freshness](cleanup-opportunities--dependency-freshness) | Every deliberate pin, security ignore, and patched floor, with the reason and when to revisit each |
+| Page | What it covers | Scale of the backlog |
+| --- | --- | --- |
+| [Dead ends](cleanup-opportunities--dead-ends) | Code paths and scripts that are retained but never executed | 3 verified items |
+| [TODOs and FIXMEs](cleanup-opportunities--todos-and-fixmes) | Explicit TODO/FIXME/HACK markers | 3 items, all in the `Makefile` security lane; application code is clean |
+| [Complexity hotspots](cleanup-opportunities--complexity-hotspots) | Largest source files and whether they are structured to split | Top 10 files by line count |
+| [Dependency freshness](cleanup-opportunities--dependency-freshness) | Pin rationale, CVE floors, and unpatched advisories | 8 intentional floors, 1 git-commit pin, 3 ignored advisories |
 
-The running theme is that the tree is already disciplined: empty directories are the main structural debt, there are no in-code TODO markers, and the large files are mostly hand-written modules in `src/fleet_rlm/daytona/` and `src/fleet_rlm/rlm/`. See [By the numbers](by-the-numbers) for the broad repository statistics and [Reference](reference) for the component index.
+## Related pages
+
+- [By the numbers](by-the-numbers) for overall repository size context.
+- [Fun facts](fun-facts) for the observation that application code has essentially no TODO markers.
+- [Reference: dependencies](reference--dependencies) for the full declared dependency list.

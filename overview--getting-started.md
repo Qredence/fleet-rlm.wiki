@@ -1,98 +1,102 @@
 # Getting started
-Active contributors: Zachary BENSALEM
 
-Fleet RLM runs as a local FastAPI backend supervised by the `fleet` CLI, with the pi-tui terminal as the development client. This page covers prerequisites, install, configuration, run, and validation.
+Prerequisites, installation, configuration, and first-run verification for Fleet RLM.
 
 ## Prerequisites
 
-- Python 3.11–3.13 (project pins `>=3.11,<3.14`; CI validates 3.11, 3.12, 3.13)
-- [uv](https://docs.astral.sh/uv/) for dependency management
-- Node.js >= 22.19 and pnpm (for the TUI workspace)
-- A Daytona account/API key and an LLM provider key (BYOK) for live execution
-- Docker is not required; Daytona sandboxes run remotely
+- **Python 3.11–3.13** with [`uv`](https://docs.astral.sh/uv/) for dependency management
+- **Node 22.19+** with **pnpm** (for the terminal client)
+- **Daytona credentials** and an LLM provider endpoint for the selected profile
+  (the shipped default profile expects a Databricks AI Gateway)
+- A database: PostgreSQL for real use, or SQLite for local smoke runs
 
-## Install
+## 1. Install
 
 ```bash
+git clone https://github.com/Qredence/fleet-rlm.git
+cd fleet-rlm
 uv sync --all-extras --dev
-```
-
-Then install the TUI workspace dependencies once:
-
-```bash
-corepack enable
-corepack prepare pnpm@10.33.2 --activate
 pnpm --dir tools/fleet-tui install --frozen-lockfile
 ```
 
-## Configure
+The TUI has its own pnpm workspace; `uv sync` does not install it.
 
-Runtime policy lives in `config/fleet.toml`. The committed default is `default_profile = "daytona-recursive"`. Each profile references environment variables for secrets; set them in your local `.env` (the repo ships `.env.example`):
+## 2. Configure
+
+Pick a runtime profile in [`config/fleet.toml`](../../config/fleet.toml) (`[config] default_profile`;
+shipped default is `daytona-recursive`), then export the provider and Daytona variables the policy names.
+The generated profile matrix in
+[`docs/reference/profile-matrix.md`](../../docs/reference/profile-matrix.md) lists the exact `FLEET_*`
+and provider variable names per profile.
 
 ```bash
 export FLEET_DATABASE_URL='postgresql+asyncpg://...'
 export FLEET_DAYTONA_API_KEY='...'
-export FLEET_OPENCODE_GO_API_KEY='...'
-export FLEET_OPENCODE_GO_BASE_URL='https://<gateway>/v1'
+# Provider variables named by the profile, e.g.:
+export DATABRICKS_TOKEN='...'
+export FLEET_DATABRICKS_AI_GATEWAY_BASE_URL='https://<gateway>/v1'
+
+uv run python scripts/db_init.py
 ```
 
-Select another profile by editing `config/fleet.toml` (`[config] default_profile`) or with the TUI `/profiles` command, then restart Fleet. A profile mismatch fails before runtime services start.
+Startup never applies migrations automatically; initialize the database explicitly with
+`scripts/db_init.py` before serving. Only environment variables explicitly referenced by the selected
+policy supply secrets or endpoints — ambient variables are ignored.
 
-## Initialize the database
+## 3. Run
 
-Alembic owns the live schema; startup never applies migrations automatically. For an explicit disposable/live database:
-
-```bash
-uv run alembic upgrade head
-uv run alembic check
-```
-
-Or use the explicit initializer script: `uv run python scripts/db_init.py`.
-
-## Run
+Supervised backend + terminal (recommended for local development):
 
 ```bash
-# supervised backend + pi-tui (requires a selected Daytona profile)
 uv run fleet cli
+```
 
-# backend only
+Backend only:
+
+```bash
 uv run fleet web
+# or
 uv run fleet-rlm serve-api --port 8000
+```
 
-# opt-in disposable provider/mount probe before diagnosing a Turn
+Resume a durable session:
+
+```bash
+uv run fleet cli -- --session <session-uuid>
+```
+
+Supervised backend logs live under `.fleet_rlm/logs/`; the API listens on port 8000 by default.
+
+## 4. Verify
+
+Before your first turn, probe Daytona connectivity with the opt-in disposable probe:
+
+```bash
 uv run fleet doctor daytona
 ```
 
-`fleet cli` waits for backend readiness, writes backend output under `.fleet_rlm/logs/`, and stops the backend when pi-tui exits. Forward terminal arguments after `--`, for example `uv run fleet cli -- --session <uuid>`.
+A profile mismatch fails fast: `fleet cli` requires a Daytona profile matching your credentials.
+Select profiles with `/profiles` in the TUI or edit `default_profile`, then restart.
 
-The TUI requires Node 22.19+ and pnpm; it owns no model, provider key, or sandbox.
-
-## Validate
-
-```bash
-make check                 # primary repo quality gate
-make check-security        # pip-audit + bandit
-make build-release         # build + verify the backend-only distribution
-make check-release         # release metadata/hygiene checks
-git diff --check
-```
-
-Individual lanes:
+## 5. Validate changes
 
 ```bash
-make lint                  # ruff check
-make format-check          # ruff format --check
-make typecheck             # ty check src/fleet_rlm
-make test                  # non-live/non-benchmark tests
-make api-check             # OpenAPI + generated TUI types current
-make tui-check             # TUI format/lint/typecheck/tests
+make check            # lint, format, typecheck, tests, api-check, tui-check, docs checks
+make test             # fast pytest lane only (backend)
+cd tools/fleet-tui && pnpm test   # terminal client tests
 ```
 
-Credentialed live promotion also requires a passing receipt tied to the exact candidate SHA:
+Credentials-bearing live proofs live under `tests/live/backend/` and require explicit
+`FLEET_LIVE=1`; the default lanes mask local live credentials and use the private deterministic
+composition. See [Testing](how-to-contribute--testing).
 
-```bash
-FLEET_LIVE=1 uv run python scripts/live_daytona_verify.py \
-  --output .scratch/release-ready-mvp/assets/daytona-mvp-proof.json
-```
+## Troubleshooting
 
-See [How to contribute](how-to-contribute) and [Testing](how-to-contribute--testing) for the full workflow, and [Configuration](reference--configuration) for the policy reference.
+- **`fleet cli` refuses to start** — the selected profile does not match exported credentials;
+  run `uv run fleet doctor daytona` and check `default_profile`.
+- **Turn errors about API keys** — the runtime resolves only variables named by the policy; re-export
+  the names from the profile matrix, not generic provider variables.
+- **Terminal looks broken** — check your terminal's truecolor support; the TUI requires
+  `COLORTERM=truecolor` for its theme pipeline.
+
+See [Debugging](how-to-contribute--debugging) for log locations and common failures.

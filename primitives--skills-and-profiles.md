@@ -1,64 +1,94 @@
 # Skills and profiles
-Active contributors: Zachary BENSALEM
 
-
-Skills are bundled, model-facing product workflows exposed through bounded discovery metadata. Profiles are named runtime policies in `config/fleet.toml` that select the provider, model, recursion, and tracing settings for a Run. A Turn resolves zero to four exact Skill selections against an immutable catalog, and runs under the Profile chosen by `[config] default_profile`.
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
-Skills give the RLM a bounded, trusted surface of instructions and resources without letting it register executable host tools. Profiles make runtime configuration explicit and policy-driven: only environment variables referenced by the selected Profile supply secrets or endpoints, and ambient selectors such as `FLEET_CONFIG_PROFILE` are ignored. The two primitives meet at Turn input, where `SkillSelectionRef` entries and the active Profile shape the fresh RLM for that Turn.
+Two configuration-shaped domains: the bundled Skill catalog
+(`src/fleet_rlm/skills/`) and the TOML runtime profiles
+(`config/fleet.toml`). This page is a type catalog of what each carries;
+loading, progressive disclosure, and policy resolution are in
+[skills](systems--skills), [configuration](systems--configuration),
+and [skills progressive disclosure](features--skills-progressive-disclosure).
 
-## Object model
+## Skill types
 
-`src/fleet_rlm/skills/models.py` defines the Skill types:
+| Type | File | Description |
+|------|------|-------------|
+| `SkillSelectionRef` | `src/fleet_rlm/skills/models.py` | Version-pinned selection persisted with a Turn input: `(id: UUID, expected_version: str)`, version shape-validated. |
+| `SkillCard` | `src/fleet_rlm/skills/models.py` | Bounded discovery metadata the model sees: `id`, `name` (kebab-case, ≤64 chars), `description` (≤512 chars), `version`, `resources_available`, up to 8 deduplicated `affordances` (≤32 chars each). |
+| `SkillResource` | `src/fleet_rlm/skills/models.py` | One declared UTF-8 resource: relative root-cleaned `path`, `media_type`, `content`. |
+| `SkillDefinition` | `src/fleet_rlm/skills/models.py` | Trusted host-only definition: card plus `instructions`, resource map, optional custom `dspy.Signature`, and `allowed_tools` (capability guidance only; runtime authorization is host-owned). |
+| `ResolvedSkills` | `src/fleet_rlm/skills/models.py` | Deterministic result of exact selection: cards, full definitions, instructions, and the optional merged Signature. |
+| `SkillManifest` | `src/fleet_rlm/skills/manifest.py` | Validated manifest parsing: `name`, `description`, `version`, `compatibility` (≤256 chars), `affordances`, `allowed_tools` (≤32 entries), `resources`, `instructions`. Unknown YAML fields are rejected. |
 
-- **SkillCard**: bounded discovery metadata only: `id` (a stable UUID derived by `stable_skill_id`), `name`, `description` (max 512 chars), `version`, `resources_available`, and up to 8 `affordances`.
-- **SkillSelectionRef**: a version-pinned selection (`id` + `expected_version`) persisted with a Turn input.
-- **SkillResource**: one explicitly declared UTF-8 resource (`path`, `media_type`, `content`).
-- **SkillDefinition**: the trusted host-only definition: `card`, `instructions`, `resources`, an optional `signature`, and `allowed_tools` (capability guidance only).
-- **ResolvedSkills**: the deterministic result of exact Skill selection.
+A Skill card, then, carries id, name, description, version, resource
+availability, and affordances. Trust metadata (`trust`) surfaces only in the
+`SkillActivated` runtime event / `SkillAssistantPart` when a Skill is activated
+during a Turn, not in the card itself. Activation is the "progressive
+disclosure" step: cards first, instructions and resources on demand; bundled
+Skills never register executable tools.
 
-`src/fleet_rlm/skills/catalog.py` builds the immutable `SkillCatalog` from bundled manifests in `src/fleet_rlm/skills/bundled/`. The five bundled Skills are `dspy-rlm`, `long-context`, `workspace-files`, `data-analysis`, and `report-builder`. `src/fleet_rlm/skills/signatures.py` validates the `data-analysis` host Signature binding.
+## Profile blocks in `config/fleet.toml`
 
-Profiles live in `config/fleet.toml`. The active one is selected by `[config] default_profile`. Bundled profiles include `daytona`, `daytona-recursive` (the default, with `recursion_enabled = true`), `daytona-managed`, `daytona-bench`, and `daytona-bench-40`. Each profile declares `[profiles.<name>.runtime]`, `[profiles.<name>.llm.root]`, `[profiles.<name>.llm.sub]`, optional `[profiles.<name>.rlm]` recursion tuning, and `[profiles.<name>.mlflow]` tracing. `src/fleet_rlm/config.py` resolves the required profile and referenced environment variables; `src/fleet_rlm/config_policy.py` and the loopback-only `/api/settings` routes edit non-secret policy for the next restart.
+Settings are strict TOML-profile values resolved from `config/fleet.toml`;
+`[config] default_profile` selects one, currently `daytona-recursive`. Every
+profile carries:
 
-## Where it appears
+- `[profiles.<name>.runtime]` — the run environment, `environment = "daytona"` for all shipped profiles
+  (the credential-free deterministic composition is private-test only).
+- `[profiles.<name>.llm.root]` and `[profiles.<name>.llm.sub]` — flat LLM
+  profile per role: `model`, `api_key_env`, `base_url_env`, `max_tokens`,
+  `cache`, `reasoning_effort`, and (sub) `temperature`. Secrets come from the
+  named environment variables only.
+- `[profiles.<name>.mlflow]` — tracing flags: `tracing_enabled`, plus either a
+  local `tracking_uri` (e.g. `http://127.0.0.1:5001`) or Databricks-managed
+  `tracking_uri = "databricks"` with `*_env` references for experiment, trace
+  catalog/schema/table, and SQL warehouse.
+- Optional `[profiles.<name>.rlm]` overrides of `[defaults.rlm]` limits
+  (`max_iters`, recursion budgets, `verbose`), and optional
+  `[profiles.<name>.posthog]` analytics switches.
 
-| System | Appearance |
-| --- | --- |
-| Discovery surface | Skill Cards passed as bounded system context into every Signature (`src/fleet_rlm/skills/catalog.py`). |
-| Turn input | Version-pinned `SkillSelectionRef` entries persisted in `TurnInput` (`src/fleet_rlm/sessions/models.py`). |
-| Routes | Skill catalog route in `src/fleet_rlm/api/routes/skills.py`; settings routes in `src/fleet_rlm/api/routes/settings.py`. |
-| Execution | `RLMExecutionSpec` builds explicit host-owned `dspy.Tool` objects from the selected Skills. |
-| Durable parts | `SkillPart` records activation or load phases in committed Turns (`src/fleet_rlm/sessions/committed_turn.py`). |
-| Configuration | Profile resolution in `src/fleet_rlm/config.py` from `config/fleet.toml`. |
+Shipped profiles:
 
-## How Skills load
+| Profile | Purpose | Notable policy |
+|---------|---------|----------------|
+| `daytona` | Baseline single RLM | local MLflow at `127.0.0.1:5001` |
+| `daytona-recursive` | Default; bounded child RLMs | `rlm.recursion_enabled = true` |
+| `daytona-managed` | Databricks-managed MLflow/Lakebase | `tracking_uri = "databricks"`, env-referenced tracing resources |
+| `daytona-bench` | Prime Oolong benchmark | tracing and PostHog off, `verbose = false` |
+| `daytona-bench-40` | Longer benchmark runs | benchmark policy plus `max_iters = 40` |
 
-```mermaid
-graph LR
-    T[Turn input] --> S[SkillSelectionRef<br/>version-pinned]
-    S --> C[SkillCatalog<br/>src/fleet_rlm/skills/catalog.py]
-    C --> D{explicit selection?}
-    D -->|yes, up to 4| P[Preload selected Skills]
-    D -->|no| L[progressive load_skill, up to 4]
-    P --> I[ResolvedSkills: instructions + resources]
-    L --> I
-    I --> R[RLMExecutionSpec: host tools]
-```
+Shared `[defaults.*]` blocks carry host policy each profile inherits:
+runtime (`turn_timeout_seconds = 1800`, `max_active_daytona_leases = 8`,
+heartbeat/stale windows), RLM budgets (`max_iters = 20`, `max_llm_calls = 50`,
+recursion caps), storage caps (10 MiB upload/url/artifact), Daytona snapshot and
+volume names, MLflow sampling, and logging. Only environment variables named by
+the policy may supply secrets; ambient selector variables are ignored.
 
-Invariants: the catalog is immutable and keyed by stable UUID; bundled Skills never register executable tools themselves; and a selection mismatch (unknown id or version) fails closed with `InvalidSkillSelectionError`.
+## Integration points
+
+- Selected Skills pin into `TurnInput.skill_selections` and Replay; see
+  [sessions and turns](primitives--sessions-and-turns).
+- Skill activation/loading projects into the `skill` canonical event and the
+  `SkillAssistantPart`; see [runtime events](primitives--runtime-events).
+- Profile fields drive composition at startup; see
+  [composition](systems--composition).
+
+## Entry points for modification
+
+- New bundled Skill: add a manifest + instructions resource; the catalog binds
+  optional Signatures without redeclaring cards.
+- New profile: copy a `[profiles.*]` block in `config/fleet.toml`, keep the
+  flat `llm.root`/`llm.sub` shape, and name every secret through `*_env`.
+  Non-secret edits go through the loopback-only settings API
+  (`src/fleet_rlm/config_policy.py`) and apply after restart.
 
 ## Key source files
 
 | File | Role |
-| --- | --- |
-| `src/fleet_rlm/skills/models.py` | Skill Card, selection, resource, and definition types. |
-| `src/fleet_rlm/skills/catalog.py` | Immutable bundled Skill catalog and manifest loading. |
-| `src/fleet_rlm/skills/bundled/` | The five bundled Skill manifests and resources. |
-| `src/fleet_rlm/skills/signatures.py` | Host Signature validation for the data-analysis Skill. |
-| `src/fleet_rlm/config.py` | Strict profile and env-var resolution. |
-| `src/fleet_rlm/config_policy.py` | Non-secret policy editing for restart. |
-| `config/fleet.toml` | Bundled Profiles and defaults. |
-
-See also [Skills](systems--skills) and [Configuration](systems--configuration) for implementation depth.
+|------|------|
+| `src/fleet_rlm/skills/models.py` | Skill card/definition/selection types |
+| `src/fleet_rlm/skills/manifest.py` | Manifest parsing and validation |
+| `config/fleet.toml` | Shipped defaults and five profiles |
+| `src/fleet_rlm/config.py` | Strict profile resolution (implementation) |

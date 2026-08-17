@@ -1,32 +1,47 @@
-# Fleet RLM overview
-Active contributors: Zachary BENSALEM
+# Fleet RLM
 
-Fleet RLM is an RLM-native backend from Qredence: a FastAPI service that runs one fresh native `dspy.RLM` (Recursive Language Model / REPL code agent) per Turn inside Daytona sandboxes, backed by workspace-scoped durable volumes and a SQLAlchemy/Alembic persistence layer. The only maintained client is a TypeScript pi-tui terminal application under `tools/fleet-tui/`; there is no web frontend.
+Fleet RLM is a backend-first workspace for running recursive language models. It runs one fresh DSPy
+`dspy.RLM` per turn inside an isolated Daytona sandbox, streams reasoning, code, and output over SSE,
+and persists sessions, turns, attachments, artifacts, and workspace memory durably. The maintained
+client is the [pi-tui terminal](applications--fleet-tui), which renders the live operator
+timeline as it happens.
 
-The project is a backend-first workspace for adaptive recursive language model execution. Operators talk to the backend through the terminal client: start a Session, send a Turn, and watch the RLM reason, run Python code in a sandboxed interpreter, use host tools (files, memory, skills), and submit a final answer. Every Turn is idempotent, cancellable, and committed atomically; every artifact and workspace file is durable across sandbox replacement.
+## What it does
 
-## Who this is for
-
-- **Operators** who want to run an RLM agent loop against their own LLM credentials (BYOK) and Daytona sandboxes.
-- **Backend engineers** working on the Turn pipeline, the DSPy contract, Daytona integration, or persistence.
-- **Client engineers** maintaining the pi-tui terminal client and its SSE contract.
+- Executes native [DSPy 3.3.x](https://dspy.ai/) RLMs (`src/fleet_rlm/rlm/`) with a Python REPL
+  interpreter per turn, native sub-LM queries, and bounded recursive child RLMs.
+- Sandboxes every turn in a [Daytona](https://www.daytona.io/) sandbox with a workspace-scoped volume
+  (`src/fleet_rlm/daytona/`), host-mediated tools, and durable workspace memory.
+- Streams a typed event vocabulary over SSE (`src/fleet_rlm/api/sse.py`) consumed by the terminal
+  client (`tools/fleet-tui/`).
+- Persists everything through SQLAlchemy + Alembic (`src/fleet_rlm/persistence/`, `migrations/`).
+- Drives runtime behavior from TOML profiles in [`config/fleet.toml`](reference--configuration);
+  secrets stay in `FLEET_*` environment variables.
 
 ## Quick links
 
-- [Architecture](overview--architecture): system components and the Turn data flow
-- [Getting started](overview--getting-started): install, configure, run
-- [Glossary](overview--glossary): domain vocabulary
-- [How to contribute](how-to-contribute): working in this codebase
-- [Applications](applications): backend, CLI, and terminal client
-- [Systems](systems): internal building blocks
-- [Features](features): cross-cutting capabilities
-- [API](api): HTTP/SSE contract
-- [Reference](reference): configuration, data models, dependencies
+- [Architecture](overview--architecture) — system components and the turn lifecycle
+- [Getting started](overview--getting-started) — install, configure, run
+- [Glossary](overview--glossary) — project vocabulary
+- [Turn pipeline](systems--turn-pipeline) — how a turn is claimed, prepared, executed, and committed
+- [RLM runtime](systems--rlm-runtime) — the DSPy contract and interpreter seam
+- [Daytona runtime](systems--daytona-runtime) — sandboxes, leases, volumes, and memory
+- [HTTP + SSE API](api) — REST endpoints and the live stream
+- [Terminal client](applications--fleet-tui) — pi-tui, projection, and commands
+- [How to contribute](how-to-contribute) — workflow, testing, debugging, tooling
 
-## Key facts
+## Project layout
 
-- Backend: `src/fleet_rlm/` (173 Python files), FastAPI 0.141.1, DSPy 3.3.x pinned, daytona SDK 0.202.0
-- Client: `tools/fleet-tui/`, pi-tui 0.84.0, Node >= 22.19, pnpm
-- Policy: `config/fleet.toml` selects the runtime profile (`daytona-recursive` by default)
-- Validation: `make check` plus generated-contract sync (`make api-sync`)
-- Status: 0.7.0, Beta, MIT license
+| Path | Role |
+| --- | --- |
+| `src/fleet_rlm/` | Canonical Python backend (FastAPI, RLM, Daytona, persistence) |
+| `tools/fleet-tui/` | Maintained pi-tui terminal client (TypeScript, Node 22+) |
+| `config/fleet.toml` | Runtime policy: profiles, limits, tracing, analytics |
+| `migrations/` | Alembic schema migrations |
+| `docs/` | Architecture, guides, and reference material |
+| `scripts/` | Maintenance, validation, benchmark, and release scripts |
+| `openapi.yaml` | Generated OpenAPI contract (owned by `make api-sync`) |
+
+The module-level ownership map lives in
+[`docs/reference/codebase-map.md`](../../docs/reference/codebase-map.md) and is mirrored on the
+[Systems](systems) pages.

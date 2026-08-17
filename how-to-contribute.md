@@ -1,64 +1,84 @@
-# How to contribute
-Active contributors: Zachary BENSALEM
+# Contributing overview
 
-Fleet RLM is a backend-first repository with a single source of truth for how to change it: the closest `AGENTS.md`. The root map, `src/fleet_rlm/AGENTS.md`, `tools/fleet-tui/AGENTS.md`, and `scripts/AGENTS.md` each override the parent for their directory. This page summarizes work pickup, the PR process, review expectations, and the definition of done. The concrete cycle lives in [Development workflow](how-to-contribute--development-workflow), test lanes in [Testing](how-to-contribute--testing), failure diagnosis in [Debugging](how-to-contribute--debugging), and the command surface in [Tooling](how-to-contribute--tooling).
+Fleet RLM is a backend-first workspace: a FastAPI + SSE Python backend (`src/fleet_rlm/`) plus a
+maintained pi-tui terminal client (`tools/fleet-tui/`). There is no web frontend, no `/api/v1`, and
+no WebSocket surface; keep changes inside those boundaries. This page covers how work is picked up,
+how changes land, and what "done" means. Step-by-step workflow details live in
+[Development workflow](how-to-contribute--development-workflow), validation lanes in [Testing](how-to-contribute--testing), and the
+style rules in [Coding patterns and conventions](how-to-contribute--patterns-and-conventions).
 
-## Purpose
+## Reading path
 
-Make it predictable to land a change in a codebase that enforces strong separation between the DSPy runtime, the Daytona provider boundary, generated contracts, and a TypeScript client. The operating model is code-first: tests, generated contracts, committed policy, and tracked docs are authoritative, and repo docs stay aligned with implementation changes.
+Read in this order before your first change, from `docs/agent-harness/README.md`:
 
-## How it works
+1. [`AGENTS.md](../../AGENTS.md) — repository agent map, operating model, validation entry points.
+2. [`docs/agent-harness/feedback-loop.md`](../../docs/agent-harness/feedback-loop.md) — the local Codex loop.
+3. [`docs/agent-harness/architecture-invariants.md`](../../docs/agent-harness/architecture-invariants.md) — backend and generated-file rules.
+4. [`docs/reference/codebase-map.md`](../../docs/reference/codebase-map.md) — source layout and ownership map.
+5. [`docs/how-to-guides/testing-strategy.md`](../../docs/how-to-guides/testing-strategy.md) — validation lanes by change type.
+6. [`src/fleet_rlm/AGENTS.md`](../../src/fleet_rlm/AGENTS.md) for backend work, or
+   [`tools/fleet-tui/AGENTS.md`](../../tools/fleet-tui/AGENTS.md) for terminal-client work.
 
-Work is picked up from local planning notes under `.scratch/<feature>/` (local-only, git-ignored) and tracked with the issue tracker roles `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. Each change is validated through a lane sized to its blast radius, escalating to the full gate when contracts or generated artifacts move. The full quality gate is `make check`; docs drift and security are separate gates, and release is a distinct, explicitly run sequence.
+Deeper guides override the root map for their directories; the closest applicable `AGENTS.md` to a
+file you edit is the one that governs it.
 
-The current Codex Cloud delivery sequence uses `dev-0.7` as the base branch. The Cloud branch guard in `.codex/cloud-preflight.zsh` refuses to run from `main` or `master` and verifies that `HEAD` is based on `origin/dev-0.7`. Do not use `main` or `master` for that work. Human-gated branches and review follow the repository default `dev-0.7`.
+## Picking up work
 
-## Commands
+Tasks, PRDs, and planning for this repository live as local Markdown under `.scratch/`, which is
+gitignored on purpose. The conventions are defined in
+[`docs/agents/issue-tracker.md`](../../docs/agents/issue-tracker.md):
 
-| Intent | Command |
-| --- | --- |
-| Install locked deps | `uv sync --all-extras --dev` |
-| Codex Cloud bootstrap | `zsh .codex/workspace-bootstrap.zsh` |
-| Primary quality gate | `make check` |
-| Docs drift | `make check-docs` |
-| Security (pip-audit + bandit) | `make check-security` |
-| Release hygiene/metadata | `make check-release` |
-| Build + verify distribution | `make build-release` |
-| Full release | `make release` |
-| Whitespace sanity | `git diff --check` |
+- One effort per directory: `.scratch/<effort>/`, with issues at
+  `.scratch/<effort>/issues/<NN>-<slug>.md`.
+- Claim work by changing `Status: open` to `Status: claimed` before starting; append results under
+  `## Answer` and mark `resolved` when finished. At most one Wayfinder ticket per session.
+- Archived plans move to `.scratch/archive/<period>/` and are noncanonical; do not link them as
+  current specification.
+
+Triage state uses the standard label set from
+[`docs/agents/triage-labels.md`](../../docs/agents/triage-labels.md): `needs-triage`, `needs-info`,
+`ready-for-agent`, `ready-for-human`, and `wontfix`. `ready-for-agent` means the ticket is fully
+specified and safe for an unattended agent; `ready-for-human` means judgment is required.
+
+Glossary and domain language come from [`docs/agents/domain.md`](../../docs/agents/domain.md):
+`CONTEXT-MAP.md` is the root index, `CONTEXT.md` covers whole-product concepts, and
+`src/fleet_rlm/CONTEXT.md` owns backend terms (Turns, Runs, leases, Skill Cards, Attachment and
+Artifact Candidates). Use these names consistently in issues, tests, and review comments.
+
+## Architecture ground rules
+
+The rules in [`CONTRIBUTING.md`](../../CONTRIBUTING.md) that reviewers enforce mechanically:
+
+- Routes stay thin HTTP translators and retrieve runtime modules through
+  `src/fleet_rlm/api/dependencies.py`; they never construct stores, engines, LMs, or provider clients.
+- Daytona SDK imports stay inside `src/fleet_rlm/daytona/`.
+- `RunLifecycle.finish()` owns Artifact publication and Turn Commit; `TurnCoordinator` owns stream
+  settlement and cleanup.
+- Alembic owns live schema evolution; never add a startup `create_all` path.
+- No compatibility aliases, legacy backends, or a graphical frontend contract.
+- Never hand-edit `openapi.yaml` or `tools/fleet-tui/src/generated/openapi.ts`; use `make api-sync`.
+
+## Pull requests
+
+`main` is protected and its required status checks reject direct pushes. Base all work on
+`origin/main` and land changes through pull requests into `main`. PRs should describe before/after
+behavior, list the validation lanes you actually ran, and call out credentialed evidence (live
+Daytona lanes, release receipts) that is intentionally outstanding. See
+[Development workflow](how-to-contribute--development-workflow) for the commit and PR mechanics.
 
 ## Definition of done
 
-Before committing a change that the user or phase completion requires:
+A change is done when:
 
-1. Run the full validation gate: `make check`, `make check-security`, `make build-release`, `make check-release`, and `git diff --check`.
-2. Keep docs, generated contracts, `.codex/` actions, and committed policy aligned with the implementation. Run `make check-docs` when docs, commands, Codex config, generated contracts, or scripts change.
-3. Run `make api-sync` (or at least `make api-check`) when the HTTP contract changes. Never hand-edit `openapi.yaml` or `tools/fleet-tui/src/generated/openapi.ts`.
-4. Use narrow follow-up commits for fixes discovered after a push. Never amend commits already pushed to remote.
-5. Keep credentials and tokens out of the repository. Never expose provider credentials or raw `str(exc)`, stack traces, or Daytona/provider internals to API clients.
-6. For docs-only or workflow-guide changes to the root `AGENTS.md`, treat that as intentional team workflow guidance; continual-learning workspace-fact deltas may stay uncommitted.
+1. `make check` is green (lint, format, typecheck, the non-live test corpus with package coverage,
+   `api-check`, `tui-check`, codebase-tree and docs checks).
+2. Generated contracts are regenerated, not hand-edited, when HTTP shapes moved (`make api-sync`,
+   then verify with `make api-check`).
+3. Docs, committed policy, and `.codex/` config move with the implementation; run `make check-docs`
+   when any of them changed.
+4. Behavior changes are covered by the smallest pytest lane that exercises them, added in the same
+   change.
+5. No credentials, raw exception text, or provider internals are exposed through API or SSE
+   surfaces; public errors stay sanitized.
 
-## Entry points for modification
-
-- **Runtime**: `src/fleet_rlm/rlm/`, `src/fleet_rlm/chat/` (see `src/fleet_rlm/AGENTS.md`)
-- **Provider boundary**: `src/fleet_rlm/daytona/` (exclusive Daytona SDK home)
-- **API surface**: `src/fleet_rlm/api/`
-- **Client**: `tools/fleet-tui/` (see `tools/fleet-tui/AGENTS.md`)
-- **Scripts and release lanes**: `scripts/` (see `scripts/AGENTS.md`)
-- **Policy and profiles**: `config/fleet.toml`
-
-## Key source files
-
-| File | Role |
-| --- | --- |
-| `AGENTS.md` | root operating model and learned preferences |
-| `src/fleet_rlm/AGENTS.md` | backend, runtime, API, persistence, Daytona rules |
-| `tools/fleet-tui/AGENTS.md` | pi-tui client, SSE projection, state, tests |
-| `scripts/AGENTS.md` | maintenance, validation, benchmark, release scripts |
-| `docs/agent-harness/README.md` | harness model and reading order |
-| `docs/how-to-guides/testing-strategy.md` | test lanes by change type |
-| `.codex/cloud-preflight.zsh` | Cloud branch guard and preflight |
-| `.codex/workspace-bootstrap.zsh` | locked-deps bootstrap for Cloud workspaces |
-| `Makefile` | quality, test, release, and utility targets |
-
-See [Patterns and conventions](how-to-contribute--patterns-and-conventions) for the cross-cutting style rules and [Development workflow](how-to-contribute--development-workflow) for the concrete cycle. For setup and local run details, start at [Getting started](overview--getting-started).
+Report vulnerabilities through the process in `SECURITY.md`, not a public issue.

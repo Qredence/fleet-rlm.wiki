@@ -1,73 +1,84 @@
 # Patterns and conventions
-Active contributors: Zachary BENSALEM
 
-How code in this repository is organized and written. The closest `AGENTS.md` (root, `src/fleet_rlm/AGENTS.md`, `tools/fleet-tui/AGENTS.md`, `scripts/AGENTS.md`) is authoritative per-directory; this page distills the cross-cutting conventions.
+The conventions every contribution in this codebase follows. Domain-specific ownership rules live in
+the root [`AGENTS.md`](../../AGENTS.md), the backend guide
+[`src/fleet_rlm/AGENTS.md`](../../src/fleet_rlm/AGENTS.md), and the deeper tool guides.
 
-## Repository structure
+## Ownership boundaries
 
-```text
-src/fleet_rlm/       # the sole Python backend package
-  api/               # routes, schemas, SSE projection, OpenAPI
-  chat/              # Turn coordination, lifecycle, claims, post-commit memory
-  rlm/               # DSPy signature, runner, events, recursive calls
-  daytona/           # exclusive Daytona SDK boundary
-  sessions/          # Session/Turn domain + committed history
-  files/, artifacts/ # attachments, workspace tools, artifact publication
-  skills/            # bundled catalog + progressive loading
-  persistence/       # SQLAlchemy models + repositories
-  observability/     # MLflow tracing + failure diagnostics
-  composition/       # runtime wiring (daytona, testing)
-  cli/               # fleet CLI supervisor + doctor
-  optimization/      # offline GEPA signature-optimization lane
-tools/fleet-tui/     # pi-tui terminal client (TypeScript)
-scripts/             # maintenance, validation, benchmark scripts
-config/fleet.toml    # runtime policy and profiles
-tests/               # unit, contracts, e2e, live
-migrations/          # Alembic schema evolution
-```
+Architecture is organized around explicit ownership. A few rules show up everywhere:
 
-## Backend conventions
+- `create_app()` installs the FastAPI shell, routers, and the static Skill catalog; the lifespan
+  installs and disposes the complete runtime inventory. Routes construct nothing.
+- `RLMRunner` owns execution; `RunLifecycle.finish()` owns commit and Artifact publication;
+  `TurnCoordinator` owns stream settlement and cleanup. No component grabs a neighbor's job.
+- In-memory and SQL repositories apply one pure claim policy (`src/fleet_rlm/chat/run_claim.py`)
+  inside their own lock/transaction boundaries through a single `transition_claim()` seam.
+- The Daytona SDK is imported only inside `src/fleet_rlm/daytona/`; everything else is
+  provider-neutral.
 
-- **Routes are HTTP translators.** They retrieve runtime modules through aliases in `src/fleet_rlm/api/dependencies.py` and never construct stores, engines, LMs, or provider clients.
-- **Composition owns wiring.** FastAPI lifespan installs exactly one complete runtime inventory; routes read it through dependency aliases. Only the Skills discovery route may recreate its static in-memory catalog fallback.
-- **Domain repositories apply pure policy.** In-memory and SQL Run stores share one `transition_claim()` operation; only facades own locks, `AsyncSession`s, and transactions.
-- **Fail closed.** Provider and transport failures use closed public messages, never raw `str(exc)`, stack traces, credentials, or Daytona/provider internals.
-- **Sanitize at the boundary.** `src/fleet_rlm/rlm/sanitize.py` and the observability layer scrub credentials from events and traces.
-- **Daytona SDK imports stay in `daytona/`.** `scripts/check_codebase_tree.py` enforces this mechanically, along with the route-injection boundary and nested-ternary clarity.
-- **Generated contracts are owned by `make api-sync`.** Never hand-edit `openapi.yaml`, `tools/fleet-tui/src/generated/openapi.ts`, or `fleet-ui-chunk-validation.ts`; run `make api-check` after any HTTP contract change.
-- **Alembic owns live schema.** `create_tables` is restricted to explicit SQLite test/local helpers.
-- **Do not add** `/api/v1`, WebSocket execution, legacy-backend paths, auth, or ambient environment aliases.
+The enforced import map is `docs/reference/codebase-map.md` +
+[`scripts/check_codebase_tree.py`](../../scripts/check_codebase_tree.py) (`make check-codebase-tree`).
 
-## Python style
+## Fail-closed behavior
 
-- `uv` for everything: `uv run ...` instead of bare `python3` or `python`.
-- Ruff enforces F/E/W/I/N/B/UP/A/Q/T20/ARG/RUF/SIM/LOG rule families, line length 120, double quotes, Google-style docstrings (pydocstyle convention, enforced once D is enabled).
-- Type checking with `ty` (`make typecheck`); `src/fleet_rlm` is typed (`py.typed`).
-- Scripts follow `main(argv=None) -> int` + `argparse` and exit via `raise SystemExit(main())`; errors go to `sys.stderr`.
-- Sibling imports across `scripts/benchmarks/` and `scripts/optimize/` use the repo-root `sys.path` bootstrap; shared judge definitions live only in `scripts/benchmarks/judges.py`.
-- Credentialed scripts load `.env` with `dotenv.load_dotenv(..., override=False)` so process exports still win.
+Profiles, the interpreter factory, and the Workspace Agent handshake all abort when prerequisites are
+missing rather than degrading to weaker behavior. Startup claims eligible nonterminal run rows through
+an explicit provider-fence policy; a failed fence restores retryable ownership. When in doubt, add a
+failure, not a fallback.
 
-## TypeScript style (TUI)
+## Bounded budgets
 
-- All state mutations go through `store.dispatch` with pure reducers; no direct mutation.
-- One client protocol: the AI SDK UI v1 stream; `fleet-turn-stream.ts` enforces one start, one terminal, `[DONE]` last.
-- API errors use `FleetApiError` with `status`, `correlationId`, `code`.
-- Biome for lint/format, Vitest for tests, `tsc --noEmit` for typecheck.
-- Tests live beside their source level: `src/tests/` or `src/tui/tests/`.
+Every unbounded surface gets a cap: a 256 KiB aggregate byte budget for `read_session_history`, a 4 KiB
+workspace-memory digest per Turn, 10 MiB upload/artifact/URL caps, bounded deltas for streamed code and
+output, and a bounded turn-output budget for `SUBMIT`. Prefer explicit budgets over implicit growth.
 
-## Error handling
+## Sanitized public errors
 
-- Malformed request bodies fail as ordinary HTTP errors before the stream opens.
-- Post-stream failures emit closed `error` + `finish` chunks; a failed commit advances no history and releases owned resources.
-- The interpreter returns bounded corrective feedback on recoverable mistakes; a second consecutive identical no-progress repeat raises `RunNoProgressError` and terminates the Turn.
-- Memory and file mutations fail closed on unsafe paths, oversized inputs, or torn files, and never silently destroy prior content.
+Client-facing surfaces (prepare/startup errors, tool results, tool event views) return closed public
+messages. Never expose `str(exc)`, stack traces, provider paths, or credentials through the API or SSE.
+Tool events without a declared view expose identity, name, status, and a fixed failure message only.
 
-## Commit and validation workflow
+## Transport-neutral events
 
-- Use the default branch `dev-0.7` for the current Codex Cloud delivery sequence; never `main` or `master` for that work.
-- Run the full gate before commits when required: `make check`, `make check-security`, `make build-release`, `make check-release`, `git diff --check`.
-- Do not amend commits already pushed; use narrow follow-up commits.
-- Run `make check-docs` when docs, commands, Codex config, generated contracts, or scripts change.
-- Keep credentials and tokens out of the repository.
+Runtime events carry no transport knowledge. `src/fleet_rlm/api/sse.py` alone owns the public AI SDK
+UI v1 SSE projection, `src/fleet_rlm/api/ui_stream.py` owns the typed live chunk union, and
+`src/fleet_rlm/api/openapi.py` derives the contract from the same models. Product evidence flows
+`RuntimeEvents → SSE → TUI`; engineering traces stay in MLflow.
 
-See [Development workflow](how-to-contribute--development-workflow) and [Tooling](how-to-contribute--tooling) for the concrete cycle.
+## LLM access
+
+All LLM calls go through `dspy.LM` — never `litellm` directly in application code (the
+`[tool.uv].override-dependencies` pin `litellm>=1.87.0` is a security policy mechanism, enforced by
+`tests/unit/test_litellm_invariant.py`). Provider enums use wire-protocol spellings
+(`openai_responses`, `openai_chat_completion`, `anthropic_messages`), and LLM profiles stay flat
+(profile name, provider type, base endpoint, API key).
+
+## Generated contracts
+
+`make api-sync` owns `openapi.yaml`, `tools/fleet-tui/src/generated/openapi.ts`, and
+`tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`. Never hand-edit them; run
+`make api-check` after touching the HTTP contract. `make stream-sync` owns the TUI turn-stream fixture.
+
+## Testing conventions
+
+- Lane selection by marker: unit/contracts/e2e run in the default pytest lane (xdist capped at 2
+  workers via `PYTEST_XDIST_MAX_WORKERS`); `db`, `live_llm`, `live_daytona` are opt-in.
+- Private tests install the credential-free deterministic composition from
+  `src/fleet_rlm/composition/testing.py` explicitly; it is not a public runtime profile.
+- The default lanes mask local live credentials (`PYTEST_ISOLATED` in the `Makefile`).
+- TUI tests use vitest (`cd tools/fleet-tui && pnpm test`).
+
+See [Testing](how-to-contribute--testing) for the full lane map.
+
+## Documentation discipline
+
+Docs, generated contracts, and `.codex/` config move with implementation changes. `make check-docs`
+validates docs quality, the profile matrix, and agent-harness freshness. AGENTS.md files describe the
+current checkout only and are edited deliberately, not as a side effect.
+
+## Git and PR conventions
+
+`main` is protected; changes land through pull requests against `origin/main`, never direct pushes.
+Commit messages follow the scope-based conventional style already in history
+(`feat(daytona):`, `fix(rlm):`, `chore(release):`, ...). See [Development workflow](how-to-contribute--development-workflow).

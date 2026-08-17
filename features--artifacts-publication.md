@@ -1,81 +1,91 @@
-# Artifacts publication
+# Artifact publication
+
 Active contributors: Zachary BENSALEM
-
-
-Artifacts are the durable, published outputs of a Run. This page covers how a private Artifact Candidate becomes a committed Artifact, the atomic publication boundary, reads, and the TUI download validation. See [attachments](features--attachments) for input files and [workspace files](features--workspace-files) for Session Workspace state.
 
 ## Purpose
 
-During a Turn the RLM may produce outputs worth keeping: reports, generated data, or other deliverables. Fleet separates the private, tentative output inside the Run from the public, committed Artifact. Publication is atomic and commit-gated: an Artifact only becomes visible if the Turn commits, and a failed commit leaves no public Artifact row.
+Artifacts are the durable, addressable outputs of a Run: text, markdown, or
+JSON results that survive the sandbox and can be downloaded later by id.
+The publication contract is strict about one thing: nothing becomes public
+until the Turn commits. Catalog and storage detail lives in
+[systems/artifacts](systems--artifacts).
 
 ## How it works
 
-### Artifact Candidates
+### Candidate staging during the Run
 
-Inside a Run, the RLM (or a Tool) stages private bytes as an Artifact Candidate. A Candidate records an opaque id, its session and Run ownership, kind (`text`, `markdown`, or `json`), title, media type, byte size, SHA-256, a staging path, and a UUID-unique durable path. Candidates are private Run state until promotion.
+While the RLM executes, it can publish Artifact Candidates directly into the
+Session Workspace through workspace tools. A candidate
+(`ArtifactCandidate` in `src/fleet_rlm/artifacts/models.py`) records
+ownership (user, workspace, session, run), kind (`text`, `markdown`,
+`json`), size, a SHA-256 checksum, a private staging path, and the durable
+path it wants to occupy. Candidates stay private: they are not Artifacts and
+are not visible through the API.
 
-### Promotion at commit
+### Promotion at Turn Commit only
 
-`RunLifecycle.finish()` promotes candidates only when the outcome succeeds:
+`RunLifecycle.finish()` is the single owner of promotion. Inside the atomic
+commit window it validates the whole candidate batch through
+`ArtifactPromotion.validate` (`src/fleet_rlm/artifacts/promotion.py`),
+which rejects candidates with wrong ownership, duplicate ids or locations,
+identical staging and durable paths, traversal-shaped paths, sizes outside
+1 byte to the configured cap (`max_artifact_bytes`, default 10 MiB in
+`src/fleet_rlm/config.py`), or malformed checksums. Only after the full
+batch validates does the lifecycle:
 
-1. **Validate.** `ArtifactPromotion.validate()` checks candidate ownership, unique ids and locations, that staging and durable paths differ, safe paths (no `..`, backslash, or NUL), a valid size within `max_artifact_bytes` (default 10485760), and a well-formed 64-hex SHA-256.
-2. **Read and verify.** Candidate bytes are read from the Run's artifact sink and checked against the recorded size and checksum. A mismatch raises an integrity error and the Turn does not commit.
-3. **Publish bytes.** Verified bytes are written to the UUID-unique durable path.
-4. **Commit metadata atomically.** The Artifact metadata commits in the same transaction as the Turn Commit. This is the only publication boundary: before the commit the bytes are private staging; after the commit the Artifact is public.
-5. **Clean up staging.** Staged candidates are removed after commit (or handed to the cleanup supervisor).
+1. read each staged candidate through a bounded `RunArtifactSink`;
+2. re-verify size and SHA-256 against the candidate metadata;
+3. write verified bytes to the durable location; and
+4. write the catalog rows inside the same commit transaction.
 
-```mermaid
-sequenceDiagram
-    participant Run as RLMRunner/Tool
-    participant L as RunLifecycle.finish()
-    participant P as ArtifactPromotion
-    participant Vol as Volume Scope
-    participant DB as Turn/Artifact commit
-    Run-->>L: ArtifactCandidates
-    L->>P: validate(candidates)
-    P-->>L: validated
-    L->>Vol: read + verify candidate bytes
-    L->>Vol: write to durable path
-    L->>DB: commit Turn + artifact metadata
-    DB-->>L: CommittedTurnReceipt
-    L->>Vol: remove staging
-    L-->>Run: artifacts in receipt
-```
+A commit that fails after some durable bytes were written rolls back the
+writes in reverse order, so orphan bytes from a failed commit are removed,
+not left to be garbage-collected later. Events about promoted artifacts ride
+the normal event stream as `artifact` kind; see
+[canonical events](features--canonical-events).
 
-### Reads
+### Public read
 
-- `GET /api/artifacts/{artifact_id}` returns the Artifact metadata.
-- `GET /api/artifacts/{artifact_id}/content` returns the bytes with integrity headers: `ETag` set to the quoted SHA-256, `Content-Length`, `Content-Disposition`, and `X-Content-Type-Options: nosniff`.
+Committed Artifacts are readable by opaque id only:
 
-### TUI download validation
+- `GET /api/artifacts/{artifact_id}` returns `ArtifactRef` metadata
+  (`src/fleet_rlm/api/routes/artifacts.py`).
+- `GET /api/artifacts/{artifact_id}/content` streams the bytes with the
+  recorded media type, a sanitized download filename derived from kind and
+  title, an `ETag` holding the quoted SHA-256, and
+  `X-Content-Type-Options: nosniff`.
 
-The terminal client downloads an Artifact with `artifact <uuid> --output <path>`. `saveArtifact()` in `src/fleet-tui/src/cli-core.ts` reads the `content-length` and `ETag` headers, streams the body to a temporary `.part` file while hashing SHA-256, then verifies that the byte size and digest match before atomically renaming the temp file over the destination. Any mismatch discards the partial file.
+`ArtifactReader` in `src/fleet_rlm/artifacts/reader.py` scopes every lookup
+to the caller's workspace, re-verifies bytes against the stored checksum on
+read, and reports integrity failures as 404 rather than serving corrupt
+content. Storage references never leave the module.
 
-## Failure semantics
+### Verified CLI download
 
-- A failed metadata commit may leave GC-eligible orphan bytes, but never a public Artifact row.
-- A failed `RunLifecycle.finish()` rolls back durable paths and staging in reverse order and settles the claim as failed.
-- Artifact Candidate bytes are verified before any durable write, so a corrupted candidate fails the commit rather than publishing bad bytes.
+The terminal client's download lane (`tools/fleet-tui/src/cli-core.ts`,
+`fleet artifact <uuid> --output <path>`) downloads the bytes, hashes them
+locally with SHA-256, compares against the server-provided checksum, and
+only then atomically saves the file, printing
+`Saved verified artifact to <path>`. A mismatch fails the command without
+writing the target file.
 
 ## Integration points
 
-- `src/fleet_rlm/chat/run_lifecycle.py` owns promotion, commit, and rollback.
-- `src/fleet_rlm/artifacts/promotion.py` is `ArtifactPromotion` and the `RunArtifactSink` protocol.
-- `src/fleet_rlm/api/routes/artifacts.py` owns the metadata and content routes.
-- `src/fleet_rlm/tools/fleet-tui/src/cli-core.ts` owns the CLI download validation.
-
-## Entry points for modification
-
-- To change the artifact size cap, edit `max_artifact_bytes` in `src/fleet_rlm/config.py`.
-- To change validation policy, edit `ArtifactPromotion` in `src/fleet_rlm/artifacts/promotion.py`.
-- To change the artifact routes, edit `src/fleet_rlm/api/routes/artifacts.py`.
+- [Turn execution](features--turn-execution): promotion happens inside the commit
+  stage of `RunLifecycle.finish()`.
+- [systems/files-workspace](systems--files-workspace):
+  candidates stage through Session Workspace publication.
+- [Attachments](features--attachments): the input-side counterpart with the same
+  volume-plus-catalog split and checksum discipline.
+- [primitives/artifacts-and-attachments](primitives--artifacts-and-attachments):
+  the shared domain types.
 
 ## Key source files
 
-| File | Role |
+| Path | Role |
 | --- | --- |
-| `src/fleet_rlm/chat/run_lifecycle.py` | Promotion, atomic commit, rollback |
-| `src/fleet_rlm/artifacts/promotion.py` | Candidate validation and `RunArtifactSink` |
-| `src/fleet_rlm/api/routes/artifacts.py` | Metadata and content endpoints |
-| `src/fleet_rlm/artifacts/models.py` | `ArtifactCandidate`, `ArtifactRef` |
-| `src/fleet_rlm/tools/fleet-tui/src/cli-core.ts` | TUI download verification |
+| `src/fleet_rlm/artifacts/models.py` | `ArtifactCandidate`, `ArtifactRef`, kinds and media types |
+| `src/fleet_rlm/artifacts/promotion.py` | Pure batch validation policy before durable writes |
+| `src/fleet_rlm/artifacts/reader.py` | Scoped, integrity-checked reads of committed Artifacts |
+| `src/fleet_rlm/api/routes/artifacts.py` | Metadata and content routes with integrity headers |
+| `tools/fleet-tui/src/cli-core.ts` | Verified, atomic artifact download in the terminal client |

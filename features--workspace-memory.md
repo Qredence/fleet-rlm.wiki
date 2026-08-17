@@ -1,67 +1,94 @@
 # Workspace memory
 Active contributors: Zachary BENSALEM
 
-
-Workspace memory is the operator-facing durable record an RLM keeps across Turns and sandbox replacements. It is not Session History and it is not an Artifact; it is a workspace-wide plain-text log the model can read, search, edit, and forget through host tools.
-
 ## Purpose
 
-A fresh native `dspy.RLM` runs for each Turn and has no memory of prior Turns. Workspace memory gives that fresh agent a cross-session store it can consult when prior learnings matter. The store survives failed Runs and Daytona sandbox replacement because it lives in the mounted Workspace Volume, not in the Run lifecycle. Operators use it for stable preferences, workflows, and project facts; the model writes it through the same host tools operators do.
-
-The canonical store is one file, `memory/MEMORIES.md`, under the mounted Workspace Volume root. A legacy root `MEMORIES.md` is migrated into `memory/` on first open, once per process, never losing content.
+Workspace Memory is a durable, human-browsable log of learnings that survive Sessions and Sandbox
+replacement: user preferences, workflow conventions, project facts. It lives in one file,
+`memory/MEMORIES.md`, under the Workspace Volume root (a legacy root `MEMORIES.md` migrates there
+on first open, never losing content). It is deliberately separate from Session History: history is
+the committed conversation between user and assistant, while memory is an explicit, addressable
+record that the user asked to keep (or policy allowed an agent to promote). Memory writes are
+immediate and independent of Turn Commit, so a cancelled Turn never silently drops a recorded
+learning.
 
 ## How it works
 
-Workspace memory is a line-oriented log. Each line after an optional `# Fleet Memory v2` header is one record in a canonical v1, v2, or v3 shape. Provenance-aware v3 records carry fixed `id`, `source`, and `updated` metadata plus optional `supersedes`; normal explicit-user writes produce v3. Legacy v1/v2 rows stay human-editable and project as `legacy_unknown`. Every listed entry has one addressable id: v3 stores a fresh id and v1 derives one from its canonical text plus occurrence, so a cursor always names one physical row.
+The canonical store is a markdown log. Each record is one line of the form
+`- [ISO-UTC] **Category** <!-- id:8hex source:... updated:... [supersedes:...] -->: learning`,
+with three accepted shapes defined in `src/fleet_rlm/files/memory_models.py`:
+
+- v1 rows have no metadata comment. They derive a stable id from their canonical text (plus an
+  occurrence suffix for exact duplicates, so repeated legacy rows stay separately pageable).
+- v2 rows persist just `id`.
+- v3 rows add provenance: `source` (`user_explicit`, `agent_candidate`, `operator_import`, or
+  `legacy_unknown`), `updated`, and optional `supersedes`. Every new `remember` write is v3 with a
+  fresh id; editing a legacy row upgrades it to v3 while preserving id and original timestamp.
+  A supersession edge must target one existing active record and cannot self-reference; a
+  superseded row stays in the log but leaves the active view.
+
+`WorkspaceMemoryToolHost` in `src/fleet_rlm/files/memory_tools.py` exposes the user-facing tool
+surface: `read_workspace_memory` (bounded tail read), `remember` and its back-compat alias
+`update_workspace_memory`, `list_memories` (chronological pages, limit up to 256, cursor is a
+memory id), `search_memories` (deterministic lexical ranking over the active view, capped at 32
+results with a 256-byte query bound), `edit_memory` (replace one learning in place), and `forget`
+(remove exactly one row by id). Several guarantees are load-bearing:
+
+- `remember` is idempotent for the same record: the mounted agent matches on exact
+  (timestamp, category, learning) and returns the existing id instead of appending a duplicate.
+- Duplicate persisted ids anywhere in the file fail closed; the store refuses to page or mutate
+  over ambiguous identity rather than picking an arbitrary row.
+- Edit and forget perform one mounted-agent read/validate/compose/publish operation behind a
+  zero-byte `memory/MEMORIES.md.lock` advisory lock, so concurrent turns (and independent Fleet
+  processes sharing the Volume) serialize on the file, not on a host-local mutex.
+- Reads are tolerant: malformed lines (humans edit this file) are skipped with a warning count
+  bounded at 64; writes are strict and validate the exact record shape before any publish
+  (`validate_workspace_memory_record`).
+
+On top of the tools, every Turn receives an automatic digest:
+`read_workspace_memory_injection_digest` in `src/fleet_rlm/daytona/workspace_memory.py` composes
+up to 4 KiB (`WORKSPACE_MEMORY_INJECTION_TAIL_BYTES`) of whole canonical records into the Turn's
+`session_context` as the `workspace_memory tail`. It takes up to four lexically relevant matches
+against the request text first, then the newest active records, deduplicated by id, degrading to a
+recency-only tail when search is unavailable. Relevant and recent learnings are therefore in
+context without a tool call; the digest never lowers the configured cap and never includes
+malformed lines.
+
+All durable mutations run through the mounted Workspace Agent (`memory_append`, `memory_edit`,
+`memory_delete`, `memory_migrate` operations in
+`src/fleet_rlm/daytona/workspace_agent_runtime.py`) with the same capability-ordered publication
+fallbacks as workspace files: atomic `os.replace`, direct `O_TRUNC` overwrite, then
+unlink-and-recreate with best-effort restoration of prior bytes on failure.
 
 ```mermaid
-flowchart TD
-    RLM[dspy.RLM] -->|read_workspace_memory| MEM[(memory/MEMORIES.md)]
-    RLM -->|remember| MEM
-    RLM -->|list_memories| MEM
-    RLM -->|search_memories| MEM
-    RLM -->|edit_memory| MEM
-    RLM -->|forget| MEM
-    MEM -->|tail_read / paged read| STORE[DaytonaWorkspaceMemoryStore]
-    STORE -->|mounted-agent lock + fsync rewrite| AGENT[Workspace agent<br/>memory_append / memory_edit / memory_delete]
-    STORE -->|<= 4 KiB relevant + recent| DIGEST[Turn session_context digest]
-    DIGEST --> RLM
+graph TD
+  RLM[dspy.RLM] -->|remember / edit_memory / forget / search| H[WorkspaceMemoryToolHost]
+  PREP[Turn preparation] -->|injection digest 4 KiB| CTX[session_context]
+  H --> S[DaytonaWorkspaceMemoryStore]
+  CTX -.->|same store| S
+  S -->|memory_append / memory_edit / memory_delete| WA[workspace agent + MEMORIES.md.lock]
+  WA --> F[(memory/MEMORIES.md)]
 ```
-
-Key semantics:
-
-- **Remember is durable and idempotent.** An append is one fsync'd mounted-agent operation. Repeating the same record is idempotent, and duplicate persisted ids fail closed rather than being silently skipped.
-- **Edit and forget are one read-modify-publish operation.** Both run behind `memory/MEMORIES.md.lock` advisory locking. `edit_memory` preserves the id and timestamp and upgrades a legacy row to v3; `forget` removes exactly one row by id.
-- **Publication degrades gracefully.** Atomic `os.replace` is preferred, then `O_TRUNC` overwrite, then unlink-and-recreate, restoring on failure so content is never silently destroyed.
-- **Reads are tolerant, writes are strict.** Malformed lines are skipped with a bounded warning count; writes validate the whole shape and reject anything else.
-- **Every Turn gets a bounded digest.** Turn preparation injects up to 4 KiB of relevant plus recent active records into `session_context`. The composition is query-sensitive: `search_memories` matches first, then newest active records, deduplicated by id.
-- **The active-memory view hides superseded targets without deleting them.** `search_memories` and the digest use the active view; forgetting a superseder reactivates what it replaced.
-
-Capacity bounds: `WORKSPACE_MEMORY_BYTE_BUDGET` is 256 KiB for reads, one record is capped at 4 KiB, and `max_upload_bytes` caps the whole file. Read/write and edit/forget appends are serialized process-locally; appends from multiple Fleet host processes are not coordinated.
 
 ## Integration points
 
-- Tools are bound per Turn by `WorkspaceMemoryToolHost.as_tools()` in `src/fleet_rlm/files/memory_tools.py` and exposed through the runtime execution spec alongside the fixed core tool set.
-- Turn preparation builds the bounded digest in the session-context path used by every Signature, so memory context is always available to the model.
-- The Daytona store goes through the mounted Workspace agent in `src/fleet_rlm/daytona/workspace_agent.py`; the runtime-neutral port is `WorkspaceMemoryStore` in `src/fleet_rlm/files/memory_models.py`.
-- Tool events project bounded allowlisted metadata (ids, counts, byte sizes) for the SSE stream, never full record bodies.
-- Memory Candidate promotion writes new records through this same store as `agent_candidate` source rows; see [Memory candidates](features--memory-candidates).
-
-## Entry points for modification
-
-- Change the store operations, migration, or publication fallback in `src/fleet_rlm/daytona/workspace_memory.py`.
-- Add or change a Tool, its description, or its event view in `src/fleet_rlm/files/memory_tools.py`.
-- Change record shapes, validation, or budget constants in `src/fleet_rlm/files/memory_models.py`.
-- Change how the Turn digest is composed in `src/fleet_rlm/daytona/workspace_memory.py` and where it is injected into `session_context`.
+- Supersession feeds search and the digest: `search_memories` and the injection digest operate on
+  the active view, so a newer record can hide its superseded target without deleting history;
+  forgetting the superseder reactivates the old record.
+- Memory tool event views project only bounded metadata (ids, categories, byte counts); learning
+  text never appears in tool telemetry.
+- Autonomous agent-written memories do not use `remember`; they travel the candidate pipeline
+  described in [Memory candidates](features--memory-candidates).
+- The `/api/volume/tree` route can expose the `memory/` path read-only for browsing.
 
 ## Key source files
 
 | File | Role |
-| --- | --- |
-| `src/fleet_rlm/daytona/workspace_memory.py` | Daytona mounted-store implementation, migration, digest, read/write/edit/delete. |
-| `src/fleet_rlm/files/memory_tools.py` | DSPy host Tools and their event views. |
-| `src/fleet_rlm/files/memory_models.py` | Record models, validation, budgets, and the runtime-neutral `WorkspaceMemoryStore` port. |
-| `src/fleet_rlm/daytona/workspace_agent.py` | Mounted Workspace agent operations the store delegates to. |
-| `src/fleet_rlm/chat/session_context.py` | Session metadata manifest passed to the RLM. |
+|---|---|
+| `src/fleet_rlm/files/memory_models.py` | Record shapes v1/v2/v3, validation, parsing, digest, store protocol |
+| `src/fleet_rlm/files/memory_tools.py` | Tool host: read, remember, list, search, edit, forget, event views |
+| `src/fleet_rlm/daytona/workspace_memory.py` | Daytona store, per-Turn injection digest, legacy migration |
+| `src/fleet_rlm/daytona/workspace_agent_runtime.py` | In-Sandbox memory operations with lock and inode fencing |
 
-Related: [Memory candidates](features--memory-candidates), [Workspace files](features--workspace-files), [Turn execution](features--turn-execution), and the [Workspace memory system](systems--workspace-memory).
+See [Workspace memory](systems--workspace-memory) for the systems-level store design, and
+[Workspace files](features--workspace-files) for the shared mounted-agent machinery.

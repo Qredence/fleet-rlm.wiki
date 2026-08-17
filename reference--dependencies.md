@@ -1,109 +1,105 @@
 # Dependencies
-Active contributors: Zachary BENSALEM
 
+Every dependency pin in `pyproject.toml` and
+`tools/fleet-tui/package.json` as shipped, plus the security-driven
+`[tool.uv]` override policy. Version bounds are quoted verbatim. For upgrade
+debt and stale pins, see
+[cleanup-opportunities/dependency-freshness](cleanup-opportunities--dependency-freshness).
 
-The Python backend dependencies are declared in `pyproject.toml`; the TypeScript pi-tui client dependencies are declared in `tools/fleet-tui/package.json`. This page lists the runtime dependency table with version constraints and purpose, the optional extras, the uv override-dependencies with reasons, the TUI dependency table, and the toolchain versions.
+## Python runtime dependencies (20)
 
-## Purpose
+Project `fleet-rlm` 0.7.1, `requires-python = ">=3.11,<3.14"`.
 
-The project pins a specific, validated dependency set: DSPy 3.3.x for the native RLM contract, FastAPI 0.141.1 exactly, the Daytona SDK 0.202.0 exactly, and MLflow for tracing. uv overrides force patched floors on transitive packages to resolve CVEs and API gaps. Knowing the exact constraints and why they exist matters when bumping any package.
+### DSPy / LLM
 
-## Python runtime dependencies
+| Package | Bound | Why notable |
+|---|---|---|
+| `dspy` | `>=3.3.0,<3.4` | Only LLM access path; native `dspy.RLM` contract. `assert_dspy_version()` accepts 3.3.x patches and rejects other minors |
+| `packaging` | `>=24,<27` | Version parsing for the DSPy pin check |
+| `mlflow` | `>=3.15,<4` | MLflow 3 tracing: DSPy autolog plus Databricks tracking backend |
 
-Declared under `[project] dependencies` in `pyproject.toml`.
+### Sandboxed execution
 
-| Package | Version constraint | Purpose |
-| --- | --- | --- |
-| `dspy` | `>=3.3.0,<3.4` | Native RLM and SandboxSerializable contracts; `assert_dspy_version()` accepts 3.3.x patches only |
-| `packaging` | `>=24,<27` | Version comparison and constraint helpers |
-| `daytona` | `==0.202.0` | Sandboxed execution and interpreter leases |
-| `aiosqlite` | `>=0.20.0` | Async SQLite driver for test/local persistence |
-| `alembic` | `>=1.18.5,<2` | Live schema migrations |
-| `asyncpg` | `>=0.31.0,<1` | PostgreSQL driver for live persistence |
-| `psycopg` | `>=3.3.4,<4` | PostgreSQL binary support (server extra) |
-| `pydantic` | `>=2.13.4,<3` | Typed settings, models, DTOs |
-| `pydantic-settings` | `>=2.14.2,<3` | Settings model base |
-| `python-dotenv` | `>=1.2.2` | Load the repository `.env` |
-| `pyyaml` | `>=6.0.3,<7` | YAML parsing |
-| `sqlalchemy[asyncio]` | `>=2.0.51,<3` | ORM and async sessions |
-| `fastapi[standard]` | `==0.141.1` | Web API surface; pinned exactly for reproducible installs |
-| `uvicorn` | `>=0.47.0,<1` | ASGI server |
-| `httpx2` | `>=2.5.0` | HTTP client |
-| `httpx` | `>=0.28,<1` | Pooled client for the Daytona tool broker poll/fulfill loop; transitive via the SDK |
-| `urllib3` | `>=2.7,<3` | Host-side public URL Tools with pinned addresses and bounded responses |
-| `mlflow` | `>=3.15,<4` | DSPy autolog and Databricks tracing backend |
-| `tomlkit` | `>=0.13,<1` | Editable non-secret policy writes |
+| Package | Bound | Why notable |
+|---|---|---|
+| `daytona` | `==0.202.0` | Exact pin; SDK imports confined to `src/fleet_rlm/daytona/` |
+| `httpx` | `>=0.28,<1` | Pooled client for the Daytona tool broker poll/fulfill loop; transitive via the SDK but declared direct |
+| `httpx2` | `>=2.5.0` | Additional HTTP client used by the web layer |
 
-Note: `litellm` is not a direct dependency of fleet-rlm; it is installed only as DSPy's transitive dependency and is forced to a patched floor through a uv override.
+### Web
 
-## Optional extras
+| Package | Bound | Why notable |
+|---|---|---|
+| `fastapi[standard]` | `==0.141.1` | Exact pin (latest PyPI release as of Jul 2026) for reproducible installs; bumps are deliberate |
+| `uvicorn` | `>=0.47.0,<1` | ASGI server for `serve-api` and `fleet web` |
+| `urllib3` | `>=2.7,<3` | Host-side public URL tools: validated addresses, bounded streaming, no ambient proxy config |
 
-Declared under `[project.optional-dependencies]` and mirrored in `[dependency-groups]`.
+### Persistence
+
+| Package | Bound | Why notable |
+|---|---|---|
+| `sqlalchemy[asyncio]` | `>=2.0.51,<3` | ORM + async engine for all durable tables |
+| `alembic` | `>=1.18.5,<2` | Sole schema-evolution path |
+| `asyncpg` | `>=0.31.0,<1` | PostgreSQL driver (Lakebase) |
+| `psycopg` | `>=3.3.4,<4` | Sync Postgres driver for Alembic/CLI paths |
+| `aiosqlite` | `>=0.20.0` | Local SQLite dev/test driver |
+| `pydantic` | `>=2.13.4,<3` | API schemas and the durable `AssistantPart` union |
+| `pydantic-settings` | `>=2.14.2,<3` | Settings plumbing |
+| `python-dotenv` | `>=1.2.2` | `.env` fallback for named policy references |
+| `pyyaml` | `>=6.0.3,<7` | YAML parsing (skills, runbooks) |
+
+### Observability and misc
+
+| Package | Bound | Why notable |
+|---|---|---|
+| `posthog` | `>=7.39.1,<8` | Policy-controlled product analytics; absent token disables silently |
+| `tomlkit` | `>=0.13,<1` | Comment-preserving roundtrip for the loopback policy editor |
+
+## [tool.uv] override-dependencies (9)
+
+Resolution-time floors and pins that exist because transitive metadata is
+unsafe or missing features. The seven advisory-driven floors plus LiteLLM and
+the gepa git pin:
+
+| Override | Bound / pin | Rationale |
+|---|---|---|
+| `aiohttp` | `>=3.13.4` | LiteLLM 1.83.x pins older vulnerable releases; force patched floor |
+| `idna` | `>=3.16` | `idna.encode()` bypass advisory |
+| `mako` | `>=1.3.12` | `<=1.3.11` TemplateLookup traversal via Windows backslash URIs |
+| `python-dotenv` | `>=1.2.2` | Patched floor (kept in overrides and direct deps) |
+| `gitpython` | `>=3.1.50` | `<=3.1.49` `config_writer()` newline injection |
+| `starlette` | `>=1.3.1` | Form-limit DoS and request URL hostname parsing advisories |
+| `litellm` | `>=1.87.0` | Policy mechanism only: installed transitively via DSPy (3.2.x line pins `<=1.82.6` but `>=1.83.7` resolves 7 CVEs); `>=1.87.0` chosen. Fleet never imports litellm from `src/`; LLM access goes through `dspy.LM` |
+| `urllib3` | `>=2.7.0` | Redirect header leak and streaming decompression issues in `<2.7.0` |
+| `gepa` | `git+https://github.com/gepa-ai/gepa@0310bb7b...` | The dspy 3.3.0 lock declares `gepa[dspy]==0.1.1`, but the optimizer lane needs the omni API (`optimize_best_of` / `gepa.oa` engines), which exists only on gepa's main branch as of 2026-08. The Turn path never invokes `dspy.GEPA`; coexistence is validated by `make check`. Revisit when the DSPy constraint moves or a PyPI release ships the omni API |
+
+## Extras
+
+`[project.optional-dependencies]` and the mirrored `[dependency-groups]`
+(except where noted):
 
 | Extra | Packages | Purpose |
-| --- | --- | --- |
-| `dev` | `pre-commit>=4.6.0`, `pytest>=9.1.1`, `pytest-asyncio>=1.3.0`, `pytest-cov>=7.1,<8`, `pytest-timeout>=2.4.0`, `pytest-xdist>=3.5.0`, `ruff>=0.16.1`, `ty>=0.0.65` | Linting, type checking, and testing |
-| `server` | `psycopg[binary]>=3.3.4,<4`, `uvicorn[standard]>=0.47.0,<1` | Production server deployment |
-| `benchmark` | `databricks-agents>=1.5` | Benchmark runs |
-| `optimize` | `gepa>=0.1.1` | Offline signature-optimization lane |
-
-## uv overrides
-
-Declared under `[tool.uv] override-dependencies` in `pyproject.toml`. These force patched floors on transitive packages.
-
-| Package | Constraint | Reason |
-| --- | --- | --- |
-| `aiohttp` | `>=3.13.4` | LiteLLM 1.83.x pins older vulnerable releases; keep the resolver on patched floors |
-| `idna` | `>=3.16` | `idna.encode()` bypass advisory; force a patched release family |
-| `mako` | `>=1.3.12` | `mako <=1.3.11` allows TemplateLookup traversal with Windows backslash URIs |
-| `python-dotenv` | `>=1.2.2` | Patched floor |
-| `gitpython` | `>=3.1.50` | `gitpython <=3.1.49` allows `config_writer()` newline injection |
-| `starlette` | `>=1.3.1` | Form-limit DoS and request URL hostname parsing advisories below 1.3.1 |
-| `litellm` | `>=1.87.0` | DSPy 3.2.x pins `litellm<=1.82.6`; >=1.83.7 resolves 7 CVEs; fleet-rlm imports no litellm directly |
-| `urllib3` | `>=2.7.0` | Redirect header leak and streaming decompression issues below 2.7.0 |
-| `gepa` | git pin `0310bb7b4952d4695718f9f557e450fd6781301e` | The DSPy 3.3.0 lock declares `gepa[dspy]==0.1.1`, but the optimizer lane needs the omni API, available only on the gepa main branch as of 2026-08 |
+|---|---|---|
+| `dev` | `pre-commit>=4.6.0`, `pytest>=9.1.1`, `pytest-asyncio>=1.3.0`, `pytest-cov>=7.1,<8`, `pytest-timeout>=2.4.0`, `pytest-xdist>=3.5.0`, `ruff>=0.16.3`, `ty>=0.0.71` | Lint, typecheck, and the fast test lane (xdist capped at 2 workers) |
+| `server` | `psycopg[binary]>=3.3.4,<4`, `uvicorn[standard]>=0.47.0,<1` | Production serving footprint |
+| `benchmark` | `databricks-agents>=1.5` | Prime Oolong benchmark lane |
+| `optimize` | `gepa>=0.1.1` | Offline signature optimization; resolved to the git commit above via the override |
 
 ## TUI dependencies
 
-Declared in `tools/fleet-tui/package.json`. The TUI requires Node `>=22.19.0` and pnpm.
+`tools/fleet-tui/package.json` (`@qredence/fleet-tui` 0.1.0, private, Node
+>= 22.19, pnpm 10.33.2): 2 runtime, 6 dev.
 
-| Dependency | Version | Kind | Purpose |
-| --- | --- | --- | --- |
-| `@earendil-works/pi-tui` | `0.84.0` | runtime | pi-tui terminal UI library |
-| `highlight.js` | `10.7.3` | runtime | Code syntax highlighting |
-| `@biomejs/biome` | `2.5.5` | dev | Formatting and linting |
-| `@types/node` | `22.20.1` | dev | Node type definitions |
-| `openapi-typescript` | `7.13.0` | dev | Generates HTTP types from OpenAPI |
-| `tsx` | `4.23.1` | dev | Run TypeScript directly |
-| `typescript` | `5.9.3` | dev | Type checking |
-| `vitest` | `4.1.10` | dev | Unit tests |
+| Package | Version | Role |
+|---|---|---|
+| `@earendil-works/pi-tui` | `0.84.0` (runtime) | Only renderer; alternate-screen ScrollView, editor, theming |
+| `highlight.js` | `10.7.3` (runtime) | Syntax highlighting for code/output cards |
+| `typescript` | `5.9.3` (dev) | Language and `tsc --noEmit` typecheck |
+| `tsx` | `4.23.1` (dev) | Direct TypeScript execution for the CLI and benches |
+| `vitest` | `4.1.10` (dev) | Unit test runner |
+| `@biomejs/biome` | `2.5.8` (dev) | Format + lint |
+| `openapi-typescript` | `7.13.0` (dev) | Generates `src/generated/openapi.ts` from `openapi.yaml` via `make api-sync` |
+| `@types/node` | `22.20.1` (dev) | Node typing |
 
-The package manager is `pnpm@10.33.2`. Generated types in `tools/fleet-tui/src/generated/` are produced by `make api-sync` and must not be hand-edited.
-
-## Toolchain
-
-| Tool | Version constraint / config |
-| --- | --- |
-| Python | `>=3.11,<3.14` (requires-python) |
-| uv | Package manager; `uv sync --all-extras --dev` |
-| ruff | `>=0.16.1`; `[tool.ruff]` line-length 120, target `py311` |
-| ty | `>=0.0.65`; `[tool.ty.src]` excludes tests/scripts/notebooks and the remote workspace agent |
-| pytest | `>=9.1.1`; `[tool.pytest.ini_options]` markers, 30s timeout, xunit1 junit family |
-| pre-commit | `>=4.6.0` |
-| biome | `2.5.5` (TUI) |
-| vitest | `4.1.10` (TUI) |
-| tsc | `5.9.3` (TUI) |
-| pnpm | `10.33.2` (TUI) |
-| Node | `>=22.19.0` (TUI) |
-
-Coverage floor is 75% (`[tool.coverage.report] fail_under = 75`). Pytest markers are `unit`, `integration`, `contracts`, `db`, `e2e`, `benchmark`, `live_llm`, and `live_daytona`.
-
-## Key source files
-
-| File | Role |
-| --- | --- |
-| `pyproject.toml` | Python dependencies, extras, uv overrides, toolchain config. |
-| `tools/fleet-tui/package.json` | TUI runtime and dev dependencies, scripts. |
-| `tools/fleet-tui/src/generated/openapi.ts` | Generated HTTP types (do not hand-edit). |
-
-See [Configuration system](systems--configuration) for how the toolchain validates policy, and [Glossary](overview--glossary) for terminology.
+Related: [applications/fleet-tui](applications--fleet-tui) for the
+client architecture and the generated-artifact rules.

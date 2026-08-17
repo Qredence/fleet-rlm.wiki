@@ -1,105 +1,85 @@
 # Recursive calls
-Active contributors: Zachary BENSALEM
 
-
-`RecursiveRLMExecutor` in `src/fleet_rlm/rlm/recursive_calls.py` lets the Root RLM delegate bounded subproblems to fresh child RLMs. The Root receives the `rlm_query` and `rlm_query_batched` Tools; a child receives only `rlm_query` plus the native semantic sub-LM tools. Fleet supports exactly one native recursive child level (`RLM_NATIVE_CHILD_DEPTH = 1`), after which a request falls back to a bounded Sub-LM answer and never allocates another child sandbox. See the [Recursive turns feature](features--recursive-turns) for the operator-facing policy.
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
-- Give the Root a bounded delegation path for self-contained subproblems that need their own iterative Python exploration.
-- Reserve the shared call budget atomically under a lock, bound prompts, and cap sibling concurrency.
-- Isolate each child with a copied LM runtime and a fresh disposable Sandbox lease.
-- Treat child outputs as evidence, never final answers; Root verifies and remains the only `SUBMIT` authority.
+`src/fleet_rlm/rlm/recursive_calls.py`, `src/fleet_rlm/rlm/recursive_batch.py`, and `src/fleet_rlm/rlm/child_runtime.py` implement bounded recursive child RLM execution. When the selected TOML profile enables recursion, the Root RLM gains `rlm_query(prompt)` and the Root-only `rlm_query_batched(prompts)` tools. Each call provisions a fresh native child `dspy.RLM` behind a dedicated child runtime lease, returns the child's verified answer to Root as evidence, and strictly cleans up before Root may commit. User-facing behavior is covered in [Recursive turns](features--recursive-turns); this page covers the implementation.
 
 ## Directory layout
 
 ```
 src/fleet_rlm/rlm/
-├── recursive_calls.py        # RecursiveRLMExecutor, options, budget, depth fallback
-├── recursive_batch.py        # run_reserved_batch, RecursiveCallReservation
-├── child_runtime.py          # ChildRuntimeFactory / ChildRuntimeLease protocol
-├── delegation_metrics.py     # thread-safe delegation counters
-├── routing_eval.py           # routing classification and scoring
-└── provider_probe.py         # Root LM compatibility probe
-src/fleet_rlm/daytona/
-└── recursive_child_runtime.py  # disposable child Sandboxes, admission, cleanup
+├── recursive_calls.py   # RecursiveRLMExecutor, RecursiveRLMOptions, RecursiveCallSummary, RLM_NATIVE_CHILD_DEPTH
+├── recursive_batch.py   # run_reserved_batch: bounded ThreadPool scheduling for reserved child work
+└── child_runtime.py     # ChildRuntimeLease protocol, ChildRuntimeFactory, cleanup/authorization errors
 ```
 
 ## Key abstractions
 
-| Type | File | Description |
-| --- | --- | --- |
-| `RecursiveRLMExecutor` | `src/fleet_rlm/rlm/recursive_calls.py` | Creates `rlm_query` / `rlm_query_batched` Tools and runs child calls |
-| `RecursiveRLMOptions` | `src/fleet_rlm/rlm/recursive_calls.py` | `enabled`, `max_calls`, `max_prompt_chars`, `child_max_*`, `max_parallel_children` |
-| `RecursiveSubtaskSignature` | `src/fleet_rlm/rlm/recursive_calls.py` | Child signature: bounded `prompt` in, concise `answer` out |
-| `ChildRuntimeFactory` / `ChildRuntimeLease` | `src/fleet_rlm/rlm/child_runtime.py` | Provider-neutral lease protocol for a child interpreter plus owned cleanup |
-| `RecursiveCallReservation` | `src/fleet_rlm/rlm/recursive_batch.py` | One reserved child slot with prompt, call index, and depth |
-| `run_reserved_batch` | `src/fleet_rlm/rlm/recursive_batch.py` | Bounded ThreadPool fan-out with input-order results |
-| `DelegationMetrics` | `src/fleet_rlm/rlm/delegation_metrics.py` | Thread-safe role/depth counters and recursion aggregates |
-| `RLMModelBundle.fork_for_child` | `src/fleet_rlm/rlm/model_bundle.py` | Copies Root/Sub runtimes and binds every child LM call to the deadline |
-
-Defaults come from `[defaults.rlm]` in `config/fleet.toml`: `recursion_enabled = false`, `recursion_max_calls = 4`, `recursion_max_prompt_chars = 50000`, `recursion_child_max_iterations = 8`, `recursion_child_max_llm_calls = 12`, `recursion_child_max_output_chars = 4000`, `recursion_max_parallel_children = 2`. The `daytona-recursive` profile flips `recursion_enabled = true` and is the default profile.
+| Type / function | File | One-line description |
+|---|---|---|
+| `RecursiveRLMExecutor` | `src/fleet_rlm/rlm/recursive_calls.py` | Owns the `rlm_query` / `rlm_query_batched` DSPy tools and one invocation's shared recursion state |
+| `RecursiveRLMOptions` | `src/fleet_rlm/rlm/recursive_calls.py` | Invocation limits: `max_calls`, `max_prompt_chars`, child iteration/LM/output budgets, `max_parallel_children` (hard-capped at 8) |
+| `RecursiveCallSummary` | `src/fleet_rlm/rlm/recursive_calls.py` | Bounded aggregate evidence: call count, prompt chars, child iterations, termination modes, delegation metrics snapshot |
+| `RLM_NATIVE_CHILD_DEPTH = 1` | `src/fleet_rlm/rlm/recursive_calls.py` | Product invariant: exactly one native child level; deeper requests use a plain Sub-LM fallback |
+| `RecursiveSubtaskSignature` | `src/fleet_rlm/rlm/recursive_calls.py` | `prompt` in, `answer` out; the only signature a child RLM runs |
+| `_RecursiveState` | `src/fleet_rlm/rlm/recursive_calls.py` | Shared mutable counters guarded by an `RLock`, plus pending batch futures and a fatal cleanup slot |
+| `run_reserved_batch()` | `src/fleet_rlm/rlm/recursive_batch.py` | Bounded fan-out executor with all-or-nothing failure and running-worker retention |
+| `RecursiveCallReservation` | `src/fleet_rlm/rlm/recursive_batch.py` | One pre-reserved child slot with its prompt and call index |
+| `ChildRuntimeLease` | `src/fleet_rlm/rlm/child_runtime.py` | Provider-neutral protocol: one interpreter plus a strictly owned `close()` |
+| `ChildRuntimeFactory` | `src/fleet_rlm/rlm/child_runtime.py` | `Callable[[int], ChildRuntimeLease]`; call index is the only argument |
+| `ChildRuntimeCleanupError` / `ChildRuntimeAuthorizationError` | `src/fleet_rlm/rlm/child_runtime.py` | Typed failures that gate Root commit |
 
 ## How it works
 
-A child call reserves budget first, then runs in the synchronous DSPy worker. Batch calls submit already-reserved slots to a bounded `ThreadPoolExecutor`; results preserve input order. Every child lease is closed in a `finally` before Root code continues, and a failed or timed-out batch keeps running workers quarantined under `wait_owned` until their leases are released.
-
 ```mermaid
 graph TD
-    ROOT[Root dspy.RLM<br/>src/fleet_rlm/rlm/recursive_calls.py] -->|rlm_query / rlm_query_batched| EX[RecursiveRLMExecutor]
-    EX -->|reserve call budget under lock| BUDGET[Shared _RecursiveState<br/>max_calls=4, prompt bound]
-    EX -->|fork_for_child| LMC[Copied child LM runtimes<br/>deadline-bound timeout]
-    EX -->|ChildRuntimeFactory(call_index)| LEASE[ChildRuntimeLease<br/>src/fleet_rlm/daytona/recursive_child_runtime.py]
-    LEASE -->|admission permit + ephemeral sandbox + volume subpath| SBX[Fresh child Sandbox]
-    EX -->|child dspy.RLM<br/>child_max_iterations=8| CHILD[Child RLM<br/>RecursiveSubtaskSignature]
-    CHILD -->|rlm_query only| CEX[Child RecursiveRLMExecutor]
-    CEX -->|depth > 1?| FB[Depth fallback<br/>bounded Sub-LM answer]
-    CHILD -->|typed SUBMIT| EVIDENCE[Concise child answer]
-    EVIDENCE --> ROOT
-    ROOT -->|verify + synthesize| SUBMIT[Root SUBMIT]
-    EX --> MET[DelegationMetrics<br/>src/fleet_rlm/rlm/delegation_metrics.py]
-    MET --> TRACE[MLflow spans + Routing evaluation<br/>src/fleet_rlm/rlm/routing_eval.py]
+    root[Root dspy.RLM] -->|rlm_query| exec[RecursiveRLMExecutor]
+    root -->|rlm_query_batched| exec
+    exec -->|reserve under lock| budget[(shared call budget)]
+    exec -->|factory call-index| lease[ChildRuntimeLease]
+    lease --> fork[fork_for_child copied LMs]
+    fork --> child[Child dspy.RLM depth 1]
+    child -->|depth > 1 attempt| fallback[plain Sub LM answer]
+    child -->|Prediction| pr[prediction_result]
+    pr --> evidence[bounded answer text]
+    evidence --> root
+    exec --> close[lease.close]
+    close --> gate[raise_if_cleanup_failed gates Root commit]
 ```
 
-`run_reserved_batch` (in `src/fleet_rlm/rlm/recursive_batch.py`) caps workers at `max_parallel_children`, waits with a deadline, cancels queued work on the first failure, and returns answers in input order. Running Python threads cannot be force-cancelled, so each running worker keeps its lease until its deadline-bound LM call exits; `RecursiveRLMExecutor.wait_owned` is the blocking seam Run cleanup calls off the event loop before releasing the parent Run's resources.
+1. **Reservation.** `_validate_recursive_prompt()` trims and bounds the prompt (`max_prompt_chars`). `_reserve_call_indexes()` atomically checks and consumes the shared budget under `_RecursiveState.lock`: if `reserved + new > max_calls`, the tool raises `RuntimeError("recursive call budget exhausted")`. `RecursiveCallSummary.call_count` therefore counts reservations, an upper bound provable without content.
+2. **Child construction.** Depth 1 acquires a lease from the injected `ChildRuntimeFactory`; `models.fork_for_child(deadline=...)` in `src/fleet_rlm/rlm/model_bundle.py` calls DSPy `lm.copy(num_retries=0)` and requires an isolated runtime (returning `self` is an error), then wraps `forward`/`aforward` so every child LM call inherits the Turn's remaining deadline. A nested executor shares the parent's `_RecursiveState` and metrics; the child itself receives `rlm_query` (for the fallback path) but never `rlm_query_batched`, which is Root-only.
+3. **One native depth.** `RLM_NATIVE_CHILD_DEPTH = 1` means a child asking to recurse again (`child_depth > 1`) takes `_run_depth_fallback()`: one bounded `dspy.Predict(RecursiveSubtaskSignature)` against the Sub LM, counted in `depth_fallback_count`. No grandchild sandbox exists.
+4. **Batched fan-out.** `rlm_query_batched` validates and reserves every prompt before starting work, then `run_reserved_batch()` in `src/fleet_rlm/rlm/recursive_batch.py` runs them on a `ThreadPoolExecutor` capped at `max_parallel_children`. It captures the submitter's `ContextVar` state (so MLflow turn spans propagate), waits with `FIRST_EXCEPTION` and a deadline-aware timeout, cancels queued work on failure, and retains still-running futures via `on_retain_running` because Python threads cannot be force-cancelled. Results preserve input order; any failure is one `RecursiveBatchError` ("recursive child batch failed").
+5. **Cleanup gates Root commit.** `_finalize_call()` always attempts `lease.close()`; a failed close is stored as the fatal cleanup error. `raise_if_cleanup_failed()` runs after the Root prediction and refuses success when cleanup failed or pending. `wait_owned()` blocks off the event loop (up to `_PENDING_BATCH_WAIT_TIMEOUT_S = 60s`) for detached batch workers before the runner releases Run resources, so a sibling that outlives its batch cannot orphan a lease.
+6. **Evidence return.** Only the child's bounded `answer` text reaches Root, plus structural `Status("recursive", ...)` progress and metrics. Child prompts, answers, reasoning, code, and provider responses never enter public Runtime Events; Root remains the sole authority that issues `SUBMIT`.
 
-## Child lease lifecycle
+### Configuration limits
 
-The Daytona implementation `build_child_runtime_factory` in `src/fleet_rlm/daytona/recursive_child_runtime.py` acquires an admission permit, creates an ephemeral sandbox with a workspace-scoped volume subpath (`recursive_child_volume_subpath(workspace_id, run_id, call_index)`), and wraps a fresh `DaytonaCodeInterpreter` in a `ChildRuntimeLease`. Closing the lease purges regular files under the mount, deletes the sandbox, and releases the permit. Late acquisitions and quarantined workers are adopted into a late-cleanup lane so a timed-out provider future cannot orphan a Sandbox or permit. Cleanup failures surface as `ChildRuntimeCleanupError` before the Root commit. Child authorization is rechecked at every boundary via the live Run-authority fence.
-
-## Evidence and delegation metrics
-
-`RecursiveCallSummary` aggregates call count, delegated and maximum prompt characters, child iterations, depth-fallback count, termination modes, and batch facts. `DelegationMetrics` records root/sub LM calls by depth, recursive child/batch call counts, children started/completed, `peak_child_concurrency`, latency, and token totals; `snapshot().as_dict()` feeds MLflow trace outputs without retaining any content.
-
-The routing evaluation in `src/fleet_rlm/rlm/routing_eval.py` measures the delegation ladder from owned public facts only (Tool observations, recursive summaries, sandbox counts, latency, answer text), never from prompts or chain-of-thought. Six curated scenarios (`CURATED_ROUTING_SCENARIOS`) cover `python_native`, `semantic_single`, `semantic_batched`, `recursive_child`, `recursive_batch`, and `recursive_depth_fallback`; `classify_routing_facts` maps observable facts back to a route and `summarize_scores` reports answer correctness separately from routing efficiency. See [Routing evaluation](features--routing-evaluation).
-
-The provider probe in `src/fleet_rlm/rlm/provider_probe.py` uses the same machinery to check that a configured Root LM can complete a multi-step recursive RLM sequence: at least three REPL iterations, an exercised `rlm_query` child call, and a typed `SUBMIT` answer, otherwise `RLMProviderContractError`.
+`RecursiveRLMOptions` defaults and the committed `[profiles.daytona-recursive.rlm]` policy (per `docs/how-to-guides/dspy-integration.md`) line up as: `recursion_enabled = true`, 4 reserved child calls per Turn, 50,000 delegated prompt characters, 8 child iterations (`child_max_iters`), 12 child LM calls, 4,000 child output characters, and at most 2 concurrent child workers. `[defaults.rlm] recursion_enabled = false`, so the normal `daytona` profile exposes neither tool nor recursion instruction; the runner only adds the recursive tools and instruction fragment when `context.delegation.recursive_options.enabled` is true.
 
 ## Integration points
 
-- `TurnCoordinator` supplies `DelegationPolicy` (child runtime factory, options, metrics) through `RLMExecutionContext.delegation`, enabled by the `recursion_enabled` profile setting; see [Turn pipeline](systems--turn-pipeline).
-- `RLMRunner._start_worker` constructs the executor only when recursion is enabled, injects `rlm_query`/`rlm_query_batched` as observed Tools, and adds `executor.wait_owned` as a blocking ownership waiter before Run resources release.
-- The [Daytona runtime](systems--daytona-runtime) provides `build_child_runtime_factory`; children mount a workspace-scoped volume subpath, so durable state survives each disposable sandbox.
-- Metrics and routing evidence surface through MLflow trace outputs and the routing evaluation feature; see [Routing evaluation](features--routing-evaluation).
+- The runner installs the tools and passes the shared `DelegationMetrics`; see [RLM runtime](systems--rlm-runtime) and [Events and tools](systems--rlm-runtime--events-and-tools).
+- Child runtimes on Daytona get a dedicated sandbox with a sibling Volume scope `recursive/<workspace>/<run>/<call-index>` and no Fleet capabilities; see [Daytona runtime](systems--daytona-runtime).
+- The provider probe exercises one real recursive call at startup; see [DSPy contract](systems--rlm-runtime--dspy-contract).
+- Routing evaluation measures whether the model chooses this lane appropriately; see [Routing evaluation](features--routing-evaluation).
 
 ## Entry points for modification
 
-- Recursion limits: `config/fleet.toml` `[defaults.rlm]`, surfaced through `RecursiveRLMOptions`.
-- Child behavior: `RecursiveRLMExecutor` in `src/fleet_rlm/rlm/recursive_calls.py` and `RecursiveSubtaskSignature`.
-- Batch scheduling: `run_reserved_batch` in `src/fleet_rlm/rlm/recursive_batch.py`.
-- Child sandbox acquisition and cleanup: `build_child_runtime_factory` in `src/fleet_rlm/daytona/recursive_child_runtime.py`.
+- Change budgets or parallelism: `RecursiveRLMOptions` in `src/fleet_rlm/rlm/recursive_calls.py` and the `[*.rlm]` TOML keys (`max_parallel_children > 8` is rejected in code).
+- Change batching semantics (ordering, all-or-nothing, retention): `src/fleet_rlm/rlm/recursive_batch.py`.
+- Change depth policy: `RLM_NATIVE_CHILD_DEPTH` is deliberately a constant, not a knob; a change is a product decision touching the signature, instructions, docs, and the depth-fallback lane together.
+- Add a new child runtime provider: implement `ChildRuntimeLease` / `ChildRuntimeFactory` from `src/fleet_rlm/rlm/child_runtime.py`; the executor itself stays provider-neutral.
 
 ## Key source files
 
-| File | Role |
-| --- | --- |
-| `src/fleet_rlm/rlm/recursive_calls.py` | Executor, budget reservation, child construction, depth fallback |
-| `src/fleet_rlm/rlm/recursive_batch.py` | Bounded ThreadPool batch scheduling and reservations |
-| `src/fleet_rlm/rlm/child_runtime.py` | Provider-neutral child lease protocol |
-| `src/fleet_rlm/daytona/recursive_child_runtime.py` | Disposable Daytona child runtimes and cleanup |
-| `src/fleet_rlm/rlm/delegation_metrics.py` | Thread-safe delegation counters |
-| `src/fleet_rlm/rlm/routing_eval.py` | Routing classification and scoring from public evidence |
-| `src/fleet_rlm/rlm/provider_probe.py` | Root LM compatibility probe |
-| `src/fleet_rlm/rlm/model_bundle.py` | `fork_for_child` runtime copies and deadline binding |
-
-Unit coverage: `tests/unit/backend/rlm/test_recursive_calls.py`, `test_recursive_runner_flow.py`, `test_delegation_metrics.py`, `test_routing_eval.py`, and `tests/unit/backend/daytona/test_recursive_child_runtime.py`. Related: [DSPy contract](systems--rlm-runtime--dspy-contract), [RLM runtime overview](systems--rlm-runtime).
+| File | Why it matters |
+|---|---|
+| `src/fleet_rlm/rlm/recursive_calls.py` | Executor, reservation logic, depth fallback, cleanup gating |
+| `src/fleet_rlm/rlm/recursive_batch.py` | Bounded concurrent scheduling with retention of running workers |
+| `src/fleet_rlm/rlm/child_runtime.py` | Provider-neutral lease protocol and typed errors |
+| `src/fleet_rlm/rlm/model_bundle.py` | Copied child LM runtimes with deadline inheritance |
+| `docs/how-to-guides/dspy-integration.md` | Recursive harness limits and delegation lane guidance |

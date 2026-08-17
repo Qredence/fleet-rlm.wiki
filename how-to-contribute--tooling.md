@@ -1,105 +1,92 @@
 # Tooling
-Active contributors: Zachary BENSALEM
 
-The command surface for fleet-rlm: `uv`, `ruff`, `ty`, `pytest`, `alembic`, `pre-commit`, the `Makefile`, CI, generated artifacts, the scripts inventory, and the benchmark/optimize lanes. Setup and run instructions are in [Getting started](overview--getting-started); the test matrix is in [Testing](how-to-contribute--testing).
+Build and development tooling: package management, linters, code generators, check scripts, and CI. Usage details for the test lanes are in [Testing](how-to-contribute--testing) and the branch/PR mechanics in
+[Development workflow](how-to-contribute--development-workflow).
 
-## Purpose
+## Python toolchain
 
-Give contributors one coherent set of tools and commands so validation is reproducible. Everything runs through `uv` (no bare `python3`), style is enforced by Ruff, typing by `ty`, tests by pytest, schema by Alembic, hooks by pre-commit, orchestration by the Makefile, and CI mirrors the local gates.
+The backend is a uv-managed workspace, package `fleet-rlm` 0.7.1, Python 3.11–3.13, with
+`src/fleet_rlm/` as the sole package root (`pyproject.toml`). Dev tooling comes from
+`uv sync --all-extras --dev`. Console entry points are `fleet` and `fleet-rlm`
+(`fleet_rlm.cli.main`).
 
-## How it works
+- **Ruff** (lint + format, `uv run ruff check`): line length 120, target `py311`. Selected rule
+  families: `F` (pyflakes), `E`/`W` (pycodestyle), `I` (isort, `fleet_rlm` first-party with
+  `dspy`/`daytona` as known third-party), `N` (pep8-naming), `B` (bugbear), `UP` (pyupgrade),
+  `A` (builtins), `Q` (quotes, double), `T20` (print; allowed in `scripts/**` and bundled Skill
+  scripts), `ARG`, `RUF`, `SIM`, `LOG`. pydocstyle (`D`) is configured with the Google convention
+  but deliberately not selected.
+- **ty** (`uv run ty check src`): typechecks `src` only; `tests/` and `scripts/` are excluded, as
+  is `src/fleet_rlm/daytona/workspace_agent_runtime.py`, which is remote-loaded source rather than
+  host-styled code.
+- **pre-commit**: `make precommit-install` installs pre-commit and pre-push hooks;
+  `make precommit-run` runs against all files.
+- **deptry** (`make check-deps`) and **pip-audit + bandit** (`make check-security`) cover
+  dependency and security hygiene.
 
-The `Makefile` is the orchestration layer. Its primary gate is `make check`: lint + format-check + typecheck + `test-daytona-cov` + `api-check` + `tui-check` + `check-codebase-tree` + `check-docs`. Security, release, and build are separate explicitly run lanes.
+## Makefile inventory
 
-## Core tools
+The `Makefile` groups targets under `make help`:
 
-| Tool | Role | Typical command |
-| --- | --- | --- |
-| `uv` | env and dependency management | `uv sync --all-extras --dev` |
-| `ruff` | lint + format, line-length 120 | `make lint`, `make format-check` |
-| `ty` | type checking of `src/fleet_rlm` | `make typecheck` |
-| `pytest` | test runner with markers | `make test`, `make test-contract` |
-| `alembic` | live schema migrations | `uv run alembic upgrade head` |
-| `pre-commit` | pre-commit and pre-push hooks | `make precommit-install` |
-| `deptry` | dependency checks | `make check-deps` |
+- Setup: `install`, `install-dev`, `install-all` (uv sync variants).
+- Development: `dev` (`fleet web`), `format`, `format-check`, `lint`, `typecheck`.
+- Testing: `test`, `test-unit`, `test-contract`, `test-daytona-cov`, `test-db`,
+  `benchmark-oolong`, `benchmark-native-long-context`.
+- Quality: `check`, `check-release`, `check-docs`, `check-security`, `check-deps`,
+  `check-codebase-tree`, `api-check`, `api-sync`, `stream-check`, `stream-sync`, `tui-check`.
+- Build and release: `build`, `build-release`, `release`.
+- Cloud: `cloud-preflight` (verifies the FastAPI entrypoint boots).
+- Utility: `daytona-snapshot-create`, `daytona-snapshot-check`, `profile-matrix`, `clean`,
+  `precommit-install`, `precommit-run`, `cli`.
 
-## Makefile targets
+## Generators in scripts/
 
-| Group | Targets |
-| --- | --- |
-| Setup | `install`, `install-dev`, `install-all`, `sync*` |
-| Development | `dev`, `format`, `format-check`, `lint`, `typecheck` |
-| Testing | `test`, `test-unit`, `test-contract`, `test-daytona-cov`, `test-db`, `tui-check`, `benchmark-*` |
-| Quality | `check`, `check-docs`, `check-security`, `check-deps`, `check-codebase-tree`, `api-check`, `api-sync`, `stream-check`, `stream-sync` |
-| Build & release | `build`, `build-release`, `release`, `release-check` |
-| Cloud | `cloud-preflight` |
-| Utility | `daytona-snapshot-create`, `daytona-snapshot-check`, `profile-matrix`, `clean`, `precommit-install`, `precommit-run`, `cli` |
+All generators are invoked through Make; `scripts/README.md` inventories them.
 
-## Generated artifacts
+- `scripts/openapi_tools.py` (`generate` / `check`): produces `openapi.yaml` and the TUI HTTP types
+  `tools/fleet-tui/src/generated/openapi.ts`; `make api-sync` regenerates, `make api-check` verifies.
+- `scripts/generate_tui_chunk_validation.py`: produces
+  `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`, also under `make api-sync`.
+- `scripts/generate_stream_fixture.py`: owns the TUI turn-stream fixture
+  (`make stream-sync` / `make stream-check`).
+- `scripts/generate_profile_matrix.py` (`generate` / `check`): derives
+  `docs/reference/profile-matrix.md` from the TOML profiles; `make profile-matrix` regenerates and
+  `make check-docs` verifies drift.
+- Benchmarks and live proofs: `scripts/benchmarks/run_prime_oolong.py`,
+  `scripts/benchmark_daytona_lifecycle.py`, `scripts/live_daytona_verify.py`, plus the live phase
+  verifiers and `scripts/daytona_snapshot.py` for the immutable Snapshot contract.
 
-Do not hand-edit `openapi.yaml` or `tools/fleet-tui/src/generated/openapi.ts`. Regenerate and verify:
+## Check scripts
 
-```bash
-make api-sync      # regenerate OpenAPI + TUI HTTP types + chunk validation
-make api-check     # verify they are current
-make stream-sync   # regenerate the TUI turn-stream fixture
-make stream-check  # verify it is current
-```
+Enforcement scripts under `scripts/`, wired into `make check`:
 
-`make api-sync` runs `scripts/openapi_tools.py` and `scripts/generate_tui_chunk_validation.py`. The `stream-*` targets use `scripts/generate_stream_fixture.py`.
+- `scripts/check_codebase_tree.py` (`make check-codebase-tree`): enforces the import boundaries
+  declared in `docs/reference/codebase-map.md`.
+- `scripts/check_docs_quality.py` and `scripts/check_harness_engineering.py`
+  (`make check-docs`): documentation quality and agent-harness engineering invariants.
+- `scripts/check_agents_md_freshness.py` (`make check-release`): AGENTS.md files stay fresh and
+  describe the current checkout.
+- `scripts/validate_release.py` (`hygiene`, `metadata`, `wheel` subcommands): release metadata and
+  wheel-content validation behind `make check-release` and `make build-release`.
 
 ## CI
 
-`.circleci/config.yml` mirrors the non-live surface: the `ci` workflow runs `quality` (release, docs, security, dependency, `api-check`, `stream-check`), `lint-typecheck`, `test-unit`, `test-e2e`, `daytona-coverage`, lightweight `python-compat-311`/`python-compat-312` jobs, and the `tui` job. `.circleci/test-suites.yml` drives smart test selection through `circleci run testsuite "pytest-unit"` and `"pytest-e2e"`.
+Two systems share enforcement:
 
-GitHub Actions in `.github/workflows/` cover release and publishing:
+- **GitHub Actions** (`.github/workflows/`): `check-dspy-pin.yml` (daily cron plus PR guard
+  verifying the locked `dspy` version is still installable from PyPI), `live-benchmark.yml`
+  (manual live backend tests with `FLEET_LIVE=1` and secret-provided credentials),
+  `release.yml` (PyPI release with version preflight and trusted publishing).
+- **CircleCI** (`.circleci/`): `config.yml` plus `deploy.yml`, `rollback.yml`, `test-suites.yml`.
+  The `ci` workflow runs `quality` (release, docs, security, dependency, `api-check`, and
+  `stream-check` on a Node-bearing image), `lint-typecheck`, `test-unit`, `test-e2e`,
+  `daytona-coverage`, lightweight Python 3.11/3.12 compatibility jobs, and the `tui` job. Opt-in
+  PyPI deploy uses Smart Deployments with rollback support.
 
-| Workflow | Purpose |
-| --- | --- |
-| `.github/workflows/release.yml` | PyPI release |
-| `.github/workflows/fastapi-cloud-deploy.yml` | FastAPI Cloud deploy |
-| `.github/workflows/check-dspy-pin.yml` | verify the DSPy 3.3.x pin |
-| `.github/workflows/live-benchmark.yml` | live benchmark runs |
+## TUI toolchain
 
-## Scripts inventory (selected)
-
-| Script | Role |
-| --- | --- |
-| `scripts/openapi_tools.py` | OpenAPI + generated TUI type check/generate |
-| `scripts/generate_tui_chunk_validation.py` | TUI chunk validation generation |
-| `scripts/generate_stream_fixture.py` | TUI turn-stream fixture |
-| `scripts/generate_profile_matrix.py` | TOML-derived provider/profile matrix |
-| `scripts/check_codebase_tree.py` | AST import-boundary enforcement |
-| `scripts/validate_release.py` | release hygiene/metadata/wheel validation |
-| `scripts/check_agents_md_freshness.py` | AGENTS.md freshness |
-| `scripts/live_daytona_verify.py` | release-oriented Daytona verifier |
-| `scripts/daytona_snapshot.py` | immutable Daytona Snapshot contract |
-| `scripts/db_init.py` | explicit SQLite/db initializer |
-| `scripts/validate_mlflow_tracing.py` | fail-soft MLflow tracing validation |
-
-## Benchmark and optimize lanes
-
-- `scripts/benchmarks/` holds eval and benchmark runners: `run_prime_oolong.py`, `run_native_long_context.py`, `run_rlm_latency.py`, `run_routing_eval.py`, `corpus_chain.py`, and shared judge/scorer definitions in `judges.py` and `scorers.py`. Entry points are `make benchmark-oolong` and `make benchmark-native-long-context`.
-- `scripts/optimize/` is the offline signature-optimization lane (GEPA, with its own `scripts/optimize/AGENTS.md`). It uses the gepa override pinned in `pyproject.toml` (`[tool.uv] override-dependencies`).
-- `scripts/benchmark_daytona_lifecycle.py` runs the per-Turn lifecycle benchmark with warmups and measured cycles against the configured snapshot.
-
-## Entry points for modification
-
-- Tool configuration: `pyproject.toml` (ruff, ty, pytest, coverage, deptry, uv overrides)
-- Orchestration: `Makefile`
-- CI: `.circleci/config.yml`, `.circleci/test-suites.yml`, `.github/workflows/`
-- Scripts: `scripts/` (see `scripts/AGENTS.md`)
-
-## Key source files
-
-| File | Role |
-| --- | --- |
-| `pyproject.toml` | project metadata, dependencies, tool config, coverage |
-| `Makefile` | orchestration and validation targets |
-| `.pre-commit-config.yaml` | hook definitions |
-| `.circleci/config.yml` | CI workflow and jobs |
-| `.circleci/test-suites.yml` | smart test-selection suites |
-| `.github/workflows/release.yml` | PyPI release workflow |
-| `scripts/optimize/AGENTS.md` | offline optimization lane rules |
-
-See [Development workflow](how-to-contribute--development-workflow) for how these tools fit the commit cycle and [How to contribute](how-to-contribute) for the definition of done.
+`tools/fleet-tui/package.json` pins pnpm 10.33.2 as package manager and requires Node 22.19+.
+Scripts: `pnpm test` (vitest 4.1.10), `pnpm typecheck` (`tsc --noEmit`, TypeScript 5.9.3),
+`pnpm lint` and `pnpm format:check` (biome 2.5.8), `pnpm start` (tsx launcher), and
+`pnpm bench:tui` (`src/tui/transcript.bench.ts`) for large-transcript render cost. Generated client
+types come from openapi-typescript 7.13.0 via `scripts/openapi_tools.py`, never by hand.

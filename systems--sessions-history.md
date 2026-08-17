@@ -1,10 +1,9 @@
 # Sessions and history
 Active contributors: Zachary BENSALEM
 
-
 ## Purpose
 
-This page covers the Session domain in `src/fleet_rlm/sessions/`: the Session catalog, Turn input, the durable assistant-part vocabulary, and the committed-turn codec that makes `CommittedTurn` the only replay source for Session history. A Session is a conversation container that owns an ordered sequence of committed Turns. History is never built from live stream state; it is reconstructed strictly from committed rows, and the model reads it through the bounded `read_session_history` tool.
+This page covers the durable conversation model in `src/fleet_rlm/sessions/`: the Session catalog, validated Turn input, the versioned Committed Turn aggregate, the closed AssistantPart vocabulary, and the bounded `read_session_history` tool that lets a running RLM page in older committed messages. `CommittedTurn` is the only replay source for a successful Turn; nothing else is durably projected from a Run.
 
 ## Directory layout
 
@@ -12,76 +11,69 @@ This page covers the Session domain in `src/fleet_rlm/sessions/`: the Session ca
 src/fleet_rlm/sessions/
 ├── __init__.py
 ├── assistant_parts.py        # closed Pydantic AssistantPart discriminated union
-├── catalog.py                # SessionCatalog protocol, SequenceCursor, turn paging
-├── committed_turn.py         # CommittedTurn aggregate + strict JSON codec
-├── errors.py                 # SessionNotFoundError and friends
-├── history_tools.py          # SessionHistoryToolHost -> read_session_history
-└── models.py                 # TurnInput, SessionHistory, Session/Turn records
+├── catalog.py                # SessionCatalog protocol, SequenceCursor, pages
+├── committed_turn.py         # CommittedTurn aggregate + CommittedTurnCodec (schema_version 1)
+├── errors.py                 # SessionError, SessionNotFoundError, SessionAccessDeniedError
+├── history_tools.py          # SessionHistoryToolHost with 256 KiB byte budget
+└── models.py                 # TurnInput, TurnInputCodec, SessionRecord, SessionHistory
 ```
-
-Related routes live in `src/fleet_rlm/api/routes/sessions.py` and the persistence adapters in `src/fleet_rlm/persistence/repositories/session_catalog.py` and `src/fleet_rlm/persistence/repositories/turns.py`.
 
 ## Key abstractions
 
 | Type | File | Description |
 | --- | --- | --- |
-| `CommittedTurn` | `src/fleet_rlm/sessions/committed_turn.py` | The sole durable semantic result of one successful Run; a frozen aggregate of ordered `CommittedPart` values. |
-| `CommittedPart` | `src/fleet_rlm/sessions/committed_turn.py` | Frozen dataclass union of the 13 durable part kinds (step, reasoning, code, output, tool_call, skill, attachment, warning, status, artifact, usage, structured_result, text). |
-| `CommittedTurnCodec` | `src/fleet_rlm/sessions/committed_turn.py` | Strict versioned JSON codec; adds the committed envelope and canonical band-order validation. |
-| `AssistantPart` | `src/fleet_rlm/sessions/assistant_parts.py` | Closed Pydantic discriminated union (`discriminator="type"`) validating durable assistant content on write. |
-| `assistant_part_to_model` / `assistant_part_from_model` | `src/fleet_rlm/sessions/assistant_parts.py` | Project runtime parts into canonical Pydantic contracts and back. |
-| `TurnInput` | `src/fleet_rlm/sessions/models.py` | Version-2 user input; produces a SHA-256 fingerprint for idempotency binding. |
-| `SessionHistory` | `src/fleet_rlm/sessions/models.py` | Immutable tuple of `HistoryMessage` (user/assistant). |
-| `SessionCatalog` | `src/fleet_rlm/sessions/catalog.py` | Protocol for create/list/get/update/archive and turn paging. |
-| `SequenceCursor` | `src/fleet_rlm/sessions/catalog.py` | An actual append-only turn sequence cursor, never an offset. |
-| `SessionHistoryToolHost` | `src/fleet_rlm/sessions/history_tools.py` | Binds the `read_session_history` tool with a fixed byte budget. |
-| `SqlAlchemySessionCatalog` | `src/fleet_rlm/persistence/repositories/session_catalog.py` | SQL read-oriented catalog adapter. |
-| `InMemorySessionCatalog` | `src/fleet_rlm/persistence/repositories/session_catalog.py` | In-memory catalog sharing authoritative Turn state registration. |
+| `TurnInput` | `src/fleet_rlm/sessions/models.py` | Version-2 user input (text, attachment ids, skill selections) with SHA-256 claim fingerprint. |
+| `TurnInputCodec` | `src/fleet_rlm/sessions/models.py` | Strict v1/v2 decoder for stored Turn input rows. |
+| `SessionCatalog` (Protocol) | `src/fleet_rlm/sessions/catalog.py` | Read-oriented catalog: create/list/get/update/archive plus cursor-paged turns. |
+| `SequenceCursor` | `src/fleet_rlm/sessions/catalog.py` | Append-only turn cursor; an actual sequence value, never an offset. |
+| `CommittedTurn` | `src/fleet_rlm/sessions/committed_turn.py` | Frozen aggregate: schema_version 1, band-ordered parts, exactly one usage part and one final text part. |
+| `CommittedTurnCodec` | `src/fleet_rlm/sessions/committed_turn.py` | Strict JSON codec for the durable committed envelope. |
+| `AssistantPart` | `src/fleet_rlm/sessions/assistant_parts.py` | Closed Pydantic discriminated union over 13 part types; validates wire shape. |
+| `SessionHistoryToolHost` | `src/fleet_rlm/sessions/history_tools.py` | Binds one authorized `SessionHistory` to a `dspy.Tool` with a 256 KiB result budget. |
 
 ## How it works
 
-A Turn starts when the API validates user input into a `TurnInput` and binds it to an idempotency key through the Run claim machinery (see the [Turn pipeline](turn-pipeline/index.md)). The run executes inside Daytona, and on success `RunLifecycle.finish()` builds a `CommittedTurn`. The committed aggregate is serialized with `CommittedTurnCodec.encode`, which routes each part through `assistant_part_payload` in `src/fleet_rlm/sessions/assistant_parts.py` to validate it against the closed Pydantic vocabulary before persistence writes it to the `committed_turn_json` column of a Turn row.
+A user request becomes a `TurnInput` (`src/fleet_rlm/sessions/models.py`). Validation enforces non-blank text up to 100,000 characters, at most 32 distinct attachments, and at most 4 distinct skill selections. `canonical_json` builds stable versioned JSON and `fingerprint` hashes it; that fingerprint binds the `Idempotency-Key` claim in `src/fleet_rlm/chat/run_claim.py`. `acceptable_fingerprints` also accepts the legacy v1 hash when a v2 input has no skill selections, so durable baseline rows written before skill selections existed still replay.
+
+A successful Run commits exactly one `CommittedTurn`. The aggregate is frozen, versioned at `schema_version == 1`, and enforces canonical band order: execution parts (step, reasoning, code, output, tool_call, skill, attachment, warning, status), then artifact parts, then exactly one usage part, at most one structured result, and exactly one final non-blank text part. `CommittedTurnCodec` delegates the per-part wire shape to `src/fleet_rlm/sessions/assistant_parts.py`, a closed Pydantic discriminated union (discriminator `type`, `extra="forbid"`, `strict=True`). That durable vocabulary is deliberately separate from live SSE transport chunks owned by `src/fleet_rlm/api/ui_stream.py`.
 
 ```mermaid
-flowchart TD
-    U[Turn input] --> T[TurnInput<br/>fingerprint]
-    T --> R[RunLifecycle.finish]
-    R --> CT[CommittedTurn]
-    CT --> C[CommittedTurnCodec.encode]
-    C --> AP[assistant_part_payload<br/>assistant_parts.py]
-    AP --> DB[Turn row committed_turn_json]
-    DB --> D[CommittedTurnCodec.decode]
-    D --> CR[AssistantTurnRecord]
-    CR --> H[read_session_history bounded pages]
-    DB --> S[Session turn paging<br/>catalog.py / repositories]
+graph TD
+    REQ[User request] --> TI[TurnInput<br/>models.py]
+    TI --> FP[fingerprint<br/>Idempotency claim]
+    RUN[Successful Run] --> CT[CommittedTurn<br/>schema v1]
+    CT --> AP[AssistantPart union<br/>assistant_parts.py]
+    AP --> ROW[(durable turn row)]
+    ROW --> CAT[SessionCatalog.turns<br/>catalog.py]
+    ROW --> SH[SessionHistory]
+    SH --> TOOL[read_session_history<br/>history_tools.py]
+    TOOL --> DSPY[dspy.PythonInterpreter in sandbox]
 ```
 
-The codec is strict about ordering. `CommittedTurn.__post_init__` requires parts to appear in canonical bands: execution parts first (step, reasoning, code, output, tool_call, skill, attachment, warning, status), then at most the artifact band, then exactly one `UsagePart`, then at most one `StructuredResultPart`, then exactly one final `TextPart`. The final text is non-blank by construction.
-
-History reads are separate from the raw rows. `read_session_history` in `src/fleet_rlm/sessions/history_tools.py` returns a bounded page of canonical messages: each selected message is at most the 256 KiB aggregate budget (`SESSION_HISTORY_RESULT_BYTE_BUDGET = 262_144`). Whole messages that exceed the remaining budget are omitted, never truncated. The result carries continuation metadata: `truncated`, `bytes_returned`, `byte_budget`, `skipped_ordinal`, `next_offset`, `total`, `has_more`, and `done`. The `offset`/`limit` cursor lets the model page through older committed messages on demand; `limit` is capped at 20. The tool only exposes `ordinal`, `role`, and `content` for each message, and its event view projects only bounded metadata.
+Older committed messages stay behind the `read_session_history` tool for Runs that genuinely need prior-turn evidence. `SessionHistoryToolHost.read_session_history(offset, limit)` pages over an immutable authorized history with a fixed 256 KiB UTF-8 aggregate byte budget (`SESSION_HISTORY_RESULT_BYTE_BUDGET = 262_144`, a host constant and not a `FLEET_*` setting). Two bounded rules apply: a single message larger than the entire budget is omitted whole (recorded as `skipped_ordinal` with `truncated=True`), and the first message that would push the running total over the budget stops the page with `truncated=True`. Results carry `offset`, `next_offset`, `total`, `has_more`, `done`, `truncated`, `bytes_returned`, `byte_budget`, and optional `skipped_ordinal`. `event_views()` projects only bounded allowlisted fields (never raw message bodies) into tool RuntimeEvents.
 
 ## Integration points
 
-- **Persistence**: `CommittedTurnCodec` is used by `src/fleet_rlm/persistence/repositories/session_catalog.py` (`turns()` decodes stored rows) and `src/fleet_rlm/persistence/repositories/turns.py` (commit writes the JSON). Alembic owns the schema; see [Persistence](systems--persistence).
-- **TUI projection**: `src/fleet_rlm/api/routes/sessions.py` turns `AssistantTurnRecord` into UI messages via `assistant_turn_to_ui_message`; the client reloads durable history from these committed rows.
-- **Run lifecycle**: `RunLifecycle.finish()` in `src/fleet_rlm/chat/run_lifecycle.py` owns the atomic Turn commit that produces a `CommittedTurn`.
-- **Attachments and skills**: `TurnInput` carries selected `attachment_ids` and version-pinned `skill_selections`; see [Attachments feature](features--attachments) and the [Skills](systems--skills) page.
+- [Turn pipeline](turn-pipeline/index.md) — `RunLifecycle.finish()` commits the `CommittedTurn` through the claim store in one atomic transaction.
+- [Canonical events](features--canonical-events) — the part types mirror the closed 20-kind RuntimeEvent vocabulary from `src/fleet_rlm/events/canonical.py`.
+- [Artifacts](systems--artifacts) — committed `ArtifactPart` values reference promoted artifacts by id and checksum.
+- Persistence — the SQL catalog implementing `SessionCatalog` lives in `src/fleet_rlm/persistence/repositories/`; see [Persistence](systems--persistence).
+- The TUI hydrates durable turns from the same committed parts; see [Fleet TUI](applications--fleet-tui).
 
 ## Entry points for modification
 
-- Add a new durable part kind in `src/fleet_rlm/sessions/committed_turn.py` (the dataclass union and band validation) and its matching model in `src/fleet_rlm/sessions/assistant_parts.py` (the union plus `to_model`/`from_model`), then update the codec band rules.
-- Change the history read contract or byte budget in `src/fleet_rlm/sessions/history_tools.py` (`SESSION_HISTORY_RESULT_BYTE_BUDGET`) and the `read_session_history` tool definition.
-- Change turn paging semantics in `src/fleet_rlm/sessions/catalog.py` (`SequenceCursor`, `SessionCatalog`) and the SQL adapter in `src/fleet_rlm/persistence/repositories/session_catalog.py`.
-- Change Session CRUD routes in `src/fleet_rlm/api/routes/sessions.py`.
+- Turn input limits or fingerprinting: `src/fleet_rlm/sessions/models.py`.
+- New durable part types: add to both `src/fleet_rlm/sessions/committed_turn.py` and the Pydantic union in `src/fleet_rlm/sessions/assistant_parts.py`; bump nothing until a schema version 2 is introduced.
+- History budget or paging semantics: `src/fleet_rlm/sessions/history_tools.py`.
+- Catalog paging or archive semantics: `src/fleet_rlm/sessions/catalog.py` and its persistence implementation.
 
 ## Key source files
 
 | File | Role |
 | --- | --- |
-| `src/fleet_rlm/sessions/committed_turn.py` | `CommittedTurn` aggregate, `CommittedPart` union, strict JSON codec. |
-| `src/fleet_rlm/sessions/assistant_parts.py` | Closed Pydantic `AssistantPart` discriminated union and conversion functions. |
-| `src/fleet_rlm/sessions/models.py` | `TurnInput`, `SessionHistory`, and Session/Turn record values. |
-| `src/fleet_rlm/sessions/catalog.py` | `SessionCatalog` protocol and `SequenceCursor`. |
-| `src/fleet_rlm/sessions/history_tools.py` | `SessionHistoryToolHost` and the bounded `read_session_history` tool. |
-| `src/fleet_rlm/persistence/repositories/session_catalog.py` | SQL and in-memory Session catalog adapters. |
-| `src/fleet_rlm/persistence/repositories/turns.py` | Run/Turn state adapters that persist and replay committed Turns. |
+| `src/fleet_rlm/sessions/models.py` | TurnInput validation, fingerprints, Session/Turn records, `SessionHistory`. |
+| `src/fleet_rlm/sessions/committed_turn.py` | Frozen CommittedTurn aggregate, band order, codec. |
+| `src/fleet_rlm/sessions/assistant_parts.py` | Closed Pydantic AssistantPart vocabulary and conversions. |
+| `src/fleet_rlm/sessions/catalog.py` | SessionCatalog protocol and sequence cursor paging. |
+| `src/fleet_rlm/sessions/history_tools.py` | Bounded 256 KiB read_session_history tool host. |
+| `src/fleet_rlm/sessions/errors.py` | Public-safe session domain errors (access denied maps to not-found). |

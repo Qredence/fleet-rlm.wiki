@@ -1,87 +1,41 @@
 # Migration context
-Active contributors: Zachary BENSALEM
 
+What someone touching historically migrated surfaces must know today. The full narrative timeline is in [Lore](lore); this page is the operational summary of what each migration left behind.
 
-Fleet RLM reached its current RLM-native shape by removing surfaces, not by adding them. Between roughly May and August 2026 the project dropped the hosted web stack, the legacy transport, a parallel foundation package, and several ad-hoc mechanisms, and replaced each with a narrower, more contract-bound option. This page lists the removed surfaces, what replaced them, and the git-verified dates where the commit log is explicit. The narrative arc lives in [Lore](lore); this page is the concrete inventory.
+## The rlm-dspy-modal rename (February 2026)
 
-```mermaid
-flowchart LR
-    WEB[Web frontend] --> TUI[pi-tui terminal client]
-    V1[/api/v1 + WebSocket + legacy chat/] --> SSE[AI SDK UI v1 over SSE]
-    HOST[AUTH_MODE=neon hosted auth] --> BYOK[Local BYOK scope]
-    PARA[Parallel foundation package] --> CANON[Canonical RLM-native backend]
-    CLS[Classic terminal renderer] --> TUI
-    SCHEMA[Ad-hoc schema management] --> ALEM[Canonical Alembic baseline]
-    MEM[Legacy root MEMORIES.md] --> WSM[memory/MEMORIES.md]
-    NODEL[no-delete invariant] --> WS7[WS-7 delete/edit tools]
-```
+The project began as `rlm-dspy-modal` on 2026-02-06 and renamed itself within 24 hours; the egg-info was deleted 2026-02-07 and `v0.1.0` tagged minutes later. Practical residue: ancient documentation or package metadata mentioning `rlm-dspy-modal` describes nothing that survives. The Modal substrate itself was removed two months later, so any reference to it is doubly dead.
 
-## Web frontend removed, pi-tui became the client
+## The 0.5 reset (2026-04-25)
 
-The hosted web frontend was replaced by the TypeScript pi-tui terminal client. The clearest dated marker is commit `754effdb6` on **2026-07-13**, "feat: Replace web frontend with terminal client". The maintained client now lives at `tools/fleet-tui/`, and the only renderer is pi-tui (`@earendil-works/pi-tui@0.84.0`). The classic terminal renderer did not survive either; pi-tui is the only renderer.
+`v0.5.0` declared Fleet RLM a Daytona-only workbench and removed the Modal runtime surface, the FastMCP server surface, `fleet-rlm init`, and the hosted-worker orchestration path in one release. Whoever touches `src/fleet_rlm/daytona/` should know it is the first and only substrate since that date; there is no pluggable-backend seam intended for a second provider, only the private deterministic testing composition. The DSPy ReAct `FleetAgent` core this release introduced was itself replaced in July.
 
-**Replacement.** `tools/fleet-tui/`, a terminal client that owns no model, provider key, or sandbox and consumes the HTTP/SSE contract.
+## MIPROv2 lived six days (2026-06-11 to 2026-06-17)
 
-## `/api/v1`, WebSocket execution, and legacy chat removed
+MIPROv2 arrived in `v0.5.50` and was removed in `v0.6.0`, which made GEPA (`src/fleet_rlm/optimization/`, `scripts/optimize/`) the sole public optimizer. Residue: benchmark or eval docs claiming MIPROv2 results describe a deleted code path; do not "restore" it. GEPA's dataset and judge alignment flow through the Unity Catalog evaluation dataset in `scripts/benchmarks/rlm_eval_dataset.py`.
 
-The legacy top-level chat, the `/api/v1` routes, and WebSocket execution were removed from the canonical backend. Today there is no `/api/v1`, no WebSocket execution, no dual-serve, and no legacy migration path. The only public transport is AI SDK UI v1 over SSE via `src/fleet_rlm/api/sse.py`. The `src/fleet_rlm/api/routers/optimization` and `src/fleet_rlm/api/routers/ws` directories are present but empty.
+## The RLM-native cutover (2026-07-13)
 
-**Replacement.** The single SSE transport and the single turn endpoint, `POST /api/sessions/{session_id}/turns`, which requires an `Idempotency-Key`. See [Turn pipeline](systems--turn-pipeline).
+`71e792710` restored the clean-backend exit-bar invariances and `a36b25605` swapped the parallel backend in on 2026-07-13; the same day deleted the React frontend (`754effdb6`, replaced by `tools/fleet-tui`), the legacy top-level chat, `/api/v1`, and WebSocket execution. Ten days later (`ffacff706`, 2026-07-22) the last compatibility shims were pruned. What this means today:
 
-## Hosted `AUTH_MODE=neon` mode removed
+- There is no legacy backend to keep compatible with. The reintroduction of `/api/v1`, WebSocket execution, or a dual-serve path is an affirmed anti-goal in `src/fleet_rlm/AGENTS.md`.
+- `src/fleet_rlm/app.py` in its current form dates to 2026-07-11 (`f61fd0454`), not to the original package; treat pre-cutover docs about server layout as folklore unless re-verified.
+- The TUI that replaced the web frontend is pi-tui only; a future graphical client is separate work that must consume the FastAPI HTTP/SSE contract, not resurrect the old surfaces.
 
-The hosted `AUTH_MODE=neon` mode with per-tenant Fernet-at-rest BYOK encryption and workspace-scoped runtime settings was removed from the canonical backend. It was part of the platform reset: hosted authentication surfaces do not survive. Removal dates appear to be spread across May through July rather than a single atomic delete.
+## The DSPy 3.3.0 migration (June to August 2026)
 
-**Replacement.** The local BYOK scope in `src/fleet_rlm/api/local_scope.py` uses one deterministic process-local User and Workspace and accepts no Authorization or synthetic identity headers. See [Design decisions](background--design-decisions).
+`v0.5.50` (2026-06-11) dropped Fleet's local DSPy monkeypatch modules in favor of pinned upstream `3.3.0b1`; `v0.7.0` (2026-08-15) finalized against the released `3.3.0` and adopted `max_iters` verbatim end-to-end with no adapter layer (`55c480c86`). Residue: every model must resolve a provider under the pinned DSPy line; rlms accept `max_iters`, not a Fleet budget ledger; CI pins the supported DSPy version (`.github/workflows/check-dspy-pin*`). Do not reintroduce patch modules or compatibility adapters.
 
-## Parallel foundation package cut over
+## Legacy memory root migration
 
-A parallel "clean-backend" foundation package was bootstrapped on **2026-07-11** (commit `4bfb61b28`, "Add parallel clean-backend K-001 bootstrap package") as an alternative structure. On **2026-07-13** the codebase cut over to the RLM-native backend (commit `a36b25605`, "Cut over to the RLM-native backend"), and the parallel foundation package was dropped.
+Workspace Memory used to live at the Volume root as `MEMORIES.md`; the canonical location is now `memory/MEMORIES.md` under the already workspace-scoped Volume mount. The migration happens on first open and never loses content: a pre-existing root file moves into `memory/` and remains readable under the v1/v2 tolerance rules. Reach for `src/fleet_rlm/daytona/workspace_memory.py`, not filename heuristics, when working near this surface.
 
-**Replacement.** `src/fleet_rlm/` is the canonical RLM-native backend. There is no compatibility runtime and no dual-serve path.
+## AssistantPart v1 replay
 
-## Native DSPy migration 3.2.x to 3.3.0
+Durable assistant content is validated through the closed Pydantic discriminated union in `src/fleet_rlm/sessions/assistant_parts.py`. Older committed Turns serialize under a v1 AssistantPart fingerprint; `TurnInput.acceptable_fingerprints` (`src/fleet_rlm/sessions/models.py`) declares which fingerprints a replay may accept, and `src/fleet_rlm/persistence/repositories/run_claim_decisions.py` rejects idempotent replay of a fingerprint outside that set. Anyone extending the AssistantPart vocabulary must extend the fingerprint policy so existing committed history stays replayable; changing the durable vocabulary without touching `acceptable_fingerprints` silently breaks replay of old turns.
 
-DSPy moved from 3.2.x to the 3.3.0 native contract during July and August 2026. Construction and caller-owned interpreter invocation were adapted to DSPy's final contract, and Fleet stopped projecting a second token-level streaming protocol. The adoption commit is `0aa573419` on **2026-08-05**, "feat(rlm): adopt DSPy 3.3.0 native contract (#404)", with follow-up hardening on 2026-08-07/08. DSPy is pinned to `>=3.3.0,<3.4` in `pyproject.toml`, and `src/fleet_rlm/rlm/dspy_contract.py` asserts the 3.3.x line.
+## Related pages
 
-**Replacement.** One fresh native `dspy.RLM` per Turn with an immutable `REPLHistory` per invocation and `Prediction.trajectory` as the observation source. See [DSPy contract](systems--rlm-runtime--dspy-contract).
-
-## Daytona SDK-direct consolidation
-
-Daytona access was consolidated to run direct against the SDK. The count of Daytona files appears to have dropped from about 26 to roughly 19 during this phase (the current `src/fleet_rlm/daytona/` holds 20 `.py` files). A consolidation marker is commit `59c3f4595` on **2026-07-25**, "refactor(daytona): consolidate orphan modules and extract volume types to files/". FastAPI was also pinned up through 0.141.1 (commit `c855a882f`, **2026-07-31**).
-
-**Replacement.** `src/fleet_rlm/daytona/` is the exclusive SDK boundary, enforced by `scripts/check_codebase_tree.py`.
-
-## Canonical Alembic baseline
-
-Schema management moved onto one canonical Alembic baseline. The baseline arrived with the coordinated Turn state on **2026-07-13** (commit `31d9ac306`, "feat(persistence): add coordinated Turn state and canonical baseline"). The baseline is the first of three migrations:
-
-- `019f5b3c96bd` canonical coordinated Turn baseline
-- `019f7950a1b2` Turn settling recovery
-- `019f8c1d2e3f` Run recovery scan index
-
-**Replacement.** Alembic owns the live schema; `create_tables` is restricted to explicit SQLite test/offline helpers, and `ensure_database_compatible` fails closed if the database is not at the canonical head. See [Persistence](systems--persistence).
-
-## Legacy root `MEMORIES.md` migrated
-
-The legacy root `MEMORIES.md` was migrated to `memory/MEMORIES.md` on first open, never losing content. Workspace Memory is now distinct workspace-wide immediate state at the `memory/MEMORIES.md` path under the mounted workspace Volume subpath. The full lifecycle work (with per-Turn digest injection) is commit `0b5f197a5` on **2026-08-09**.
-
-**Replacement.** `src/fleet_rlm/daytona/workspace_memory.py` and the `memory/` helpers under `src/fleet_rlm/files/`. See [Workspace memory](features--workspace-memory).
-
-## WS-7 deviation ended the no-delete invariant
-
-The former append/update-only "no delete Tool" invariant was ended by the user-approved WS-7 deviation. Full read/write/edit/delete CRUD on workspace and project roots landed on **2026-08-09** (commit `95691f239`), with the capability documented the same day (`64f6b925a`). Delete and edit target regular files only, delete also removes EMPTY directories, and it never recurses or follows symlinks; optional `expected_sha256` preconditions guard mutations. `src/fleet_rlm/daytona/workspace_agent.py` owns the mutation semantics.
-
-**Replacement.** Strict file-and-empty-directory delete/edit tools (`delete_workspace_path`, `edit_workspace_text`, `delete_project_path`, `edit_project_text`). See [Files and workspace](systems--files-workspace).
-
-## Key source files
-
-| File | Migration role |
-| --- | --- |
-| `tools/fleet-tui/` | Replacement for the removed web frontend and classic renderer |
-| `src/fleet_rlm/api/sse.py` | Replacement transport for `/api/v1`, WebSocket, and legacy chat |
-| `src/fleet_rlm/api/local_scope.py` | Replacement for hosted `AUTH_MODE=neon` auth |
-| `src/fleet_rlm/rlm/dspy_contract.py` | The DSPy 3.3.x native contract |
-| `src/fleet_rlm/persistence/database.py` | Alembic compatibility for the canonical baseline |
-| `src/fleet_rlm/daytona/workspace_memory.py` | Migrated `MEMORIES.md` and the WS-7 memory lifecycle |
-| `src/fleet_rlm/daytona/workspace_agent.py` | WS-7 delete/edit mutation semantics |
+- [Lore](lore) for the commit-level timeline behind these dates.
+- [Design decisions](background--design-decisions) for the invariants the cutover installed.
+- [Pitfalls](background--pitfalls) for the guards that keep removed surfaces from returning.

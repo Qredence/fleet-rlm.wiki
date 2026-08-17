@@ -1,118 +1,110 @@
 # Fleet TUI
-Active contributors: Zachary BENSALEM
 
+Active contributors: Zachary BENSALEM, Zochory
 
-The fleet-tui terminal client is the only maintained UI for Fleet RLM. It is a TypeScript application built on `@earendil-works/pi-tui@0.84.0` that renders the backend's AI SDK UI v1 SSE contract as a chronological operator timeline. It runs no model, Harness agent, or Sandbox: every fact on screen comes from the backend over HTTP and SSE.
+The Fleet TUI (`tools/fleet-tui/`) is the only maintained user interface for Fleet RLM. The previous web frontend was removed; there is no browser runtime, no React, and no alternative client protocol. The TUI is a TypeScript application (Node ≥ 22.19, pnpm 10.33.2) built on `@earendil-works/pi-tui@0.84.0` as its only renderer.
 
 ## Purpose
 
-Operators drive Fleet through this client. The TUI creates or resumes a Session, submits a Turn with an idempotency key, and projects live SSE chunks (reasoning, RLM code and output, tools, skills, artifacts, usage) into a renderer-neutral store. The transcript viewport follows the newest output, tool/code/output cards fold with Ctrl+O, and durable committed Turns reload through the same projection path. It requires Node >= 22.19 and pnpm, and is validated by `make tui-check`.
+Operators drive Fleet through this client: create or resume a Session, submit a Turn with an `Idempotency-Key`, watch live per-iteration RLM evidence stream over SSE (reasoning, interpreter code and output, tool calls, skills, artifacts, usage), and reload committed Turns on resume. The client holds no model, no Sandbox, and no credentials; every fact on screen arrives from the FastAPI backend over HTTP. Local state is limited to a debounced draft store under `FLEET_TUI_STATE_DIR` (default `~/.local/share/fleet/tui`).
 
 ## Directory layout
 
 ```text
 tools/fleet-tui/
-├── package.json                  # pi-tui 0.84.0, highlight.js 10.7.3, pnpm@10.33.2
-├── tsconfig.json, biome.json
+├── package.json                  # pi-tui 0.84.0, highlight.js 10.7.3, vitest 4, biome 2.5.8
+├── AGENTS.md                     # ownership table and constraints
 └── src/
-    ├── cli.ts                    # entry point (#!/usr/bin/env node)
-    ├── cli-core.ts               # arg parsing, atomic artifact download
-    ├── fleet-api-client.ts       # typed HTTP client + FleetApiError
-    ├── fleet-turn-stream.ts      # strict SSE stream lifecycle
-    ├── sse.ts                    # frame/chunk validation
+    ├── cli.ts                    # node entry point: parse args, open TTY, hydrate, start
+    ├── cli-core.ts               # arg parsing, verified atomic artifact download
+    ├── fleet-api-client.ts       # typed HTTP client, FleetApiError
+    ├── fleet-turn-stream.ts      # streamFleetTurn + StreamLifecycle grammar
+    ├── sse.ts                    # SSE framing + generated chunk validation
     ├── generated/
     │   ├── openapi.ts            # generated HTTP types (make api-sync)
-    │   └── fleet-ui-chunk-validation.ts  # generated chunk validator tables
+    │   └── fleet-ui-chunk-validation.ts  # generated validator tables (make api-sync)
     ├── tui/
-    │   ├── application.ts        # pi-tui main-screen lifecycle
-    │   ├── runner.ts             # active Run and cancellation
-    │   ├── live-projection.ts    # live SSE chunk -> store events
-    │   ├── durable-projection.ts # durable reload -> store events
-    │   ├── projection-helpers.ts # shared message builders
-    │   ├── store.ts              # atomic hydration, dispatch + pure reduce
-    │   ├── screen.ts             # alternate-screen layout
-    │   ├── transcript.ts         # transcript rendering with caching
+    │   ├── application.ts        # FleetTuiApplicationImpl wiring
+    │   ├── runner.ts             # RunController: active Run, cancel, errors
+    │   ├── store.ts              # ConversationStore: dispatch + pure reduce
+    │   ├── canonical.ts          # canonical event vocabulary (mirrors backend)
+    │   ├── live-adapter.ts       # SSE chunks → canonical events
+    │   ├── durable-adapter.ts    # FleetTurn parts → canonical events
+    │   ├── turn-reducer.ts       # source-agnostic canonical → StoreEvent reducer
+    │   ├── live-projection.ts    # LiveTurnProjector facade
+    │   ├── durable-projection.ts # projectDurableTurns facade
+    │   ├── projection-helpers.ts # message builder helpers
+    │   ├── screen.ts             # FleetScreen layout (ScrollView, activity, editor, footer)
+    │   ├── transcript.ts         # TranscriptComponent with per-message caching
     │   ├── message-renderer.ts   # per-kind message rendering
-    │   ├── terminal-text.ts      # terminal-safe text sanitization
-    │   ├── syntax-highlight.ts   # highlight.js subset for code cards
-    │   ├── commands.ts           # slash command registry
-    │   ├── command-presenter.ts  # pi-tui overlays for commands
-    │   ├── autocomplete.ts       # slash-command autocomplete
-    │   ├── draft-store.ts        # per-Session draft persistence
-    │   ├── theme.ts              # theme engine + adaptive contrast
-    │   ├── themes/palette.ts     # builtin palettes + custom JSON themes
-    │   ├── keybindings.ts        # fleet keybinding names
-    │   ├── keybinding-hints.ts   # dim key hint formatting
-    │   ├── working-icon.ts       # ◇ ◈ ◆ ◈ pulse frames
-    │   ├── format.ts             # duration/bytes/tokens/short-id formatters
-    │   ├── usage-summary.ts      # observed token normalization
-    │   ├── execution-summary.ts  # per-Run telemetry summary
-    │   ├── tests/                # Vitest tests
-    │   └── transcript.bench.ts
-    └── tests/                    # stream, SSE, API client, CLI tests
+    │   ├── theme.ts, themes/palette.ts
+    │   ├── commands.ts, command-presenter.ts, autocomplete.ts
+    │   ├── keybindings.ts, keybinding-hints.ts
+    │   └── tests/                # vitest suites beside their source level
+    └── tests/                    # cli-core, fleet-api-client, fleet-turn-stream, sse tests
 ```
 
 ## Key abstractions
 
-| Type | File | Description |
+| Type / function | File | Role |
 | --- | --- | --- |
-| Entry point | `tools/fleet-tui/src/cli.ts` | Parses options, creates or resumes a Session, hydrates durable turns, starts the TUI. |
-| Options + artifact CLI | `tools/fleet-tui/src/cli-core.ts` | `parseArgs`, `saveArtifact`, `writeFileAtomic`, `runArtifactDownload`. |
-| HTTP client | `tools/fleet-tui/src/fleet-api-client.ts` | Typed requests for sessions, turns, settings, skills, attachments, workspace files, artifacts; `FleetApiError`. |
-| Stream lifecycle | `tools/fleet-tui/src/fleet-turn-stream.ts` | `streamFleetTurn` async generator plus the `StreamLifecycle` ordering grammar. |
-| Frame validation | `tools/fleet-tui/src/sse.ts` | `parseSSE` splits `data:` frames; `parseUIChunk` validates each chunk. |
-| Live projection | `tools/fleet-tui/src/tui/live-projection.ts` | `LiveTurnProjector.push` turns one chunk into store events. |
-| Durable projection | `tools/fleet-tui/src/tui/durable-projection.ts` | `projectDurableTurns` re-projects committed Turn parts. |
-| Store | `tools/fleet-tui/src/tui/store.ts` | `ConversationStore` with `dispatch` and a pure `reduce`; atomic hydration. |
-| Run control | `tools/fleet-tui/src/tui/runner.ts` | `RunController` starts a Turn and owns cancellation. |
-| Screen layout | `tools/fleet-tui/src/tui/screen.ts` | `FleetScreen` VStack: transcript ScrollView, activity strip, editor, footer. |
-| Application lifecycle | `tools/fleet-tui/src/tui/application.ts` | `createFleetTui` wires store, editor, screen, keybindings, theme, drafts. |
-| Themes | `tools/fleet-tui/src/tui/theme.ts` | `FleetTheme` ANSI factory, adaptive surfaces, persisted selection. |
+| `run` / `createFleetTui` | `tools/fleet-tui/src/cli.ts`, `tools/fleet-tui/src/tui/application.ts` | Entry point and application factory |
+| `FleetApiClient`, `FleetApiError` | `tools/fleet-tui/src/fleet-api-client.ts` | Typed REST client over the generated OpenAPI types |
+| `streamFleetTurn`, `StreamLifecycle` | `tools/fleet-tui/src/fleet-turn-stream.ts` | Async generator enforcing the strict stream grammar |
+| `parseSSE`, `parseUIChunk` | `tools/fleet-tui/src/sse.ts` | Frame splitting and generated shape validation |
+| `ConversationStore` | `tools/fleet-tui/src/tui/store.ts` | Single mutable state; all changes via `dispatch` + pure `reduce` |
+| `TurnEventReducer` | `tools/fleet-tui/src/tui/turn-reducer.ts` | Canonical events → store events, wire-source agnostic |
+| `RunController` | `tools/fleet-tui/src/tui/runner.ts` | Owns the active Run execution and cancellation |
+| `FleetScreen`, `TranscriptComponent` | `tools/fleet-tui/src/tui/screen.ts`, `tools/fleet-tui/src/tui/transcript.ts` | Alternate-screen layout and cached transcript rendering |
 
 ## How it works
 
 ```mermaid
-graph TD
-    CLI[cli.ts run] --> SESSION[create or resume Session]
-    SESSION --> HYDRATE[projectDurableTurns<br/>listTurns]
-    HYDRATE --> STORE[ConversationStore<br/>session/hydrate]
-    EDITOR[Editor submit] --> PARSE[parseInput]
-    PARSE -->|message| RUNNER[RunController.start]
-    RUNNER --> STREAM[streamFleetTurn<br/>fleet-turn-stream.ts]
-    STREAM --> SSE[parseSSE + parseUIChunk<br/>sse.ts]
-    SSE --> PROJECT[LiveTurnProjector.push]
-    PROJECT --> STORE
-    STORE --> SCREEN[FleetScreen render<br/>transcript/activity/footer]
-    STORE --> DRAFT[DraftStore<br/>per-Session persistence]
+graph LR
+    CLI[src/cli.ts] --> APP[application.ts]
+    APP --> STORE[store.ts ConversationStore]
+    APP --> RC[runner.ts RunController]
+    RC --> API[fleet-api-client.ts]
+    RC --> STREAM[fleet-turn-stream.ts]
+    STREAM --> SSE[sse.ts validation]
+    SSE --> LIVE[live-adapter.ts]
+    LIVE --> RED[turn-reducer.ts]
+    RED --> STORE
+    APP --> DUR[durable-projection.ts]
+    DUR --> RED
+    STORE --> SCREEN[screen.ts + transcript.ts]
 ```
 
-A submitted prompt goes through `parseInput`; a plain message starts a Run through `RunController`, which opens the SSE stream, validates every frame, projects chunks into store events, and the screen re-renders. See the [SSE pipeline](applications--fleet-tui--sse-pipeline) and [Rendering](applications--fleet-tui--rendering) pages for the detail.
+1. `run()` in `tools/fleet-tui/src/cli.ts` requires interactive stdin/stdout TTYs, creates a `FleetApiClient` against `--api-url` (default `http://127.0.0.1:8000`, overridable with `FLEET_API_URL`), and either creates a fresh Session or fetches the one passed by `--session`.
+2. On resume, `listTurns()` pages all committed Turns (200 per page, cursor = `after_sequence`) and `projectDurableTurns()` in `tools/fleet-tui/src/tui/durable-projection.ts` converts them into `StoreEvent[]`; these become the atomic `session/hydrate` payload.
+3. `createFleetTui()` builds the `ConversationStore`, `RunController`, pi-tui `Editor`, and `FleetScreen`, then hydrates the store in one dispatch.
+4. Submission flows through `RunController` → `streamFleetTurn()` → live adapter/reducer → store; the render layer subscribes to store changes and re-renders the follow-end `ScrollView` transcript.
 
-## Integration with the backend SSE contract
+## Integration points
 
-The single client protocol is the AI SDK UI v1 stream projected by `src/fleet_rlm/api/sse.py` and typed by `src/fleet_rlm/api/ui_stream.py`. The TUI posts `POST /api/sessions/{id}/turns` with an `Idempotency-Key`, checks the `X-Vercel-AI-UI-Message-Stream: v1` response header, and reads `X-Fleet-Run-ID` as a fallback run id. The backend's `AISDKUIProjector` emits typed chunks; the TUI's generated validator in `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts` is the strictest consumer of that contract, and `make api-sync` regenerates it from `openapi.yaml`. Cross-process Session resume requires the configured database and re-projects committed Turns through the durable projection. The full pipeline is on the [SSE pipeline](applications--fleet-tui--sse-pipeline) page, the server side on the [backend service](applications--backend-service) page, and the [Turn pipeline](systems--turn-pipeline) explains the backend lifecycle it observes.
+- Backend SSE contract: `src/fleet_rlm/api/sse.py` is the single owner of the public AI SDK UI v1 stream projection; the TUI's `tools/fleet-tui/src/sse.ts` is the strictest consumer and throws mid-stream on any shape violation. See [SSE transport contract](api--sse-stream).
+- Canonical vocabulary: `tools/fleet-tui/src/tui/canonical.ts` mirrors `src/fleet_rlm/events/canonical.py` event for event. See [Canonical semantic events and unified reducer (P24)](features--canonical-events).
+- Turn submission: `POST /api/sessions/{id}/turns` with an `Idempotency-Key` header generated per submission (`crypto.randomUUID()`), asserted against the `x-vercel-ai-ui-message-stream: v1` header.
+- Cancellation: `PUT /api/runs/{runId}/cancellation`, driven by `RunController.cancelAndWait()`; a pre-stream cancel restores the draft to the editor.
+- Artifact download: `GET /api/artifacts/{id}/content` with content-length + ETag integrity verification and temp-file/fsync/rename atomicity in `tools/fleet-tui/src/cli-core.ts`.
+- Details of the pipelining and validation live on the [SSE pipeline](applications--fleet-tui--sse-pipeline) page; layouts and theming on [Rendering](applications--fleet-tui--rendering); slash commands and keybindings on [Commands](applications--fleet-tui--commands). The backend this client talks to is documented under [Backend systems overview](systems).
 
 ## Entry points for modification
 
-- Change client startup, session creation, or durable hydration in `tools/fleet-tui/src/cli.ts`.
-- Add a CLI option or artifact-mode behavior in `tools/fleet-tui/src/cli-core.ts`.
-- Wire new store events into the app in `tools/fleet-tui/src/tui/application.ts` and `tools/fleet-tui/src/tui/store.ts`.
-- Change live chunk handling in `tools/fleet-tui/src/tui/live-projection.ts`; durable reload in `tools/fleet-tui/src/tui/durable-projection.ts`.
-- Change the transport contract on the backend (`src/fleet_rlm/api/ui_stream.py` and `src/fleet_rlm/api/sse.py`), then run `make api-sync` and `make api-check`.
+- New slash command: `registerCommand()` in `tools/fleet-tui/src/tui/commands.ts`; help text and autocomplete pick it up automatically.
+- New message kind or render behavior: extend `Message` in `tools/fleet-tui/src/tui/store.ts`, the reducer in `tools/fleet-tui/src/tui/turn-reducer.ts`, and `renderMessage` in `tools/fleet-tui/src/tui/message-renderer.ts`.
+- New SSE chunk type: change must land in `src/fleet_rlm/api/ui_stream.py` and `src/fleet_rlm/api/sse.py` first, then `make api-sync` regenerates `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`; both `src/generated/` files are generated and must never be hand-edited.
+- Validation lane: `make tui-check` (api-check + biome format:check + lint + tsc + vitest).
 
 ## Key source files
 
-| File | Role |
+| File | Purpose |
 | --- | --- |
-| `tools/fleet-tui/src/cli.ts` | Entry point. |
-| `tools/fleet-tui/src/cli-core.ts` | Arg parsing and artifact download. |
-| `tools/fleet-tui/src/fleet-api-client.ts` | Typed HTTP client. |
-| `tools/fleet-tui/src/fleet-turn-stream.ts` | Strict stream lifecycle. |
-| `tools/fleet-tui/src/sse.ts` | SSE framing and chunk validation. |
-| `tools/fleet-tui/src/tui/application.ts` | Main-screen lifecycle. |
-| `tools/fleet-tui/src/tui/store.ts` | Atomic store. |
-| `tools/fleet-tui/src/tui/screen.ts` | Alternate-screen layout. |
-| `src/fleet_rlm/api/sse.py` | Backend SSE projection (contract source). |
-| `src/fleet_rlm/api/ui_stream.py` | Typed live chunk union (contract source). |
-
-See also [Fleet CLI](applications--fleet-cli) for the supervised launch path, and [Architecture](overview--architecture) for the system context.
+| `tools/fleet-tui/src/cli.ts` | Node entry point; session create/resume and hydration |
+| `tools/fleet-tui/src/cli-core.ts` | CLI options, usage text, atomic verified artifact save |
+| `tools/fleet-tui/src/fleet-api-client.ts` | Typed HTTP client for sessions, turns, settings, files, artifacts |
+| `tools/fleet-tui/src/fleet-turn-stream.ts` | Strict stream lifecycle grammar |
+| `tools/fleet-tui/src/sse.ts` | SSE framing + generated chunk validation |
+| `tools/fleet-tui/src/tui/application.ts` | Application wiring, editor, key input routing, drafts |
+| `tools/fleet-tui/src/tui/store.ts` | Renderer-independent store and reducer |
+| `tools/fleet-tui/package.json` | Dependency pins and pnpm scripts |

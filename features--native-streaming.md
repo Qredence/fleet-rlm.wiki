@@ -1,66 +1,67 @@
 # Native streaming
-Active contributors: Zachary BENSALEM
 
-
-Native streaming is the path that turns live RLM reasoning into text an operator can watch. Every detail the RLM produces during a Turn becomes a transport-neutral `RuntimeEvent`, which `api/sse.py` projects into typed AI SDK UI frames delivered over SSE, which the pi-tui client renders. Live per-iteration reasoning is streamed on this path; `dspy.RLM(verbose=...)` is host-logger-only and never appears in the operator view.
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
-An RLM Turn can take a long time. The operator needs to see, as it happens, the model's reasoning, the Python it writes, the interpreter output, and the host tools it calls. Native streaming exists so this evidence reaches the client in near real time, in a strict order, and is then reconciled against the final trajectory so the durable record matches what the operator saw.
+Operators watch a Turn think while it happens: per-iteration reasoning, the exact code the RLM sends to the Daytona interpreter, and bounded execution output stream over SSE into the pi-tui client in real time. This is Fleet's own observation path, not DSPy's `verbose` flag. The wire vocabulary is the canonical event set described in [Runtime events](primitives--runtime-events); the client side is [Fleet TUI SSE pipeline](applications--fleet-tui--sse-pipeline).
 
 ## How it works
 
+### Observation at the interpreter boundary
+
+`src/fleet_rlm/rlm/runner.py` executes one fresh `dspy.RLM` per Turn. Rather than waiting for the finished prediction, it binds an observer into the caller-owned Daytona interpreter through `bind_native_rlm_observer` in `src/fleet_rlm/rlm/dspy_contract.py` (a DSPy `BaseCallback`, `_RLMTraceCallback`), and wraps host tools with `observe_tool` from `src/fleet_rlm/rlm/tool_observer.py`. Each interpreter action produces live details in `src/fleet_rlm/rlm/events.py`:
+
+- `RLMReasoning`, `RLMCode`, `RLMOutput` all carry `step`, a per-step `stream_id`, and `is_delta` / `is_final` flags. Long reasoning, code, and output are emitted as bounded deltas under one stable stream identity per step, so the TUI can append into one growing card instead of repainting.
+- Public text is truncated through `rlm/sanitize.py`; the Turn's `max_output_chars` budget bounds what the interpreter returns.
+
+Host-side tool activity (filesystem, memory, recursive `rlm_query`) streams separately through `ToolStarted` / `ToolCompleted` / `ToolFailed` views that expose only bounded allowlisted metadata.
+
+### Trajectory reconciliation
+
+Live observation is best-effort: observability must never slow or alter execution, so gaps are expected. When the native call completes, `normalize_prediction_trajectory` projects DSPy's immutable `REPLHistory` into canonical `TrajectoryStep`s, and `reconcile_trajectory` in `src/fleet_rlm/rlm/trajectory_projection.py` merges them with the live stream:
+
+- Matching is on (type, step, stream_id, public text), ignoring `is_delta`/`is_final` flag drift.
+- A canonical full-text row that matches a live row preserves the live `stream_id` and is marked `is_final` with `is_delta=False`, closing one stream rather than duplicating it.
+- The interpreter may run a host bootstrap capsule before DSPy's first action; reconciliation aligns canonical details to those earlier observed steps by exact payload match, so setup actions are updated in place instead of emitted twice.
+- Genuinely missing iterations (unobserved steps) are filled from the trajectory, which is also how gaps or corrections in the live view heal after completion.
+
+### Why `dspy.RLM(verbose=…)` is not enough
+
+DSPy's `verbose` writes progress to host loggers. It is useful for development, but it is host-logger-only: it is not a typed stream, carries no stable stream identities or bounded deltas, cannot be projected into SSE chunks or the canonical vocabulary, and in benchmark profiles it is turned off (`verbose = false`) to keep host logs free of model-generated output. Operator evidence therefore always flows RuntimeEvents → SSE → TUI; `verbose` remains a side channel for the host operator only.
+
+### Bounded repair instead of hard stops
+
+The Daytona interpreter (`src/fleet_rlm/daytona/interpreter.py`, with output classification in `daytona/interpreter_output.py`) returns corrective feedback on recoverable mistakes rather than terminating the Run: empty or oversized code gets a direct repair message, and a repeated identical action that makes no progress gets one bounded repair (category `no_progress`). A second consecutive identical repeat raises `RunNoProgressError` (`src/fleet_rlm/rlm/errors.py`) and terminates the Turn; any different action resets the counter. Repair feedback is itself a public, bounded observation, so the operator sees the model recover in the stream.
+
 ```mermaid
-flowchart LR
-    RLM[dspy.RLM + Daytona interpreter] -->|bind_observer| OBS[interpreter / tool observer]
-    OBS --> EV[RuntimeEvent envelope in src/fleet_rlm/rlm/events.py]
-    EV --> PROJ[AISDKUIProjector in api/sse.py]
-    PROJ --> CHUNK[typed Fleet UI chunk in api/ui_stream.py]
-    CHUNK --> SSE[SSE stream: one start, one terminal, DONE last]
-    SSE --> TUI[pi-tui fleet-turn-stream.ts / sse.ts]
-    FINAL[completed DSPy trajectory] --> REC[reconcile_trajectory in trajectory_projection.py]
-    REC --> EV
+graph LR
+    rlm["fresh dspy.RLM (rlm/runner.py)"] --> interp["Daytona interpreter (daytona/interpreter.py)"]
+    interp --> observer["bind_native_rlm_observer (rlm/dspy_contract.py)"]
+    observer --> details["RLMReasoning/RLMCode/RLMOutput deltas (rlm/events.py)"]
+    details --> sse["api/sse.py + api/ui_stream.py chunks"]
+    sse --> tui["pi-tui live projection"]
+    pred["completed prediction trajectory"] --> recon["reconcile_trajectory (rlm/trajectory_projection.py)"]
+    recon --> gaps["fill gaps, finalize streams, align setup steps"]
+    gaps --> tui
+    interp --> repair["bounded repair / RunNoProgressError"]
+    repair --> sse
 ```
-
-A fresh native `dspy.RLM` runs inside a Daytona Sandbox with a caller-owned interpreter. The interpreter's `bind_observer` and the wrapped host tools emit observation details. Each observation becomes an immutable `RuntimeEvent` envelope carrying `schema_version`, `event_id`, `run_id`, `session_id`, a strictly increasing `sequence`, a timestamp, and one closed typed `detail`.
-
-The typed details are the closed vocabulary in `src/fleet_rlm/rlm/events.py`: `RunStarted`, `Status`, `StepStarted`/`StepFinished`, `RLMReasoning`, `RLMCode`, `RLMOutput`, `ToolStarted`/`ToolCompleted`/`ToolFailed`, `SkillActivated`/`SkillLoaded`, `AttachmentRead`, `WarningEvent`, `ArtifactCreated`, `Usage`, `StructuredResult`, `TextDelta`/`TextCompleted`, and the terminal `RunCompleted`/`RunFailed`/`RunCancelled`/`RunTimedOut`. `EventRecorder` assigns the sequence and refuses to emit a second terminal detail, so each stream has exactly one terminal event.
-
-`AISDKUIProjector` in `src/fleet_rlm/api/sse.py` turns each event into one or more typed chunks in the AI SDK UI v1 shape: `start`, `start-step`/`finish-step`, `reasoning-start`/`reasoning-delta`/`reasoning-end`, `data-rlm-code`, `data-rlm-output`, `tool-input-available`/`tool-output-available`/`tool-output-error`, `data-status`, `data-skill`, `data-attachment`, `data-artifact`, `data-usage`, `data-structured-result`, `text-start`/`text-delta`/`text-end`, `finish`, `abort`, and `error`. Every chunk is validated against the discriminated `FleetUIMessageChunk` union in `src/fleet_rlm/api/ui_stream.py` before it is serialized, and `src/fleet_rlm/api/openapi.py` derives the chunk schemas for the OpenAPI contract.
-
-## Observation at the interpreter boundary
-
-Live code and output are observed at the interpreter boundary and through host tools, not by reading DSPy internals. `RLMReasoning` and `RLMCode` are emitted as the interpreter streams them. `RLMOutput` deltas carry one per-step stream identity, and the final non-delta correction for a step is projected as a stable `is_final` row that upserts the same stream instead of appending a second card.
-
-## Reconciliation
-
-When the Turn completes, `src/fleet_rlm/rlm/trajectory_projection.py` reconciles the completed DSPy trajectory against the live observations. A live row whose public payload already matches (type, step, stream id, projected text) is kept and its flags are corrected to canonical values without re-emitting content. A genuinely differing same-step detail is replaced and re-emitted under the same stable step id, so the TUI upserts rather than duplicates. A live reasoning stream that must be corrected is closed first, then reopened under a distinct `:canonical`-suffixed stream id so strict clients never see a reopened AI SDK part. Reconciliation retains one canonical output part per step.
-
-The SSE stream itself is framed as one `start`, one terminal chunk, and a final `[DONE]` sentinel. The TUI consumes this through `tools/fleet-tui/src/fleet-turn-stream.ts` for strict lifecycle and `tools/fleet-tui/src/sse.ts` for frame and chunk validation. The generated chunk validation tables in `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts` are produced by `scripts/generate_tui_chunk_validation.py` and kept in sync via `make api-sync`.
 
 ## Integration points
 
-- Runtime events are transport-neutral and backend-owned; only `api/sse.py` projects the public AI SDK UI v1 stream.
-- `src/fleet_rlm/api/ui_message.py` projects durable assistant results on reload, keeping the live transport union separate from the durable `AssistantPart` vocabulary.
-- The TUI's live projection and durable reload projection share helpers in `tools/fleet-tui/src/tui/projection-helpers.ts`.
-
-## Entry points for modification
-
-- Add a new observation type by extending the detail union in `src/fleet_rlm/rlm/events.py` and its projection in `api/sse.py`.
-- Change the typed chunk transport in `src/fleet_rlm/api/ui_stream.py`, then run `make api-sync` to regenerate OpenAPI and TUI types.
-- Adjust reconciliation behavior in `src/fleet_rlm/rlm/trajectory_projection.py`.
+- SSE and transport: `src/fleet_rlm/api/sse.py` is the only projector of the public AI SDK UI v1 stream; `src/fleet_rlm/api/ui_stream.py` owns the typed live chunk union.
+- Canonical events: live details adapt into the closed vocabulary in `src/fleet_rlm/events/canonical.py`.
+- Tracing: the same Turn optionally opens a `fleet_turn` span; see [MLflow tracing](features--mlflow-tracing). Traces never carry the full event stream.
+- Turn pipeline: stream settlement and the replay-vs-live distinction are owned by the coordinator and lifecycle; see [Turn execution](features--turn-execution).
 
 ## Key source files
 
 | File | Role |
 | --- | --- |
-| `src/fleet_rlm/rlm/events.py` | Closed `RuntimeEvent` envelope and detail vocabulary. |
-| `src/fleet_rlm/api/sse.py` | `AISDKUIProjector`, RuntimeEvent to chunk projection. |
-| `src/fleet_rlm/api/ui_stream.py` | Typed `FleetUIMessageChunk` discriminated union. |
-| `src/fleet_rlm/rlm/trajectory_projection.py` | Live/trajectory reconciliation and canonical stream ids. |
-| `src/fleet_rlm/api/ui_message.py` | Durable assistant result reload projection. |
-| `scripts/generate_tui_chunk_validation.py` | Generated TUI chunk validation tables. |
-| `tools/fleet-tui/src/fleet-turn-stream.ts` | TUI stream lifecycle. |
-| `tools/fleet-tui/src/sse.ts` | TUI SSE frame and chunk validation. |
-
-Native streaming is the operator-facing execution surface. The optional trace metadata that appears on the `start`/`finish` chunks is covered in [MLflow tracing](features--mlflow-tracing), and the full lifecycle around a Turn is in [Turn execution](features--turn-execution).
+| `src/fleet_rlm/rlm/runner.py` | Executes the fresh RLM, binds observers, publishes events |
+| `src/fleet_rlm/rlm/dspy_contract.py` | `_RLMTraceCallback`, `bind_native_rlm_observer`, `normalize_prediction_trajectory` |
+| `src/fleet_rlm/rlm/events.py` | `RLMReasoning`/`RLMCode`/`RLMOutput` with stream identities and delta flags |
+| `src/fleet_rlm/rlm/trajectory_projection.py` | `reconcile_trajectory`, canonical projection, setup-step alignment |
+| `src/fleet_rlm/daytona/interpreter.py` | Action execution, bounded repair feedback, `RunNoProgressError` trigger |
+| `src/fleet_rlm/api/sse.py` / `src/fleet_rlm/api/ui_stream.py` | Public SSE chunk projection and typed stream union |

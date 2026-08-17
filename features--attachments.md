@@ -1,72 +1,81 @@
 # Attachments
-Active contributors: Zachary BENSALEM
 
-
-Attachments are durable files the operator uploads once and then references from a Turn. This page covers the upload flow, integrity verification, Run staging, and byte budgets. See [artifacts publication](features--artifacts-publication) for committed Run outputs and [workspace files](features--workspace-files) for the Session Workspace.
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
-A Turn often needs input files: data, documents, or reference material. The operator uploads an Attachment once, the backend stores it durably, verifies its integrity, and stages a private copy into the Run's sandbox before the RLM starts. The RLM can then read the staged file and reason over it.
+Attachments let a client upload a file once and reference it from any later
+turn in the same workspace. Uploads are durable before any turn sees them,
+and bytes are staged privately into each Run's sandbox. Storage topology and
+volume layout detail lives in
+[systems/files-workspace](systems--files-workspace).
 
 ## How it works
 
-Upload goes through `POST /api/attachments`, handled by `AttachmentLifecycleService`.
+### Upload
 
-1. **Upload bytes.** The streamed body is read in chunks (`chunk_bytes=64 KiB`). If the total exceeds `max_upload_bytes` (default 10485760, about 10 MiB) the upload fails. The filename is sanitized and the size is validated.
-2. **Compute metadata.** The service generates an Attachment id, computes the SHA-256 checksum and byte size, and builds an `AttachmentRef` with the sanitized filename and content type.
-3. **Write bytes before metadata.** The blob is written to Workspace Volume Scope first, then the catalog row is created. If the catalog write fails, the blob is rolled back. This ordering means a metadata row never points at missing bytes.
-4. **Serve metadata.** `GET /api/attachments/{attachment_id}` returns the metadata record.
+`POST /api/attachments` accepts one multipart file
+(`src/fleet_rlm/api/routes/attachments.py`). `AttachmentLifecycleService`
+in `src/fleet_rlm/files/lifecycle.py` then:
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R as POST /attachments
-    participant S as AttachmentLifecycleService
-    participant Vol as Volume Scope
-    participant Cat as Attachment Catalog
-    Op->>R: upload file (streamed)
-    R->>S: upload(access, upload)
-    S->>S: chunked read + size check
-    S->>S: sha256 + AttachmentRef
-    S->>Vol: write blob
-    S->>Cat: create metadata row
-    Cat-->>S: ok
-    S-->>R: AttachmentResponse (201)
-```
+1. **Sanitizes the filename** with `sanitize_filename` in
+   `src/fleet_rlm/files/safety.py`: no path separators, no traversal, no
+   hidden names, a 255-character allowlist pattern.
+2. **Reads the body in 64 KiB chunks** and rejects the upload as soon as it
+   exceeds the configured cap (default 10 MiB, `max_upload_bytes` in
+   `src/fleet_rlm/config.py`; `DEFAULT_MAX_BYTES` in
+   `src/fleet_rlm/files/safety.py`). Empty files are rejected.
+3. **Computes metadata**: id, byte size, and a SHA-256 checksum.
+4. **Writes bytes before metadata.** The blob goes to the Workspace Volume
+   first via the blob gateway (`src/fleet_rlm/files/volume_storage.py`
+   protocol), and only then does the catalog row get created. If catalog
+   creation fails, the just-written blob is removed, so a failed upload
+   leaves no orphaned bytes and no dangling metadata.
 
-### Run staging
+The route returns `AttachmentRef` metadata (id, filename, content type,
+byte size, checksum) and never the storage path; storage references stay
+private inside `files/lifecycle.py`.
 
-When a Turn references Attachment ids, preparation stages them into the Run's sandbox:
+### Authorization
 
-- `prepare_run()` reads each referenced blob and re-verifies that the byte size and SHA-256 match the stored metadata. A mismatch raises an integrity error and fails the Turn.
-- Staged files are written to private Run paths via `write_private` and registered as `PreparedAttachments`. If staging fails midway, already-written staging paths are rolled back.
-- The staged paths are exposed to the RLM through the interpreter context capsule, so the model can read them during execution.
+Every operation takes an `AttachmentAccess(user_id, workspace_id)` from the
+deterministic local scope (`src/fleet_rlm/api/dependencies.py`). Catalog
+lookups are scoped to that pair, so attachments are never shared across
+workspaces. Duplicate ids in one selection and references to missing ids
+both fail closed.
 
-### Budgets
+### Run staging and integrity
 
-- `max_upload_bytes` caps the total size of one uploaded Attachment (default 10485760 bytes).
-- Duplicate Attachment ids in one selection fail validation.
-- The same `max_upload_bytes` value also bounds the Workspace and memory file sizes across the runtime (`src/fleet_rlm/config.py`).
+When a turn lists `attachment_ids`, preparation calls
+`AttachmentLifecycleService.prepare_run`, which:
+
+- re-reads each blob and verifies byte size and SHA-256 against the stored
+  metadata, raising `AttachmentIntegrityError` on any mismatch;
+- writes the verified bytes to a private Run path
+  (`sessions/{session_id}/.../attachments/{id}`) through a
+  `RunAttachmentSink`, rolling back already-staged files in reverse order on
+  failure;
+- hands the RLM only the sandbox paths and bounded metadata, so the model
+  sees attachment facts without host paths.
+
+This is how turn-time reference validation works: an attachment id that
+cannot be resolved, authorized, or integrity-verified fails the turn during
+preparation with a closed public message, never mid-stream.
 
 ## Integration points
 
-- `src/fleet_rlm/api/routes/attachments.py` owns the upload and metadata routes.
-- `src/fleet_rlm/files/lifecycle.py` is `AttachmentLifecycleService` (upload, authorization, integrity, staging).
-- `src/fleet_rlm/chat/run_preparation.py` stages referenced Attachments during `prepare_run`.
-- `src/fleet_rlm/daytona/run_environment.py` wires the blob gateway and size limits.
-
-## Entry points for modification
-
-- To change the upload cap, edit `max_upload_bytes` in `src/fleet_rlm/config.py`.
-- To change upload or staging policy, edit `AttachmentLifecycleService` in `src/fleet_rlm/files/lifecycle.py`.
-- To change the attachment routes, edit `src/fleet_rlm/api/routes/attachments.py`.
+- [Turn execution](features--turn-execution): staging happens inside preparation.
+- [systems/daytona-runtime](../systems/daytona-runtime/): the Workspace
+  Volume gateway stores the bytes.
+- [artifacts-publication](features--artifacts-publication): the opposite direction,
+  outputs instead of inputs, sharing the volume/catalog split.
 
 ## Key source files
 
-| File | Role |
+| Path | Role |
 | --- | --- |
-| `src/fleet_rlm/api/routes/attachments.py` | Upload and metadata HTTP routes |
-| `src/fleet_rlm/files/lifecycle.py` | `AttachmentLifecycleService` lifecycle |
-| `src/fleet_rlm/chat/run_preparation.py` | Run staging of referenced Attachments |
-| `src/fleet_rlm/files/models.py` | Attachment models (`AttachmentRef`, `PreparedAttachments`) |
-| `src/fleet_rlm/config.py` | `max_upload_bytes` setting |
+| `src/fleet_rlm/api/routes/attachments.py` | Upload and metadata routes |
+| `src/fleet_rlm/files/lifecycle.py` | Upload ordering, authorization, integrity, Run staging |
+| `src/fleet_rlm/files/models.py` | `AttachmentRef`, `AttachmentAccess`, staging types |
+| `src/fleet_rlm/files/volume_storage.py` | Volume blob/tree storage protocols |
+| `src/fleet_rlm/files/safety.py` | Filename sanitization and the 10 MiB default cap |

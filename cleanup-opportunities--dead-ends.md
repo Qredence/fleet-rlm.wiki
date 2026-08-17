@@ -1,42 +1,55 @@
-# Dead ends: empty source directories
-Active contributors: Zachary BENSALEM
+# Dead ends
 
+Candidates that survived verification with `rg` across `src/`, `tests/`,
+`scripts/`, `migrations/`, and the `Makefile`. One candidate that turned out
+to be live is listed at the end with the verdict flipped.
 
-Command: `find src/fleet_rlm -type d -empty | sort` returns 19 empty directories. None of them contain files, not even `__init__.py`, so they are pure namespace scaffolding left over from earlier refactors. They are safe to delete once you confirm nothing imports them.
+## `SkillRow` SQL model
 
-| Path (from repo root) |
-|-----------------------|
-| `src/fleet_rlm/api/auth` |
-| `src/fleet_rlm/api/events` |
-| `src/fleet_rlm/api/routers/optimization` |
-| `src/fleet_rlm/api/routers/ws` |
-| `src/fleet_rlm/api/runtime_services` |
-| `src/fleet_rlm/api/schemas` |
-| `src/fleet_rlm/integrations/config` |
-| `src/fleet_rlm/integrations/database` |
-| `src/fleet_rlm/integrations/daytona` |
-| `src/fleet_rlm/integrations/llm_profiles` |
-| `src/fleet_rlm/integrations/observability` |
-| `src/fleet_rlm/quality/eval` |
-| `src/fleet_rlm/runtime/agent` |
-| `src/fleet_rlm/runtime/content` |
-| `src/fleet_rlm/runtime/execution` |
-| `src/fleet_rlm/runtime/modules` |
-| `src/fleet_rlm/runtime/tools` |
-| `src/fleet_rlm/scaffold` |
-| `src/fleet_rlm/utils` |
+- Where: `src/fleet_rlm/persistence/models.py` line 233 (`class SkillRow`).
+- What: a `fleet_skills` table row for a persisted Skill catalog.
+- Why it appears dead: the model's own docstring says "Retained SQL row; the
+  active bundled runtime catalog is in memory." References are limited to the
+  model definition, the canonical Alembic baseline
+  (`migrations/versions/019f5b3c96bd_canonical_coordinated_turn_baseline.py`),
+  and a schema test
+  (`tests/unit/backend/test_session_schema.py`). No repository under
+  `src/fleet_rlm/persistence/repositories/` reads or writes the table, and
+  `create_app()` serves the Skill catalog from an in-memory bundle.
+- Caveat: the table is part of the frozen Alembic baseline, so removing the
+  row class requires a deliberate migration decision, not just a code delete.
 
-The list breaks into four groups by intent:
+## `utility_lm` model role
 
-| Group | Paths | Notes |
-|-------|-------|-------|
-| API surface that was cut | `api/auth`, `api/events`, `api/runtime_services`, `api/schemas`, `api/routers/optimization`, `api/routers/ws` | The legacy top-level chat, `/api/v1`, and WebSocket surfaces were removed (see the workspace map). `routers/ws` and `routers/optimization` have no live routes. |
-| Integration wrappers | `integrations/config`, `integrations/database`, `integrations/daytona`, `integrations/llm_profiles`, `integrations/observability` | Real equivalents live elsewhere, for example Daytona logic in `src/fleet_rlm/daytona/`, persistence in `src/fleet_rlm/persistence/`, and profiles in `src/fleet_rlm/config.py`. |
-| Quality and runtime scaffolding | `quality/eval`, `runtime/agent`, `runtime/content`, `runtime/execution`, `runtime/modules`, `runtime/tools` | The `runtime/` split predates the current layout where execution lives under `src/fleet_rlm/chat/`, `src/fleet_rlm/rlm/`, and `src/fleet_rlm/daytona/`. |
-| Loose namespaces | `scaffold`, `utils` | `utils` never gained a home; `scaffold` is unused. |
+- Where: `src/fleet_rlm/rlm/model_bundle.py` lines 18 and 31 (`utility_lm`
+  field on `RLMModelBundle`, default `None`).
+- What: a third model slot alongside `root_lm` and `sub_lm`.
+- Why it appears dead: nothing in `src/` ever passes a non-`None` value.
+  `src/fleet_rlm/daytona/run_environment.py` and
+  `src/fleet_rlm/rlm/routing_eval.py` construct the bundle with root and sub
+  models only, and the only test mention
+  (`tests/unit/backend/test_rlm_factory.py:42`) asserts that
+  `bundle.utility_lm is None`.
+- Caveat: removing the field touches the bundle's public shape; it is cheap
+  to keep and plausible the role was reserved for a planned utility-model
+  feature. Flag for removal only if no roadmap item claims it.
 
-Before deleting, run `rg "fleet_rlm\.(api\.auth|utils|scaffold|runtime\.)"` to confirm no live imports remain. None of these are referenced by the current entrypoints in `src/fleet_rlm/main.py` or `src/fleet_rlm/cli/`.
+## `scripts/deployment_observability.py`
 
-## Where dead-code detection would live
+- Where: `scripts/deployment_observability.py`.
+- What: a helper that inspects deployment observability inputs.
+- Why it appears dead: a repo-wide search
+  (`rg deployment_observability`) finds exactly one reference, its own row in
+  `scripts/README.md`. It is not invoked by the `Makefile`, any CI workflow,
+  or any other script.
+- Caveat: it is documented in `scripts/README.md`, so it may be a
+  deliberately manual operator tool rather than true dead code. Orphan status
+  applies only to automation.
 
-There is no dedicated dead-code pass today. `git grep -n -E "TODO|FIXME|HACK|XXX"` and an AST walk in `scripts/check_codebase_tree.py` enforce boundaries and nested-ternary clarity, but unused-symbol detection is left to the linters. `uv run ruff check src/fleet_rlm` is not clean, so the reliable signal for unused imports would be the Ruff `F401` (unused import) rule against a pre-existing baseline, and `uvx deptry .` (wired as `make check-deps`) for unused dependencies. A low-cost habit is to run `uv run ruff check src/fleet_rlm --select F401 --output-format=concise` after the empty directories are removed. See [Architecture](overview--architecture) for where these namespaces fit.
+## Verified not dead
+
+- File-size candidates from an earlier draft (large modules under `src/fleet_rlm/daytona/` and `src/fleet_rlm/rlm/`) were checked and are all referenced by live turn paths; see [Complexity hotspots](cleanup-opportunities--complexity-hotspots) instead.
+- All `RLMModelBundle` consumers listed above were spot-checked for zero-importer status before writing this page; none were orphaned.
+
+Related: [Systems: persistence](systems--persistence) covers the
+repository layer that never adopted `SkillRow`.

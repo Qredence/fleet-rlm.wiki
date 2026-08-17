@@ -1,126 +1,88 @@
-# Turn coordination
-Active contributors: Zachary BENSALEM
+# Coordination
 
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
-This page covers who orchestrates a Turn after the claim and preparation succeed: the `TurnCoordinator` stream lifecycle, the `RunExecutionDriver` state machine, heartbeat and claim-loss handling, the cancellation path, and the durable claim transitions the persistence stores apply. It is the middle layer between the request route and the domain state.
-
-The pipeline end to end is described in [index.md](systems--turn-pipeline); resource building is in [preparation.md](systems--turn-pipeline--preparation); commit and failure settlement are in [lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit).
+`TurnCoordinator` in `src/fleet_rlm/chat/turn_coordinator.py` is the single public facade for the turn pipeline. It owns delivery ordering: when a heartbeat starts, how replay differs from live execution, how failures settle before headers vs during a stream, and exactly one terminal event per Run. Domain modules keep their own authority (lifecycle owns commit, preparation owns resources, the runner owns DSPy execution); the coordinator composes them without duplicating their state.
 
 ## Directory layout
 
 ```text
 src/fleet_rlm/chat/
-  turn_coordinator.py      # open, _replay, _execute, _start_heartbeat, claim-loss cleanup
-  run_execution.py         # RunExecutionDriver: drain, settle, cancellation, cleanup handoff
-  run_claim.py             # decide_claim_transition: pure policy over ClaimState
-  run_authority.py         # RunAuthority.revoke() gates commit and host tool effects
-  run_ownership.py         # ClaimHeartbeat, shield_cleanup, stop_heartbeat
-  run_cleanup.py           # RunCleanupSupervisor (bounded detached cleanup)
-  preparation_attempt.py   # owned preparation wait/cancel/quarantine/settle
-src/fleet_rlm/persistence/repositories/
-  run_claim_decisions.py   # replay, active-Run rejection, SQL commit fencing
-  run_liveness.py          # heartbeat touch, recovery ownership, cancellation marking, tombstones
-  run_final_state.py       # commit and settlement transitions
-  run_queries.py           # committed receipts, replay, session history
-src/fleet_rlm/api/routes/runs.py   # PUT /api/runs/{run_id}/cancellation
+├── turn_coordinator.py       # TurnCoordinator, OpenedTurnStream, heartbeat loop
+├── run_execution.py          # RunExecutionDriver: post-preparation stream machine
+├── preparation_attempt.py    # PreparationAttempt: wait/cancel/quarantine/settle
+├── run_ownership.py          # ClaimHeartbeat, shield_cleanup, stop_heartbeat
+└── run_runtime_owner.py      # RunOwnership handle behind open_owned()
 ```
 
 ## Key abstractions
 
-| Type | File | One-line description |
+| Type / function | File | Description |
 | --- | --- | --- |
-| `TurnCoordinator` | `src/fleet_rlm/chat/turn_coordinator.py` | Owns public delivery ordering while domain modules own state |
-| `RunExecutionDriver` | `src/fleet_rlm/chat/run_execution.py` | Owns the complete post-preparation execution and settlement protocol |
-| `ClaimHeartbeat` | `src/fleet_rlm/chat/run_ownership.py` | Heartbeat task plus a `lost` event signaling durable claim loss |
-| `RunAuthority` | `src/fleet_rlm/chat/run_authority.py` | Per-Run flag revoked on claim loss; gates commit and Host-Mediated Tool effects |
-| `RunCleanupSupervisor` | `src/fleet_rlm/chat/run_cleanup.py` | Process-owned bounded inventory for detached cleanup jobs |
-| `PreparationAttempt` | `src/fleet_rlm/chat/preparation_attempt.py` | Owns the preparation task, cancellation, quarantine, and failure settlement |
-| `decide_claim_transition` | `src/fleet_rlm/chat/run_claim.py` | Pure function returning the durable decision for any `ClaimCommand` |
-| Run state stores | `src/fleet_rlm/persistence/repositories/turns.py` | Facades applying claim, liveness, and final-state helpers under one lock/transaction |
+| `TurnCoordinator` | `src/fleet_rlm/chat/turn_coordinator.py` | Facade composing lifecycle, preparation, runner, projector, cleanup |
+| `OpenedTurnStream` | `src/fleet_rlm/chat/turn_coordinator.py` | Prepared stream handle whose `aclose()` shields settlement |
+| `RunOwnership` | `src/fleet_rlm/chat/run_runtime_owner.py` | P21 wrapper returned by `open_owned()`; see [Run ownership](systems--turn-pipeline--ownership) |
+| `RunExecutionDriver` | `src/fleet_rlm/chat/run_execution.py` | Streams execution events and projects the durable receipt into one terminal |
+| `ClaimHeartbeat` | `src/fleet_rlm/chat/run_ownership.py` | Task + `lost` event pair tracking durable claim liveness |
+| `PreparationAttempt` | `src/fleet_rlm/chat/preparation_attempt.py` | Owned preparation task with claim-loss waiter and cancel/settle paths |
+| `CommittedTurnEventProjector` | `src/fleet_rlm/chat/committed_turn_events.py` | Projects a `CommittedTurn` into replay or live-suffix events |
 
 ## How it works
 
-### Claim state machine
-
-`src/fleet_rlm/chat/run_claim.py` defines one pure policy applied identically by the in-memory and SQL stores. `ClaimStatus` is `running`, `settling`, `completed`, `failed`, `cancelled`, or `timeout`. Commands are `FailClaim`, `BeginSettlement`, `RevokeClaim`, `CompleteSettlement`, and `HeartbeatClaim`. Heartbeats are allowed only while the claim is `running` or `settling`.
-
-```mermaid
-graph LR
-    A[running] -->|FailClaim| F[failed]
-    A -->|FailClaim| X[cancelled]
-    A -->|FailClaim| T[timeout]
-    A -->|BeginSettlement| B[settling]
-    A -->|RevokeClaim| B
-    B -->|CompleteSettlement| F
-    B -->|CompleteSettlement| X
-    B -->|CompleteSettlement| T
-    A -->|store.commit| C[completed]
-```
-
-`BeginSettlement` revokes commit authority while retaining the claim for cleanup; `CompleteSettlement` releases the retained claim only after owned cleanup finished. A racing commit always wins: `RevokeClaim` against a committed Run is a benign no-op logged at INFO (`_revoke_claim` in `src/fleet_rlm/chat/turn_coordinator.py`).
-
-### Heartbeat and claim loss
-
-`_start_heartbeat` in `src/fleet_rlm/chat/turn_coordinator.py` runs task `fleet-turn-heartbeat`. Interval is `max(0.01, lifecycle.heartbeat_seconds)` (10 seconds by default); staleness is `max(interval * 3, stale_after_seconds)` (60 seconds by default). On `RunAlreadyCompletedError` the heartbeat stops: a committed Run released its claim. On `RunLifecycleUnavailableError` or `RunStateError` it revokes `RunAuthority` and sets the `lost` event. Transient persistence errors retry until the authority deadline.
-
-When `lost` is set, `RunExecutionDriver._wait_for_event` races it against the next runner event, and the driver hands ownership to detached cleanup (`_handoff_cleanup_or_drain`), which revokes the claim, fences the Session via `claim_loss_fence` (Daytona's `fence_session`), drains the stream, closes the prepared run, and only then calls `complete_settling`. If the cleanup supervisor is at capacity (8 jobs), cleanup drains inline instead, preserving ownership of recursive workers.
-
-### Execution settlement
-
-`RunExecutionDriver.stream` drains runner events, forbids terminal events from the runner itself, then settles the outcome. Timeout and cancelled outcomes revoke the in-memory authority before durable settlement so detached recursive workers cannot acquire new child runtimes during cleanup. A successful outcome starts the `fleet-turn-finalization` task, waits for it against the claim-loss waiter and the execution deadline, and projects the committed Turn suffix (`artifact.created*`, usage, structured result, text) before the single terminal `run.completed` event.
-
-### Cancellation path
-
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant R as runs route
-    participant L as RunLifecycleService
-    participant S as SqlAlchemyRunStateStore
-    participant X as RunExecutionDriver
+    participant R as Route
+    participant C as TurnCoordinator
+    participant L as RunLifecycle
+    participant A as PreparationAttempt
+    participant D as RunExecutionDriver
+    participant H as ClaimHeartbeat
 
-    C->>R: PUT /api/runs/{run_id}/cancellation
-    R->>L: request_cancel(access, run_id)
-    L->>S: request_cancel(access, run_id)
-    S->>S: mark cancel_requested_at (or cancel_requested)
-    S-->>L: requested | already_requested | already_terminal
-    L-->>R: CancellationResponse(state)
-    R-->>C: 200 {run_id, state}
-    X->>S: cancellation probe (polls, 2 attempts)
-    S-->>X: cancelled
-    X->>X: settle cancelled + tombstone, cleanup handoff
+    R->>C: open(OpenTurnCommand)
+    C->>C: cleanup.require_capacity()
+    C->>L: begin(RunClaim) within turn deadline
+    alt CommittedRunReplay
+        C-->>R: replay stream (project committed turn)
+    else ClaimedRun
+        C->>H: start heartbeat task
+        C->>A: wait() prepare task + heartbeat-loss waiter
+        A-->>C: PreparedRun
+        C->>D: stream(run, prepared, heartbeat)
+        D-->>R: RuntimeEvents then one terminal
+        C->>C: shield settlement + cleanup, release leases
+    end
 ```
 
-`PUT /api/runs/{run_id}/cancellation` (`src/fleet_rlm/api/routes/runs.py`) maps `RunNotFoundError` to 404 and returns one of `requested`, `already_requested`, `already_terminal`. The SQL store marks `cancel_requested_at`; the Run's cancellation probe polls the row (2 attempts, 50 ms retry). The executing Turn observes the probe in `DefaultRunPreparer` and `RunExecutionDriver`, settles a `cancelled` failure, persists the closed cancellation tombstone (`StatusPart` + usage + `TextPart("Turn cancelled")` via `commit_cancelled_tombstone` in `src/fleet_rlm/chat/turn_detail_policy.py`), and projects an `abort` chunk.
+Key coordination behaviors:
 
-### Startup recovery
-
-Both stores expose `reconcile_settling(fence, deadline)`. The Daytona composition (`src/fleet_rlm/composition/daytona.py`) reconciles stale `running`/`settling` rows at startup, taking conditional `recovery:{uuid4()}` ownership, fencing each Session through the provider (`fence_session`, 15 s budget per fence, 75 s overall budget), and completing stale-claim transitions with a cancelled tombstone when warranted. Fence failures restore the original owner and record retry metadata.
+- **Prepare before stream.** `_open_impl()` completes the claim and preparation before any transport sends headers, so preparation failures surface as ordinary errors or settled failures, not mid-stream surprises.
+- **Heartbeat.** `_start_heartbeat()` refreshes the durable claim on `heartbeat_seconds`, revokes run authority (`src/fleet_rlm/chat/run_authority.py`) when the lifecycle reports the claim lost or when transient failures exceed `stale_after_seconds`, and stops cleanly when the commit releases the durable claim (`RunAlreadyCompletedError` is benign).
+- **Failure and cancel settlement.** Preparation errors route through three `PreparationAttempt` paths: `cancel_and_settle()` for cancellation/timeout, `settle_failure()` for generic exceptions, and `_submit_claim_loss_with_cleanup()` when the durable claim was lost. Each samples claim loss both before and after cancelling so a stale claim is fenced (`claim_loss_fence`) instead of treated as a normal failure.
+- **Terminal ordering.** `RunExecutionDriver` emits `artifact.created` events from promotion receipts and exactly one of `run.completed`, `run.cancelled`, `run.failed`, or timeout; `terminal()` in `src/fleet_rlm/chat/run_execution.py` maps receipt failure codes to closed public messages.
+- **Committed turn events.** Replay projects the whole `CommittedTurn`; after a live commit the same projector emits only the suffix parts (artifact, usage, structured result, text) so evidence already streamed is not duplicated.
 
 ## Integration points
 
-- The route layer calls `TurnCoordinator.open()` and drains the returned `OpenedTurnStream`; see `src/fleet_rlm/api/routes/turns.py`.
-- The store facades (`src/fleet_rlm/persistence/repositories/turns.py`) are the only users of `decide_claim_transition`, applying it under their own lock or transaction.
-- `RunCleanupSupervisor` and `claim_loss_fence` are injected by composition and shared with `RunLifecycleService`.
-- Liveness helpers write `claim_heartbeat_at` rows only through the facade-owned session (`src/fleet_rlm/persistence/repositories/run_liveness.py`), so a disallowed or foreign claim never touches rows.
+- Consumed by turns routes in `src/fleet_rlm/api/routes/`; the coordinator sees no FastAPI types.
+- Lifecycle and receipts: [Lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit). Claim policy inputs: [Run and claim domain types](primitives--runs-and-claims).
+- `RunCleanupSupervisor` (`src/fleet_rlm/chat/run_cleanup.py`) bounds detached cleanup; `require_capacity()` failure maps to `RunLifecycleUnavailableError` before the claim starts.
+- MLflow tracing wraps preparation and execution spans via `turn_trace` / `turn_phase_span` in `src/fleet_rlm/observability/turn_tracing.py`.
 
 ## Entry points for modification
 
-- Change heartbeat cadence or claim-loss handling: `src/fleet_rlm/chat/turn_coordinator.py` and `src/fleet_rlm/chat/run_ownership.py`.
-- Change settlement or cancellation transitions: `src/fleet_rlm/chat/run_claim.py` (policy) and `src/fleet_rlm/persistence/repositories/run_final_state.py` (application).
-- Change recovery or fencing: `src/fleet_rlm/persistence/repositories/run_liveness.py` and the composition's reconcile call.
-- Change the cancellation API: `src/fleet_rlm/api/routes/runs.py` and `make api-sync`.
+- New settlement path or cleanup ordering: `TurnCoordinator._open_impl` and `_claim_loss_cleanup` in `src/fleet_rlm/chat/turn_coordinator.py`.
+- Heartbeat cadence or classification: `_start_heartbeat` plus `heartbeat_seconds` / `stale_after_seconds` on `RunLifecycleService`.
+- Terminal event mapping: `terminal()` in `src/fleet_rlm/chat/run_execution.py` (messages are a closed set; new public failure text must be added there).
+- Replay vs live suffix split: `CommittedTurnEventProjector.project` in `src/fleet_rlm/chat/committed_turn_events.py`.
 
 ## Key source files
 
-| File | Purpose |
+| File | Role |
 | --- | --- |
-| `src/fleet_rlm/chat/turn_coordinator.py` | Open, heartbeat, replay, execute, claim-loss cleanup |
-| `src/fleet_rlm/chat/run_execution.py` | Execution state machine and settlement races |
-| `src/fleet_rlm/chat/run_claim.py` | Pure claim transition policy |
-| `src/fleet_rlm/persistence/repositories/run_claim_decisions.py` | Replay, active-Run, and commit-fencing decisions |
-| `src/fleet_rlm/persistence/repositories/run_liveness.py` | Heartbeat, recovery ownership, cancellation, tombstones |
-| `src/fleet_rlm/persistence/repositories/run_final_state.py` | Commit and settlement transitions |
-| `src/fleet_rlm/api/routes/runs.py` | Cancellation endpoint |
+| `src/fleet_rlm/chat/turn_coordinator.py` | Facade, heartbeat, claim-loss settlement |
+| `src/fleet_rlm/chat/run_execution.py` | Execution driver and terminal projection |
+| `src/fleet_rlm/chat/preparation_attempt.py` | Owned preparation lifecycle |
+| `src/fleet_rlm/chat/run_ownership.py` | Cancellation-shield helpers |
+| `src/fleet_rlm/chat/committed_turn_events.py` | Durable turn to event projection |

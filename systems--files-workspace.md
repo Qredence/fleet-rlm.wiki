@@ -1,106 +1,107 @@
 # Files and workspace
 Active contributors: Zachary BENSALEM
 
-
 ## Purpose
 
-This page covers the durable file surfaces in `src/fleet_rlm/files/`: Attachment upload and staging, the Session Workspace tools, the Project deliverable tools, the public `files/` REST namespace, the bounded public URL tool, and the safe Volume path layout they share. These are the only ways a Run persists files that survive the sandbox. Writes are immediate private state independent of Turn Commit; they never become public Artifacts by themselves.
+This page covers `src/fleet_rlm/files/`: the Attachment upload lifecycle, the Session Workspace and Project tool surfaces, the public `files/` workspace access service, the pinned-address URL tool, and the shared path, validation, and storage contracts underneath them. All durable file state lives in Workspace Volume Scope along Fleet-controlled logical paths; Session Workspace and Project writes are immediately durable regardless of Turn outcome, while Artifact Candidates stay private until Turn Commit (see [Artifacts](systems--artifacts)).
 
 ## Directory layout
 
 ```
 src/fleet_rlm/files/
 ├── __init__.py
-├── errors.py
-├── host_volume.py              # host-backed Volume mirror for tests
-├── lifecycle.py                # AttachmentLifecycleService
-├── local_catalog.py            # attachment catalog values
-├── memory_candidate_tools.py   # propose_memory tool (Root-only)
-├── memory_candidates.py        # Run-scoped memory candidate promotion
-├── memory_models.py            # Workspace Memory record values (shared)
-├── memory_tools.py             # Workspace Memory tool host (shared)
-├── models.py                   # attachment access/upload/ref values
-├── paths.py                    # attachment path policies
-├── project_tools.py            # ProjectToolHost
-├── safety.py                   # filename/upload-size sanitization
-├── tools.py                    # Session Workspace tool host (attachment + misc tools)
-├── url_tool.py                 # bounded public-text URL tool
-├── volume_paths.py             # VolumePaths layout and path guards
-├── volume_storage.py           # Workspace Volume blob gateway
-├── workspace_access.py         # WorkspaceFileService (public files/ namespace)
-├── workspace_models.py         # SessionWorkspaceFS protocol + capability metadata
-├── workspace_tools.py          # WorkspaceToolHost
-└── workspace_validation.py     # normalize_workspace_path
+├── errors.py                 # AttachmentError, AttachmentNotFoundError, AttachmentValidationError
+├── host_volume.py            # HostVolumeMirror + host gateways for deterministic tests
+├── lifecycle.py              # AttachmentLifecycleService: upload, authorize, stage
+├── local_catalog.py          # Local attachment catalog + Volume blob gateway adapter
+├── memory_models.py          # Workspace Memory values and store port
+├── memory_tools.py           # Workspace Memory dspy.Tools
+├── models.py                 # AttachmentRef, AttachmentUpload, StagedAttachment, PreparedAttachments
+├── paths.py                  # Attachment storage and run-staging path policies
+├── project_tools.py          # projects/<slug>/ tool surface
+├── safety.py                 # filename and upload size validation
+├── tools.py                  # FileToolHost: attachment read tools + Artifact Candidate staging
+├── url_tool.py               # public-URL fetch tool with pinned address validation
+├── volume_paths.py           # VolumePaths layout, mount/slug/id validation
+├── volume_storage.py         # WorkspaceVolumeGateway protocols
+├── workspace_access.py       # public files/ WorkspaceFileService
+├── workspace_models.py       # SessionWorkspaceFS port, WorkspaceEntry, WorkspaceConflictError
+├── workspace_tools.py        # Session Workspace dspy.Tools
+└── workspace_validation.py   # lexical Session Workspace path policy
 ```
 
-Routes live in `src/fleet_rlm/api/routes/attachments.py`, `src/fleet_rlm/api/routes/workspace_files.py`, and `src/fleet_rlm/api/routes/volume.py`. Workspace Memory tooling lives here too and is covered on the [Workspace memory](systems--workspace-memory) page.
+(The memory candidate modules `memory_candidates.py` and `memory_candidate_tools.py` are covered by [Memory candidates](features--memory-candidates).)
 
 ## Key abstractions
 
 | Type | File | Description |
 | --- | --- | --- |
-| `AttachmentLifecycleService` | `src/fleet_rlm/files/lifecycle.py` | Owns upload, authorization, integrity, and Run staging for Attachments. |
-| `AttachmentCatalog` / `AttachmentBlobGateway` | `src/fleet_rlm/files/lifecycle.py` | Ports for attachment metadata and byte storage. |
-| `WorkspaceToolHost` | `src/fleet_rlm/files/workspace_tools.py` | Binds seven Session Workspace tools to one authorized workspace. |
-| `ProjectToolHost` | `src/fleet_rlm/files/project_tools.py` | Binds six Project tools under `projects/<slug>/`. |
-| `SessionWorkspaceFS` | `src/fleet_rlm/files/workspace_models.py` | Protocol for list/stat/read/write/append/delete/patch operations. |
-| `WorkspaceCapabilityMetadata` | `src/fleet_rlm/files/workspace_models.py` | Tells the model whether durable workspace tools are available. |
-| `WorkspaceFileService` | `src/fleet_rlm/files/workspace_access.py` | Deep public `files/` boundary over the Workspace Volume. |
-| `VolumePaths` | `src/fleet_rlm/files/volume_paths.py` | Validated logical layout for all Fleet-managed Volume roots. |
-| `normalize_workspace_path` | `src/fleet_rlm/files/workspace_validation.py` | Lexical policy for canonical POSIX-relative workspace paths. |
-| `UrlToolHost` (in `url_tool.py`) | `src/fleet_rlm/files/url_tool.py` | Bounded public-text URL retrieval kept behind the host boundary. |
+| `AttachmentLifecycleService` | `src/fleet_rlm/files/lifecycle.py` | Owns upload, authorization, integrity, and Run staging of attachments. |
+| `AttachmentRef` | `src/fleet_rlm/files/models.py` | Safe upload metadata: id, filename, content type, size, checksum; no storage refs. |
+| `VolumePaths` | `src/fleet_rlm/files/volume_paths.py` | Validated logical layout under the mount (default `/home/daytona/fleet`). |
+| `SessionWorkspaceFS` (Protocol) | `src/fleet_rlm/files/workspace_models.py` | Sync workspace port: list/stat/paged-read/write/append/delete/patch. |
+| `WorkspaceToolHost` | `src/fleet_rlm/files/workspace_tools.py` | Binds one Session Workspace to synchronous `dspy.Tool` objects. |
+| `ProjectToolHost` | `src/fleet_rlm/files/project_tools.py` | Same machinery rooted at the `projects/` Volume root. |
+| `WorkspaceFileService` | `src/fleet_rlm/files/workspace_access.py` | Public `files/` namespace service; clients never supply provider ids. |
+| `UrlToolHost` | `src/fleet_rlm/files/url_tool.py` | Bounded public-text URL retrieval behind the host boundary. |
+| `HostVolumeMirror` | `src/fleet_rlm/files/host_volume.py` | Host-backed Volume adapter for deterministic local tests. |
 
 ## How it works
 
-Uploads go through `AttachmentLifecycleService.upload`: it streams the source in bounded chunks, sanitizes the filename, computes a SHA-256, writes the blob to the Volume, and only then creates catalog metadata. `prepare_run` verifies each selected attachment's size and checksum against its ref, stages the bytes into the Run, and rolls back any written staging on failure. A Turn selects up to 32 attachments.
+Volume layout is centralized in `VolumePaths` (`src/fleet_rlm/files/volume_paths.py`). Path tokens must be UUID-shaped (`validate_path_id`); Project slugs must match `^[a-z0-9][a-z0-9._-]{0,63}$` and can never shadow the reserved Volume roots `sessions`, `files`, `artifacts`, `attachments`, or `memory`. Mount paths are absolute, non-root, and excluded from prohibited system prefixes.
+
+Attachments flow through `AttachmentLifecycleService`: the upload route hands an `AttachmentUpload` (streaming `AsyncByteSource`), the service sanitizes the filename (no path components, dotfiles rejected, `^[A-Za-z0-9._ -]{1,255}$`), enforces the 10 MiB cap in `src/fleet_rlm/files/safety.py`, computes the SHA-256, writes bytes through a blob gateway, and records the catalog row. At Turn preparation, selected attachments are reauthorized and staged into run-scoped logical paths through an `AttachmentRun` sink. The RLM then reads them via `FileToolHost` tools (`src/fleet_rlm/files/tools.py`), which reauthorize every call.
+
+Session Workspace tools (`WorkspaceToolHost` in `src/fleet_rlm/files/workspace_tools.py`) and Project tools (`src/fleet_rlm/files/project_tools.py`) are synchronous DSPy tools bound to one authorized filesystem. They support: `list_workspace_files` (bounded 100-entry pages), `stat_workspace_file`, `read_workspace_text` (cursor-paged, max 10,000 chars), `write_workspace_text` (with `overwrite`), `append_workspace_text`, `delete_workspace_path`, and `edit_workspace_text`; projects expose the matching `delete_project_path`/`edit_project_text` pair plus list/read/write/append. Workspace path lexis is strict (`src/fleet_rlm/files/workspace_validation.py`): relative only, canonical, max depth 8, max 1,024 bytes, `.fleet` reserved.
 
 ```mermaid
-flowchart TD
-    U[Upload] --> LC[AttachmentLifecycleService.upload]
-    LC --> BLOB[write blob to Volume]
-    BLOB --> META[create catalog metadata]
-    META --> PREP[prepare_run integrity check + stage]
-    PREP --> RUN[Run execution]
-    RUN --> WT[WorkspaceToolHost tools]
-    WT --> WS[sessions/{sid}/workspace]
-    RUN --> PT[ProjectToolHost tools]
-    PT --> PJ[projects/{slug}]
-    RUN --> UT[UrlToolHost fetch_url]
-    UT --> URL[sources/urls in workspace]
+graph TD
+    UP[upload route] --> LS[AttachmentLifecycleService]
+    LS --> VG[Volume gateway / HostVolume]
+    VG --> VOL[(Workspace Volume)]
+    PREP[Turn preparation] --> STAGE[run-scoped staging]
+    STAGE --> FTH[FileToolHost dspy.Tools]
+    PREP --> WS[DaytonaSessionWorkspaceFS]
+    WS --> WTH[WorkspaceToolHost tools]
+    WS --> PJT[ProjectToolHost tools]
+    WS --> MEM[Workspace Memory tools<br/>memory_tools.py]
+    WTH --> AG[Workspace agent<br/>mount + locks + inode revalidate]
+    AG --> VOL
 ```
 
-The Session Workspace tools in `src/fleet_rlm/files/workspace_tools.py` are `list_workspace_files`, `stat_workspace_file`, `read_workspace_text`, `write_workspace_text`, `append_workspace_text`, `delete_workspace_path`, and `edit_workspace_text`. Reads are paged with an opaque `next_cursor` until `eof` (max 10,000 chars per page). Writes honor an `overwrite` flag. The WS-7 deviation ended the old no-delete invariant: `delete_workspace_path` removes regular files and EMPTY directories only, never recurses, never follows symlinks, and rejects FIFOs and other non-regular nodes. `edit_workspace_text` replaces exactly one unique occurrence of `old` with `new`; it fails when `old` is absent or ambiguous. Both delete and edit accept an optional `expected_sha256` precondition so a changed file fails the mutation rather than being clobbered. Write and append enforce the workspace size bound. Tool event views expose only bounded metadata, never file content or edit fragments.
+Writes and appends close the cross-Sandbox TOCTOU window: the optional `expected_sha256` precondition is compared and the mutation applied inside a single mounted Workspace agent operation (in `src/fleet_rlm/daytona/workspace_agent_runtime.py`) with target locks plus inode revalidation; there is no separate host read in between. Errors map to stable codes: `checksum_mismatch`, `not_empty`, `ambiguous`, `missing`, each surfaced as a `conflict` tool error. Symlinks, FIFOs, and other non-regular nodes fail closed.
 
-Project tools in `src/fleet_rlm/files/project_tools.py` mirror the workspace tools but target `projects/<slug>/`, where the model names the slug explicitly and the backend only sanitizes it against `^[a-z0-9][a-z0-9._-]{0,63}$`. Reserved Volume roots (`sessions`, `files`, `artifacts`, `attachments`, `memory`) cannot be slugs. `delete_project_path` and `edit_project_text` carry the same file-and-empty-directory and `expected_sha256` semantics. Project writes are immediate private state for durable deliverables; scratch belongs in the Session Workspace.
+WS-7 deviation. The former append/update-only "no delete tool" invariant was ended by a user-approved WS-7 deviation (see `src/fleet_rlm/AGENTS.md`). `delete_workspace_path` and `edit_workspace_text` now mutate the same scope under strict semantics: delete targets regular files and EMPTY directories only; it never recurses and never follows symlinks; conditional preconditions use `expected_sha256`. No tool ever deletes or edits Attachments or Artifacts.
 
-The public REST boundary is `src/fleet_rlm/files/workspace_access.py`. `WorkspaceFileService` exposes list/stat/read/write/append/delete/patch over the public `files/` root of the Workspace Volume, mounted through a `WorkspaceAccessGateway`. The host adapter `_HostWorkspaceFileSession` is a credential-free local substitute for deterministic tests and rejects every symlink component.
+The URL tool (`src/fleet_rlm/files/url_tool.py`) fetches public text behind the host boundary: https-equivalent public URLs only, at most 3 redirects, 10 s timeout, 64 KiB chunks, a fixed allowlist of media types, and pinned address validation. The hostname is resolved at validate time and the request pins the resolved address, rejecting private, loopback, link-local, and multicast ranges via `ipaddress`, so DNS rebinding between validation and connect is closed. Fetched text is stored under `sources/urls/` in Session Workspace (or a bounded process-local cache where durable storage is unavailable).
 
-Path safety is centralized in `src/fleet_rlm/files/workspace_validation.py` (canonical relative paths, max depth 8, no traversal, reserved `.fleet` component) and `src/fleet_rlm/files/volume_paths.py` (UUID-shaped path ids, project slugs, mount validation against prohibited system directories, and `resolve_under_root`). The URL tool in `src/fleet_rlm/files/url_tool.py` is bounded (3 redirects, 10 s timeout, allowlisted media types, workspace `sources/urls` cache) and has no ambient proxy.
+`HostVolumeMirror` (`src/fleet_rlm/files/host_volume.py`) maps logical Volume paths to one isolated host directory for deterministic tests; it validates that every logical path stays under the mount and skips symlinks during enumeration. `WorkspaceFileService` (`src/fleet_rlm/files/workspace_access.py`) exposes independent read/write access to the public `files/` namespace to the Fleet API, with the same checksum-preconditioned mutations.
 
 ## Integration points
 
-- **Volume layout**: every surface above reads paths from `src/fleet_rlm/files/volume_paths.py`; the read-only `GET /api/volume/tree` route in `src/fleet_rlm/api/routes/volume.py` exposes a bounded logical view.
-- **Skills**: workspace and project tools are installed per-Turn and documented for the model by the `workspace-files` and `report-builder` Skills; see [Skills](systems--skills).
-- **Artifacts**: `publish_workspace_artifact` promotes validated workspace bytes into a private Artifact Candidate; see [Artifacts](systems--artifacts).
-- **Session durability**: Session Workspace files live under `sessions/{session_id}/workspace/` and survive failed Runs and sandbox replacement independently of Turn Commit; see [Sessions and history](systems--sessions-history).
+- [Volumes and workspace](daytona-runtime/volumes-and-workspace.md) — the Daytona mounting machinery and Workspace agent runtime backing `SessionWorkspaceFS`.
+- [Workspace memory](systems--workspace-memory) — `memory_tools.py` and `memory_models.py` in detail.
+- [Artifacts](systems--artifacts) — Candidate staging in `FileToolHost` and promotion at Turn Commit.
+- [Turn pipeline](turn-pipeline/index.md) — preparation binds these tools into the `RLMExecutionSpec`.
+- [Workspace files feature](features--workspace-files) and [Attachments feature](features--attachments) — user-facing capability narratives.
 
 ## Entry points for modification
 
-- Add or change Session Workspace tool semantics in `src/fleet_rlm/files/workspace_tools.py` and the `SessionWorkspaceFS` protocol in `src/fleet_rlm/files/workspace_models.py`.
-- Change Project tool semantics or slug rules in `src/fleet_rlm/files/project_tools.py` and `src/fleet_rlm/files/volume_paths.py`.
-- Change the public `files/` REST surface in `src/fleet_rlm/files/workspace_access.py` and `src/fleet_rlm/api/routes/workspace_files.py`.
-- Change Attachment upload/staging in `src/fleet_rlm/files/lifecycle.py` and `src/fleet_rlm/api/routes/attachments.py`.
+- Tool surface or error taxonomy: `src/fleet_rlm/files/workspace_tools.py`, `src/fleet_rlm/files/project_tools.py`, `src/fleet_rlm/files/workspace_models.py`.
+- Path policy: `src/fleet_rlm/files/volume_paths.py`, `src/fleet_rlm/files/workspace_validation.py`.
+- Upload validation and limits: `src/fleet_rlm/files/safety.py`, `src/fleet_rlm/files/lifecycle.py`.
+- URL policy (media types, timeouts, address pinning): `src/fleet_rlm/files/url_tool.py`.
+- Deterministic local storage: `src/fleet_rlm/files/host_volume.py`, `src/fleet_rlm/files/local_catalog.py`, `src/fleet_rlm/files/paths.py`.
 
 ## Key source files
 
 | File | Role |
 | --- | --- |
-| `src/fleet_rlm/files/lifecycle.py` | `AttachmentLifecycleService` upload, authorization, and Run staging. |
-| `src/fleet_rlm/files/workspace_tools.py` | `WorkspaceToolHost` Session Workspace tools. |
-| `src/fleet_rlm/files/project_tools.py` | `ProjectToolHost` Project deliverable tools. |
-| `src/fleet_rlm/files/workspace_models.py` | `SessionWorkspaceFS` protocol and capability metadata. |
-| `src/fleet_rlm/files/workspace_access.py` | `WorkspaceFileService` public `files/` namespace. |
-| `src/fleet_rlm/files/volume_paths.py` | `VolumePaths` layout and path guards. |
-| `src/fleet_rlm/files/workspace_validation.py` | Workspace path lexical policy. |
-| `src/fleet_rlm/files/url_tool.py` | Bounded public-text URL tool. |
-| `src/fleet_rlm/files/host_volume.py` | Host-backed Volume mirror for deterministic tests. |
+| `src/fleet_rlm/files/lifecycle.py` | Attachment upload/authorize/stage policy. |
+| `src/fleet_rlm/files/tools.py` | RLM-facing attachment read tools and Artifact Candidate staging. |
+| `src/fleet_rlm/files/workspace_tools.py` | Session Workspace list/stat/read/write/append/edit/delete tools. |
+| `src/fleet_rlm/files/project_tools.py` | Project deliverable tools on the projects root. |
+| `src/fleet_rlm/files/url_tool.py` | Public-URL tool with pinned address validation. |
+| `src/fleet_rlm/files/volume_paths.py` | Volume layout and id/slug/mount validation. |
+| `src/fleet_rlm/files/workspace_access.py` | Public files/ namespace service. |
+| `src/fleet_rlm/files/workspace_validation.py` | Lexical workspace path policy. |

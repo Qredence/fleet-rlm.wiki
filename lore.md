@@ -1,36 +1,263 @@
 # Lore
-Active contributors: Zachary BENSALEM
 
-Fleet RLM is a Qredence workspace that grows from a small PyPI experiment into a backend-first, RLM-native service. Its history is one of consolidation: each phase takes a sprawling prototype and cuts it down to a tighter contract. Almost all of the work is a single pair of hands: the repository records roughly 2,398 commits since the first one on 6 February 2026, and Zachary BENSALEM authored about 2,150 of them. The rest are bots and helpers: copilot-swe-agent, dependabot, circleci-app, and a handful of code-review agents. Commit volume is a decent heartbeat of the project, and it moves in dramatic waves. See [By the numbers](by-the-numbers) for the raw figures and [Overview](overview) for what the project is today.
+A timeline of how Fleet RLM got from a two-day Python package in February 2026
+to the RLM-native Daytona backend of today, reconstructed from
+`git log origin/main`, the tag history, and `CHANGELOG.md`. Dates everywhere;
+where the record is thin we say so. For the current static snapshot see
+[by-the-numbers.md](by-the-numbers).
 
-## Era 1: Origins, the `rlm-dspy-modal` package (February 2026)
+## Eras
 
-The repository begins as a Python package called `rlm-dspy-modal`, published to PyPI as v0.1.0. The idea from the first commit is already the durable one: wrap DSPy's Recursive Language Model so an agent can reason and run code, and pair it with a remote compute backend. The first backend was Modal, not Daytona, and the CLI was built on Typer. The TUI instinct shows up within a week: a terminal interface appears around 12-13 February, and an early "legacy Python TUI" is removed almost immediately in favor of a refreshed one. This month is the most voluminous in the project's life, about 466 commits, as the structure of the codebase is still being discovered.
+### Era 1: rlm-dspy-modal (February 2026)
 
-## Era 2: FastAPI backend build-out with hosted web frontend (February-May 2026)
+The repository starts small and renames itself almost immediately.
 
-Within the same February window the project matures from a package into a service. A FastAPI backend appears, and with it the hosted model that defines the middle era: a web frontend, `/api/v1` routes, WebSocket execution, and a legacy top-level chat surface. Daytona arrives early in March 2026, first as a pilot adapter and then a "workbench" with its own store and types, replacing Modal as the compute backend. Version numbers climb through 0.4.x and 0.5.x, and the release notes for v0.4.5 describe "true recursive sub-agents" and TUI WebSocket robustness, which says the recursive-execution idea is holding steady.
+- **2026-02-06** — First commit (`a2fc51a4d`): "Implement rlm-dspy-modal
+  Python package and Typer CLI". DSPy and the Modal execution substrate from
+  day one; no web surface yet.
+- **2026-02-07** — `c3de2f3a9` lands as "Initial commit with fleet-rlm
+  content"; the `rlm-dspy-modal` egg-info is deleted the same day. The Fleet
+  RLM name takes over within 24 hours.
+- **2026-02-07** — Tag `v0.1.0` three minutes later (`0784b86f3`), plus
+  LICENSE, full docs, and the first GitHub Actions workflow.
+- **2026-02-09** — Tags `v0.3.0`–`v0.3.2`. The 0.2.x line appears to have been
+  skipped entirely.
+- **2026-02-12** — `v0.4.0`; the `CHANGELOG.md` convention starts here
+  (first entry dated 2026-02-12).
 
-March and April are the peak of the build-out, about 557 and 564 commits respectively. The project is wide: hosted authentication modes, an optimization and evaluation API, a classic terminal renderer alongside the web client. It is also visibly agent-driven. `copilot-swe-agent`, `dependabot`, and code-review threads recur throughout the log, and many commits are named "address PR review feedback." This is a fast, feedback-heavy development loop.
+### Era 2: The React workbench explorations (February–March 2026)
 
-## Era 3: Platform reset and backend cutover (May 2026)
+The 0.4.x line is the longest early-live version family: tags `0.4.0`
+(2026-02-12) through `0.4.99` (2026-03-26), sixteen tags in six weeks. The
+codebase grows a React frontend with Canvas graph/timeline visualizations, a
+WebSocket chat contract, milestone-style "QRE-" ticket work, and repeated
+"refactor waves" (Wave 7 appears in 0.4.9x notes) that regroup server/runtime
+packages with one-release compatibility shims.
 
-The turning point arrives in May 2026. Commit volume collapses to about 80 for the month, the smallest full month in the record. This is the platform reset: the backend runtime boundaries are refactored and delegated, and a parallel "clean-backend" foundation package is bootstrapped as an alternative to the existing structure. The parenthetical in the context record and the git log both point to a deliberate cutover in which the legacy parallel foundation is eliminated and the canonical RLM-native backend becomes the only path. The web frontend, `/api/v1`, WebSocket execution, the legacy top-level chat, and the hosted `AUTH_MODE=neon` mode do not survive this era; the exact removal dates appear to have been spread across May through July rather than a single atomic delete. The 07-13-2026 commit "Replace web frontend with terminal client" is the clearest dated marker of the frontend going away, but the thinning of the hosted stack clearly begins here in May.
+- **2026-03-01** — `d610b620e` (`v0.4.92`): "WS-first chat deprecation"
+  pivots chat to the WebSocket surface.
+- **2026-03-03** — `d1f4e85e7`: "Remove deprecated HTTP chat compatibility",
+  an early sign of the recurring pattern: build, ship, remove the old path
+  within days.
 
-## Era 4: Milestone releases 0.4-0.6, BYOK profiles and the canonical baseline (June 2026)
+### Era 3: Daytonization and the 0.5 reset (April–May 2026)
 
-Rebuild follows reset. June recovers to about 220 commits and produces the milestone releases that reshape the security and persistence story. v0.5.50 lands on 11 June and v0.6.0 on 19 June. v0.6.2, released 29 June, is the bring-your-own-key (BYOK) release: hosted users can bind their own planner and delegate LLM credentials, stored per tenant or user with Fernet-at-rest encryption behind a secret encryption key, with per-workspace encrypted Daytona credentials. The same release moves the schema story onto Alembic, scoping role bindings and runtime settings to users and tenants, which is the ancestor of the canonical baseline that later governs the live schema. The CI pipeline also migrates from GitHub Actions to CircleCI around 29 June.
+April is the heaviest month in the repository's history (564 commits) and ends
+with the largest advertised breaking release to that point.
 
-## Era 5: Native DSPy 3.3.0 and Daytona consolidation (July 2026)
+- **2026-04-25** — `v0.5.0` (tag commit `13b31323e`) declares Fleet RLM a
+  "Daytona-only recursive workbench". The Modal runtime surface, the FastMCP
+  server surface, the `fleet-rlm init` command, and the hosted-worker
+  orchestration path are all removed in one release. The agent core is
+  rebuilt around a DSPy ReAct `FleetAgent` with recursive `rlm_query` /
+  `sub_rlm()` delegation.
+- **2026-04-27 to 2026-04-29** — `v0.5.1`–`v0.5.2` add benchmarks (S-NIAH,
+  Oolong), a GEPA optimization surface, and FastAPI Cloud deploy plumbing.
+- **2026-05-16** — `v0.5.3` hardens backend/frontend boundaries and migrates
+  the Workbench toward Agent Elements rendering.
+- **2026-05-17** — `v0.5.31` adds the repo-local Codex focus pack,
+  `make check-docs`, and the harness-engineering docs hub that still govern
+  agent work here.
+- **2026-05** — Only 80 commits, the quietest month on record; the WebSocket
+  streaming runtime gets cleaned up around `667c8141f` (2026-05-20).
+- **2026-05-23** — `v0.5.40` adds bounded test-harness parallelism
+  (pytest-xdist, the same ≤2 worker cap that survives in `make check`).
 
-July is the consolidation month, about 345 commits, and it carries the biggest architectural changes. The web frontend is formally replaced by the TypeScript pi-tui terminal client on 13 July, the same day the codebase "cut[s] over to the RLM-native backend," the parallel foundation package is dropped, and the canonical Alembic baseline takes over. The native DSPy migration lands across July and August as DSPy moves from 3.2.x to 3.3.0: construction and caller-owned interpreter invocation are adapted to DSPy's final contract, and Fleet stops projecting a second token-level streaming protocol. Daytona is consolidated to run direct against the SDK (the count of Daytona files drops, appears to be from about 26 to 19 during this phase), and FastAPI is pinned up through 0.139.0 and later 0.141.1. DSPy is pinned at 3.3.x. By the end of the era the single native `dspy.RLM` per Turn is the canonical unit of work.
+### Era 4: Consolidating the workbench (June–early July 2026)
 
-## Era 6: RLM-native delivery, live MVP proof, and Missions (July-August 2026)
+- **2026-06-11** — `v0.5.50` pins upstream DSPy `3.3.0b1` and drops Fleet's
+  local DSPy monkeypatch modules, the first move toward the pinned-upstream
+  DSPy contract that defines the project today. RuntimeEvent becomes the
+  canonical streaming contract shortly after (`e53c04117`, 2026-06-13).
+- **2026-06-17** — `v0.6.0` ships the full Workbench sidepanel (Trajectories,
+  Graph, Volume tabs) and makes GEPA the only optimizer; MIPROv2, added a
+  month earlier, is already gone.
+- **2026-06-29** — `v0.6.2` adds hosted multi-tenant BYOK profiles under Neon
+  Auth — the last feature built for the hosted web product.
 
-The closing era is about proving the reset works. v0.7.0, released 17 July 2026, adds the credentialed Daytona-backed Fleet RLM MVP proof: bounded receipt validation, strict cleanup, and release evidence, promoted only after a live proof, local release gates, and human review all pass. MLflow and Databricks tracing is wired in around this time as fail-soft engineering observability, opening a `fleet_turn` root span on live Turns and exposing `traceId` on SSE metadata and TUI status. Work is tracked in "Missions": the log references Mission 14, CircleCI pipeline 405, and Phase 8, which appears to mark an architecture freeze. August carries the tail of the work, about 166 commits through mid-month, including canonicalization of the `AssistantPart` vocabulary and tool-surface revivals. As of the latest commit, the project sits at version 0.7.0 with the RLM-native backend, the pi-tui client, and the deterministic private-test composition as its stable surface.
+### Era 5: The RLM-native cutover (July 2026)
 
-## What survived, what did not
+A parallel "clean backend" is built in the open during the first two weeks of
+July, then the mainline is swapped in one day.
 
-The concept that survives from the very first commit is the DSPy RLM execution model: one Recursive LM reasoning and running code per unit of work. The session and Turn model also runs unbroken through the whole history, as does the RLM-native idea of recursive sub-agents. Daytona replaced Modal in March 2026 and has stayed the compute backend ever since, now accessed directly through the SDK.
+- **2026-07-07** — The seam appears: `stream_turn()`, `ExecutionBackend` with
+  `legacy_agent_runtime` and `direct_rlm` members, and `POST /api/chat` SSE.
+- **2026-07-11** — `f61fd0454` unifies typed process configuration;
+  persistence moves into `src/fleet_rlm/persistence/`; `tools/fleet-tui`
+  first appears two days later.
+- **2026-07-12** — The B1–B10 exit-bar chain: Workspace Volume mounts
+  isolated by subpath, attachment/artifact bytes moved under Workspace Volume
+  Scope, turn terminals moved behind the coordinator after Turn Commit,
+  DB-backed session coordination, fail-closed lifespan composition, and a
+  public auth-error allowlist — all in one day.
+- **2026-07-13** — Cutover day. `71e792710` restores the clean-backend
+  exit-bar invariants (52 files, +3166/−1427); `a36b25605` cuts over to the
+  RLM-native backend; `754effdb6` deletes the web frontend and installs the
+  terminal client; dead seams, migration-era archives, and the old backend
+  contracts are pruned the same day. `/api/v1`, WebSocket execution, and the
+  legacy ReAct agent all end here.
+- **2026-07-15 to 2026-07-22** — Follow-up: local-scope simplification
+  (`67ba32860`, 2026-07-15), native-session history tooling (2026-07-16),
+  the live Daytona MVP proof (`a28faf0b0`, 2026-07-17), the pi-tui scrollback
+  terminal (`b482ab462`, 2026-07-18), and the last compatibility shims
+  removed (`ffacff706`, 2026-07-22).
+- **2026-07-24** — `config/fleet.toml` first appears, beginning the
+  TOML-profile policy model.
 
-Several surfaces did not survive. The web frontend, `/api/v1`, WebSocket execution, the legacy top-level chat, the hosted `AUTH_MODE=neon` mode with per-tenant BYOK encryption, the classic terminal renderer, the parallel clean-backend foundation package, and the optimization and evaluation API were all introduced at various points between February and July 2026 and then removed or cut over, most of them in the May-to-July reset. In each case the replacement was narrower and more contract-bound: pi-tui instead of the web client and classic renderer, the canonical RLM-native backend instead of the parallel foundation, and the canonical Alembic baseline instead of ad-hoc schema management. Background on the reset and the current invariants lives in [Background](background).
+### Era 6: Durability, recursion, and the DSPy 3.3.0 finalization (August 2026)
+
+- **2026-08-03** — Native per-iteration RLM deltas begin projecting through
+  SSE and the TUI (`cc1a3168f`).
+- **2026-08-09** — Workspace Memory's full remember/list/edit/forget
+  lifecycle lands (`0b5f197a5`), along with full CRUD on workspace and
+  project roots (`95691f239`, ending the earlier no-delete invariant).
+- **2026-08-11 to 2026-08-12** — Bounded recursive fan-out (`8cec79c27`),
+  the packaged Workspace Agent (`1f00dc93a`), the DSPy-sync Daytona bridge
+  (`39bae37f9`), and a long "Mission 14" live-certification chain with
+  receipts recorded directly in commit messages.
+- **2026-08-15** — `v0.7.0` and `v0.7.1` on the same day: DSPy pinned at the
+  final `3.3.0`, `max_iters` adopted verbatim end-to-end
+  (`55c480c86`), policy-driven MLflow/Databricks tracing wired in, and
+  Python 3.13 CI. The FastAPI Cloud deploy workflow and the dev-0.7 planning
+  docs are removed the same day.
+- **2026-08-17** — The P19–P25 ownership chain lands in a single burst:
+  lifecycle/shared-Volume proofs (P19, #466), composition-owned SyncBridge
+  and typed Sandbox Lease (P20, #459), central claimed-Run ownership (P21,
+  #460), the versioned Workspace Agent (P22, #461), the crash-recoverable
+  memory promotion outbox (P23, #462), the canonical semantic event
+  vocabulary with a unified TUI reducer (P24, #463), and the frozen ownership
+  architecture (P25, #464). Recursive child RLM execution is enabled the
+  same day (`6a628b822`, the current tip of main at the time of writing).
+
+## Longest-standing features
+
+The files that have survived every era are mostly meta-artifacts — the repo
+rewrote almost all of its product code at least once.
+
+- **`pyproject.toml`** — created **2026-02-07**, ~165 follow-up commits, last
+  touched **2026-08-16**. The single most-edited file in the repository.
+- **`Makefile`** — created **2026-02-07** (`ce1d3d7b6`), ~72 commits, last
+  touched **2026-08-14**. `make check` existed before most of the code it now
+  gates.
+- **`README.md`** — created **2026-02-07**, ~101 commits, last touched
+  **2026-08-14**.
+- **`docs/` and `tests/`** — both created **2026-02-07** and never deleted,
+  through every architecture change.
+- **`CHANGELOG.md`** — created **2026-02-12** and kept continuously through
+  80 commits; the discipline of writing down every breaking change is itself
+  one of the oldest surviving features.
+- **`src/fleet_rlm/cli/main.py`** — lineage traceable to **2026-02-16** (the
+  Typer CLI), ~25 commits; the CLI is the only product surface that has
+  shipped in every version from 0.1.0 to 0.7.1.
+
+By contrast, every other top-level product surface — the React frontend, the
+legacy ReAct agent, the current backend package layout, the TUI — was written
+in 2026-04 or later. `src/fleet_rlm/app.py` in its current form dates to
+2026-07-11 (~35 commits since).
+
+## Deprecated features
+
+Everything below was built, shipped, and later deleted.
+
+- **The Web frontend (React Workbench)** — built February–June 2026 (Canvas
+  graphs, Agent Elements chat, Workbench/History/Volumes/Optimization/Settings
+  shells; its biggest documented iteration is `v0.6.0`, 2026-06-17). Removed
+  **2026-07-13** in `754effdb6` ("feat: Replace web frontend with terminal
+  client"), replaced by `tools/fleet-tui`, which first appears the same day.
+- **`/api/v1`** — the versioned REST surface grew through 2026 (`/api/v1/info`
+  by 2026-05-16, `/api/v1/evaluations` by 2026-06-26, BYOK
+  `/api/v1/runtime/settings` by 2026-06-29). Removed in the **2026-07-13**
+  cutover; the coordinated Session/Turn contract (`/api/sessions/{id}/turns`,
+  from `441488470` on 2026-07-13) replaced it.
+- **WebSocket execution** — chat streaming ran over WebSockets from at least
+  March 2026 (`d610b620e`, "WS-first chat") through June (`e53c04117`,
+  RuntimeEvent consolidation). Removed **2026-07-13** with the cutover,
+  replaced by SSE (`2b0e9b507`, 2026-07-17, switched to native FastAPI SSE).
+- **The Modal runtime substrate** — the original `rlm-dspy-modal` execution
+  backend from **2026-02-06**. Removed **2026-04-25** in `v0.5.0`, which made
+  Daytona the only supported substrate.
+- **The parallel foundation package ("clean backend")** — a full second
+  backend built alongside the legacy one in **July 2026**, promoted to
+  mainline by the `71e792710` exit-bar commit on **2026-07-13**
+  (`a36b25605`). The legacy path (ReAct `FleetAgent`,
+  `legacy_agent_runtime`, hosted Neon Auth tenancy) was retired with it.
+- **The legacy ReAct agent runtime** — `FleetAgent`, the ReAct-based core of
+  `v0.5.0` (**2026-04-25**). Replaced **2026-07-13** by one fresh native
+  `dspy.RLM` per Turn; remaining compatibility shims were removed
+  **2026-07-22** (`ffacff706`) and **2026-08-12** (`368f6537c`).
+- **The classic terminal renderer** — an earlier `terminal/chat.py`
+  Rich-based client (present since the 0.4.x era) was superseded by the
+  "canonical Deno and Ink terminal workflow" (**2026-07-14**, `4f30be64d`)
+  and then by the current pi-tui scrollback client (**2026-07-18**,
+  `b482ab462`).
+- **The FastAPI Cloud deploy workflow** — added **2026-04-28/29**
+  (`09e8b7263`, `9b68296ad`, with an `asgi.py` entrypoint and Entra
+  settings); removed **2026-08-15** (`821610c6c`, PR #441) as the project
+  settled on the BYOK local model.
+- **MIPROv2** — added as an optional optimizer in `v0.5.50` (**2026-06-11**),
+  removed **2026-06-17** in `v0.6.0`, which made GEPA the sole public
+  optimizer.
+- **Dev planning docs** (`TODOS.md`, `IMPLEMENTATION_PHASES.md`, `PLANS.md`)
+ — tracked through the 0.7 cycle, moved local-only **2026-07-19**
+  (`1ee32e5c2`), deleted **2026-08-15** (`cb6cf6666`).
+
+## Major rewrites
+
+The rewrites here each moved dozens of files or removed a whole surface.
+
+- **The 0.5.0 Daytona reset (March–April 2026).** The backend was reshaped
+  from a multi-substrate hosted-worker's platform to a Daytona-only workbench
+  with a DSPy ReAct core. Shipped as `v0.5.0` on **2026-04-25** after the
+  heaviest April on record.
+- **The RLM-native backend cutover (2026-07-11 to 2026-07-13).** A parallel
+  backend was written alongside the legacy one, gated by the B1–B10 exit-bar
+  chain on **2026-07-12**, and swapped in on **2026-07-13**
+  (`71e792710`, 52 files, +3166/−1427; `a36b25605`). Same-day deletions took
+  out the web frontend, `/api/v1`, WebSocket execution, and the legacy agent
+  — the largest single-day removal in repo history.
+- **The DSPy 3.3.0 migration (June–August 2026).** Fleet replaced its local
+  DSPy monkeypatches with the upstream `3.3.0b1` pin on **2026-06-11**
+  (`v0.5.50`), then finalized against the released `3.3.0` on **2026-08-15**
+  (`v0.7.0`), adopting `max_iters` verbatim with no adapter layer
+  (`55c480c86`).
+- **The durability chain (July 2026–August 2026).** Starting with the B1–B10
+  exit-bar work on **2026-07-12** (Workspace Volume Scope, Turn Commit
+  ordering, DB-backed coordination) and continuing through August: session
+  CRUD (**2026-08-09**), memory candidates, the memory promotion outbox
+  (**2026-08-17**, P23). This is the slow-motion rewrite that turned the
+  cutover backend crash-recoverable.
+- **The canonical events redesign (P24, 2026-08-17).** PR #463
+  (`1ca471b34`) closed the event vocabulary in `events/canonical.py` and
+  replaced the TUI's per-source reducers with one source-agnostic
+  `turn-reducer.ts`; both SSE and durable reload projections now adapt into
+  the canonical kinds.
+- **The P19–P25 ownership chain (2026-08-17).** Seven PRs (#459–#466) in one
+  day redrew ownership boundaries across composition, chat, persistence,
+  daytona, and events, ending with the frozen architecture in #464. Nothing
+  else in the tree changed hands that quickly on record.
+
+## Growth trajectory
+
+The repository never grew monotonically; it grew in bursts, then deleted
+itself down again.
+
+- **Tag cadence.** Thirty-two tags in about 27 weeks. `v0.1.0` on
+  **2026-02-07**, three tags in the first week, sixteen tags in the 0.4.x
+  family (**2026-02-12 to 2026-03-26**), then roughly one minor line per
+  month: 0.5.x in **April–June 2026** (eight tags), 0.6.x in **June–July
+  2026** (two tags), 0.7.x on **2026-08-15** (two tags the same day).
+- **Commit volume by month.** Feb 466, Mar 557, **Apr 564** (peak), May 80
+  (the pause before 0.6), Jun 220, Jul 345 (cutover month), Aug 201 in the
+  first seventeen days alone — about 2,433 commits total at the time of
+  writing.
+- **Directory arrivals.** `src/`, `tests/`, `docs/`, and `.github/workflows/`
+  all exist by **2026-02-07/08**. The Daytona code moves from
+  `integrations/daytona/` (0.5.0 era, April 2026) to the exclusive
+  `src/fleet_rlm/daytona/` boundary, which first appears **2026-07-09**
+  (`a2c7e374c`). `tools/fleet-tui/` arrives **2026-07-13**. `tests/live/`
+  arrives **2026-07-11** (`93c3c38b0`), ahead of the live Daytona MVP proof
+  on 2026-07-17.
+- **The rhythm.** Roughly: build a product (Feb–Mar), decide what it is
+  (April), stabilize the substrate (May–Jun), delete half of it and rebuild
+  the other half (July), then certify and freeze it (August). Whether that
+  pace is a methodology or an accident the changelog does not say.

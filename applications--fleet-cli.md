@@ -1,110 +1,74 @@
 # Fleet CLI
-Active contributors: Zachary BENSALEM
 
-
-The `fleet` CLI is the thin launcher for the backend-backed pi-tui development client. It starts the FastAPI backend in its own process group, waits for readiness, runs the terminal client in the foreground, and stops the backend when the client exits. It also owns the opt-in Daytona doctor probe and the loopback bind safety check.
+Active contributors: Zachary BENSALEM, Test User
 
 ## Purpose
 
-`fleet` and `fleet-rlm` are the operator-facing entry points to Fleet RLM. `fleet cli` runs the whole local loop (backend plus pi-tui); `fleet web` and `fleet-rlm serve-api` run the backend only; `fleet doctor daytona` is a disposable provider/mount/interpreter check. The CLI has no caller authentication, so it refuses to bind to a non-loopback address unless the operator passes `--allow-non-loopback-bind` explicitly.
+The Fleet CLI is the operator entry point for the local stack. Two console scripts in `pyproject.toml` `[project.scripts]` map to entry functions in `src/fleet_rlm/cli/main.py`: `fleet` → `fleet_main`, and `fleet-rlm` → `fleet_rlm_main` (the single-command `serve-api` form). The CLI covers three jobs: serving the [backend service](applications--backend-service) directly under uvicorn (`fleet web`, `fleet-rlm serve-api`), supervising the backend together with the pi-tui terminal client (`fleet cli`), and running the opt-in disposable Daytona probe (`fleet doctor daytona`).
 
 ## Directory layout
 
 ```
 src/fleet_rlm/cli/
-├── main.py          # fleet_main and fleet_rlm_main entry points, argparse, doctor dispatch
-├── supervisor.py    # process supervision: backend + pi-tui, MLflow, logs, shutdown
-└── bind_safety.py   # loopback bind host validation
+├── __init__.py
+├── main.py         # argparse parsers, fleet_main / fleet_rlm_main, doctor dispatch
+├── supervisor.py   # backend + pi-tui process supervision, MLflow sidecar, log files
+└── bind_safety.py  # loopback-only bind guard for the unauthenticated API
 ```
-
-Entry points are registered in `pyproject.toml` under `[project.scripts]`: `fleet = "fleet_rlm.cli.main:fleet_main"` and `fleet-rlm = "fleet_rlm.cli.main:fleet_rlm_main"`.
 
 ## Key abstractions
 
-| Type | File | Description |
+| Type/function | File | Description |
 | --- | --- | --- |
-| CLI entry point | `src/fleet_rlm/cli/main.py` | Parses subcommands and dispatches to serve, supervise, or doctor. |
-| Supervisor | `src/fleet_rlm/cli/supervisor.py` | Starts the backend and pi-tui, waits for readiness, manages logs and shutdown. |
-| Bind safety | `src/fleet_rlm/cli/bind_safety.py` | Rejects unauthenticated non-loopback binds unless explicitly opted in. |
-| Daytona doctor | `src/fleet_rlm/daytona/diagnostics.py` | Runs the `run_daytona_doctor` steps. |
+| `fleet_main` | `src/fleet_rlm/cli/main.py` | `fleet` entry point: `web`, `cli`, `doctor` subcommands |
+| `fleet_rlm_main` | `src/fleet_rlm/cli/main.py` | `fleet-rlm serve-api` bare-server entry point |
+| `_run_doctor()` | `src/fleet_rlm/cli/main.py` | Loads settings, runs Daytona diagnostics, prints step results + actions |
+| `supervise()` | `src/fleet_rlm/cli/supervisor.py` | Starts backend uvicorn child, waits for readiness, then starts pi-tui |
+| `SupervisorError` | `src/fleet_rlm/cli/supervisor.py` | User-actionable supervision failure type |
+| `_local_mlflow_server()` | `src/fleet_rlm/cli/supervisor.py` | Reuses or starts the loopback MLflow tracking server when policy enables it |
+| `require_safe_bind_host()` | `src/fleet_rlm/cli/bind_safety.py` | Rejects non-loopback binds without `--allow-non-loopback-bind` |
+| `run_daytona_doctor()` | `src/fleet_rlm/daytona/diagnostics.py` | The actual Daytona probe steps the CLI prints |
 
 ## How it works
 
-`fleet_main` and `fleet_rlm_main` route to `_run`, which validates the bind host first. For `cli`, it forwards anything after `--` to pi-tui, then calls `supervise()` in `src/fleet_rlm/cli/supervisor.py`.
+Every serve command parses `--host` (default `127.0.0.1`), `--port` (default `8000`), `--reload`, and `--allow-non-loopback-bind`. Before doing anything else, `require_safe_bind_host` refuses non-loopback binds unless the operator opts in explicitly, because the local BYOK API has no caller authentication. `fleet web` and `fleet-rlm serve-api` then run `uvicorn.run("fleet_rlm.main:app", ...)` and the backend resolves its own TOML policy; the CLI strips ambient `FLEET_CONFIG_PROFILE` and `FLEET_RUN_ENVIRONMENT` from the child environment so the committed profile in `config/fleet.toml` always wins.
+
+`fleet cli` takes the supervisor path. It validates `tools/fleet-tui/` exists, requires pnpm and Node 22.19+, checks the port is free, loads runtime settings and requires the selected profile's run environment to be `daytona`, then runs a database compatibility preflight (30s timeout, because cold Lakebase connects are slow). It starts the uvicorn child as its own process group, polls `/openapi.json` for up to 150s (bounded to allow slow startup recovery), and only then spawns `pnpm start -- --api-url http://127.0.0.1:<port> ...` for the TUI. SIGINT/SIGTERM/SIGHUP request shutdown; children get SIGTERM with a 5s escalated SIGKILL fallback. Any extra arguments after `--` pass through to the TUI, so a session is resumed with `uv run fleet cli -- --session <uuid>`. Supervised backend stdout goes to timestamped logs under `.fleet_rlm/logs/` with a `latest.log` symlink, and an MLflow sidecar (port 5001, version-pinned) starts first when policy enables tracing.
 
 ```mermaid
-flowchart TD
-    A[uv run fleet cli] --> B[main.py _run]
-    B --> C[require_safe_bind_host]
-    C --> D[validate prerequisites: TUI, pnpm, Node >= 22.19]
-    D --> E[require_available_port]
-    E --> F[selected_runtime_policy: run_environment must match]
-    F --> G[validate Daytona database at Alembic head]
-    G --> H[start MLflow server when profile enables it]
-    H --> I[start backend via uvicorn fleet_rlm.main:app]
-    I --> J[wait for /openapi.json readiness]
-    J --> K[start pi-tui via pnpm start]
-    K --> L{pi-tui exits or signal}
-    L --> M[stop pi-tui, then backend]
+graph TD
+    fleetcli["fleet cli"] --> bind["bind_safety loopback check"]
+    bind --> preflight["validate TUI workspace, pnpm, Node, port, DB preflight"]
+    preflight --> mlflow["optional MLflow sidecar :5001"]
+    mlflow --> backend["uvicorn child: fleet_rlm.main:app :8000"]
+    backend --> ready["poll /openapi.json (150s budget)"]
+    ready --> tui["pnpm start -- --api-url ... (pi-tui)"]
+    tui --> signals["SIGINT -> stop both process groups"]
+    backend -.logs.-> logs[".fleet_rlm/logs/backend-*.log + latest.log"]
 ```
 
-Supervisor details in `src/fleet_rlm/cli/supervisor.py`:
-
-- `_selected_runtime_policy()` loads runtime settings once and requires the selected profile's run environment to match the command. A mismatch fails before database preflight, MLflow startup, or backend spawning.
-- `_validate_daytona_database()` checks the configured database is compatible at the canonical Alembic head with a 30-second timeout. It never applies migrations; recover with `uv run python scripts/db_init.py`.
-- `_local_mlflow_server()` reuses an already-running loopback MLflow server on `127.0.0.1:5001` only when `GET /version` matches the installed version; otherwise it supervises a new one-worker server with SQLite metadata under `.fleet_rlm/mlflow/mlflow.db` and artifacts under `.fleet_rlm/mlflow/artifacts`. It never stops a reused process.
-- `_run_backend_and_tui()` starts the backend in its own process group, waits up to 150 seconds for `/openapi.json` readiness, then launches pi-tui. When pi-tui exits or a signal arrives, it stops the TUI group then the backend group, escalating from `SIGTERM` to `SIGKILL` after five seconds.
-- The backend child env strips `FLEET_CONFIG_PROFILE` and `FLEET_RUN_ENVIRONMENT` so the committed TOML policy resolves itself, without an ambient override.
-
-Backend and owned MLflow output go to timestamped files under `.fleet_rlm/logs/`; `latest.log` and `mlflow-latest.log` point at the active logs.
-
-## Commands
-
-```bash
-uv run fleet cli [--host 127.0.0.1] [--port 8000] [--reload] [--allow-non-loopback-bind] [-- <pi-tui args>]
-uv run fleet web [--host 127.0.0.1] [--port 8000] [--reload] [--allow-non-loopback-bind]
-uv run fleet-rlm serve-api [--host 127.0.0.1] [--port 8000] [--reload] [--allow-non-loopback-bind]
-uv run fleet doctor daytona
-```
-
-Terminal options are forwarded after `--`:
-
-```bash
-uv run fleet cli -- --session <session-uuid>
-uv run fleet cli -- artifact <artifact-uuid> --output ./result.bin
-```
-
-Artifact mode downloads content, checks length and SHA-256, fsyncs a temporary file, and atomically renames it; it does not start the interactive screen.
-
-`fleet web` and `fleet-rlm serve-api` are backend-only and use the profile selected by `[config] default_profile`. The standalone `pnpm --dir tools/fleet-tui start -- [options]` connects pi-tui to an already-running API.
+`fleet doctor daytona` is a separate dispatch: it loads settings, prints a redacted policy summary, runs `run_daytona_doctor()` from `src/fleet_rlm/daytona/diagnostics.py` against a disposable Sandbox, prints `[ok]`/`[failed]` per step, then maps failure categories to concrete actions (verify `FLEET_DAYTONA_API_KEY`, upgrade the database to Alembic head, and so on).
 
 ## Integration points
 
-- **Backend**: `supervise()` launches `uvicorn fleet_rlm.main:app`; see the [backend service](applications--backend-service) page.
-- **Client**: `supervise()` launches the [pi-tui client](fleet-tui/index.md) via `pnpm start -- --api-url <url>`, forwarding terminal args.
-- **Persistence**: `_validate_daytona_database()` uses `ensure_database_compatible` from `src/fleet_rlm/persistence/database.py`.
-- **Diagnostics**: `fleet doctor daytona` calls `run_daytona_doctor` in `src/fleet_rlm/daytona/diagnostics.py`, which creates one uniquely labelled disposable Sandbox, deletes it in `finally`, and prints bounded categories plus corrective actions.
-- **Configuration**: settings come from `src/fleet_rlm/config.py`; the selected profile must have run environment `daytona`.
+- [Backend service](applications--backend-service): the process the CLI launches.
+- [Terminal client](fleet-tui/index.md): the supervised pi-tui process and its `--session`/`--api-url` flags.
+- [TOML policy and settings](systems--configuration): why ambient profile overrides are stripped.
+- [Daytona runtime](systems--daytona-runtime): what doctor probes.
 
 ## Entry points for modification
 
-- Add a subcommand or flag in `src/fleet_rlm/cli/main.py`.
-- Change supervision, readiness, MLflow, or shutdown behavior in `src/fleet_rlm/cli/supervisor.py`.
-- Change bind-host policy in `src/fleet_rlm/cli/bind_safety.py`.
-- Change doctor steps or corrective-action text in `src/fleet_rlm/cli/main.py` and `src/fleet_rlm/daytona/diagnostics.py`.
+- New subcommand: extend `_fleet_parser()` in `src/fleet_rlm/cli/main.py`.
+- Startup sequencing or readiness budgets: `src/fleet_rlm/cli/supervisor.py`.
+- Bind exposure policy: `src/fleet_rlm/cli/bind_safety.py`. Do not weaken it without an explicit product decision.
 
 ## Key source files
 
 | File | Role |
 | --- | --- |
-| `src/fleet_rlm/cli/main.py` | Entry points, argparse, doctor dispatch. |
-| `src/fleet_rlm/cli/supervisor.py` | Backend + pi-tui supervision, MLflow, logs, shutdown. |
-| `src/fleet_rlm/cli/bind_safety.py` | Loopback bind validation. |
-| `src/fleet_rlm/daytona/diagnostics.py` | Daytona doctor implementation. |
-| `docs/reference/cli.md` | CLI reference for commands and behavior. |
-
-## Requirements
-
-- Node.js 22.19+ and `pnpm` (checked before the backend starts).
-- A selected profile whose run environment is `daytona`; anything else fails before runtime services start.
-- An unused port, the installed TUI workspace under `tools/fleet-tui/`, and a database reachable at the canonical Alembic head.
+| `src/fleet_rlm/cli/main.py` | Parsers, entry points, uvicorn launch, doctor dispatch |
+| `src/fleet_rlm/cli/supervisor.py` | Backend + TUI supervision, MLflow sidecar, logs |
+| `src/fleet_rlm/cli/bind_safety.py` | Loopback bind enforcement |
+| `src/fleet_rlm/daytona/diagnostics.py` | `run_daytona_doctor()` probe implementation |
+| `pyproject.toml` | `[project.scripts]` wiring for `fleet` and `fleet-rlm` |
+| `.fleet_rlm/logs/` | Timestamped supervised backend/MLflow logs plus `latest.log` symlink |

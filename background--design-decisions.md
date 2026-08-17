@@ -1,155 +1,53 @@
 # Design decisions
-Active contributors: Zachary BENSALEM
 
+The durable architecture choices behind Fleet RLM, with the reasoning recorded in `docs/architecture.md`, `docs/reference/codebase-map.md`, the root `AGENTS.md`, and `src/fleet_rlm/AGENTS.md` / `src/fleet_rlm/CONTEXT.md`. These are the decisions a contributor should preserve unless the project deliberately changes them again. For danger zones, see [Pitfalls](background--pitfalls).
 
-This page lists the decisions that give Fleet RLM its shape. Each entry states the decision, the rationale with the files that carry it, the trade-off accepted, and where the decision lives in code. Most entries are enforced mechanically, so the rationale here matches what `scripts/check_codebase_tree.py` and the architecture invariants in `docs/agent-harness/architecture-invariants.md` check.
+## DSPy-only LLM access
 
-## 1. One fresh native `dspy.RLM` per Turn
+Application code never imports `litellm` or constructs provider clients directly; every LM call goes through `dspy.LM`, with model roles and defaults resolved from the selected TOML profile in `config/fleet.toml`. Why: under pinned DSPy 3.3.x, every `dspy.LM` must resolve a provider anyway, and routing all access through one library keeps the Root/Sub/Routing roles, retry behavior, and `mlflow.dspy.autolog` tracing uniform. Bare compatible-base IDs are normalized through `normalize_model_id` rather than ad-hoc string handling. `scripts/check_codebase_tree.py` and lint policy keep `litellm` out of application code.
 
-**Decision.** Every Turn constructs a fresh native DSPy RLM and host-tool list. Interpreters are never shared across Runs or used concurrently. See `src/fleet_rlm/rlm/dspy_contract.py` and `src/fleet_rlm/chat/run_execution.py`.
+## Wire-protocol provider unions and flat LLM profiles
 
-**Rationale.** Under the pinned DSPy 3.3.x line, `RLM` owns one immutable `REPLHistory` per `acall`/`forward` invocation. A fresh RLM per Turn makes each unit of work self-contained and avoids cross-Turn history bleed. Completed interactions come back as `Prediction.trajectory`, which Fleet normalizes for SSE and durable observation without mutating the prediction.
+Provider types are Literal unions named after transport protocols (`openai_responses`, `openai_chat_completion`, `anthropic_messages`), not vendor-flavored names, and LLM profiles stay flat: profile name, provider type, base endpoint, API key reference. Why: provider-gate-style abstractions carried vendor assumptions that outlived the SDKs; a wire-protocol name says exactly which request format leaves the host, and flat profiles keep the TOML policy readable and fail-closed when a referenced `*_env` variable is missing.
 
-**Trade-off.** Fresh construction per Turn costs startup work and drops any in-memory state between Turns. Fleet accepts that because Session continuity is handled by explicit state (Artifacts, Workspace files, Workspace Memory), not by the RLM object.
+## Transport-neutral RuntimeEvents with one SSE projection site
 
-**Where it lives.** `src/fleet_rlm/rlm/dspy_contract.py`, invoked by `src/fleet_rlm/chat/run_execution.py`. See [DSPy contract](systems--rlm-runtime--dspy-contract).
+Run progress is recorded as transport-neutral RuntimeEvents, closed into the canonical 20-kind vocabulary of `src/fleet_rlm/events/canonical.py` (P24). Only `src/fleet_rlm/api/sse.py` projects the public AI SDK UI v1 stream; OpenAPI derives from the same chunk models in `src/fleet_rlm/api/ui_stream.py`, and generated TUI types mirror it. Why: the project already paid for the opposite design (WebSocket-specific contracts in the 0.4.x era), and dual transport projections drift. One projection site means casing/wrapper compatibility lives in adapters only, and the TUI needs exactly one source-agnostic reducer (`tools/fleet-tui/src/tui/turn-reducer.ts`).
 
-## 2. Composition and lifespan dependency injection
+## Caller-owned interpreter with a fail-closed factory
 
-**Decision.** `create_app()` stays minimal: it installs routers, error/OpenAPI handlers, and the static in-memory bundled Skill catalog. The FastAPI lifespan installs exactly one complete runtime inventory. Routes are translators that retrieve composed modules through aliases.
+Each Turn gets one fresh native `dspy.RLM` built in `src/fleet_rlm/rlm/dspy_contract.py`, and the interpreter is passed at the call boundary: `await rlm.acall(interpreter, **named_inputs)`. The factory is fail-closed, Fleet or the child lease owns shutdown, and only DSPy's synchronous `CodeInterpreter.execute()` seam receives an allowlisted async-to-sync view. Why: `dspy.RLM` owns an immutable `REPLHistory` per call, so execution state and history belong to separate owners. Injecting an interpreter at construction couples the Run's Python state to the wrong lifetime; passing it at `acall` keeps REPL state per-Run and lets the lease boundary match release and cleanup.
 
-**Rationale.** Keeping `create_app()` thin and letting lifespan own one validated `RuntimeInventory` means production (`src/fleet_rlm/composition/daytona.py`) and the private test composition (`src/fleet_rlm/composition/testing.py`) can install different adapters behind the same interfaces. Routes never construct stores, engines, LMs, or provider clients.
+## Ownership split across RLMRunner, RunLifecycle, and TurnCoordinator
 
-**Trade-off.** The indirection makes a route's concrete dependencies less obvious at first read. The payoff is that injection is explicit and testable, and a route cannot accidentally leak a provider object.
+`src/fleet_rlm/rlm/runner.py` executes one fresh RLM and emits no terminal event. `RunLifecycle.finish()` (`src/fleet_rlm/chat/run_lifecycle.py`) owns the typed-result snapshot, Artifact promotion, and the atomic Turn Commit or failure settlement. `src/fleet_rlm/chat/turn_coordinator.py` owns stream orchestration, heartbeat, terminal ordering, and cleanup. Why: these three lifetimes have different failure envelopes. Mixing them produced success terminals for uncommitted Turns and leaked interpreter resources; splitting them makes "a successful terminal is only valid after Turn Commit" enforceable in one place, frozen as P25 in `docs/architecture.md`.
 
-**Where it lives.** `src/fleet_rlm/app.py`, `src/fleet_rlm/composition/inventory.py`, and the aliases in `src/fleet_rlm/api/dependencies.py`. See [Composition](systems--composition).
+## Exclusive Daytona SDK boundary
 
-## 3. Exclusive Daytona SDK boundary
+Daytona SDK imports are confined to `src/fleet_rlm/daytona/`; routes and RLM code speak Fleet-facing adapters (`platform.py`, `session_manager.py`, `sandbox_lease.py`) and provider-neutral binding records from `src/fleet_rlm/runtime/bindings.py`. Why: provider SDK types leaking into routes or events made the backend untestable without credentials and fused the persistence and public contract layers to one provider's vocabulary. The boundary is what lets the private deterministic testing composition swap the whole inventory.
 
-**Decision.** Daytona SDK imports are confined to `src/fleet_rlm/daytona/`. No other module may import the SDK. The AST check in `scripts/check_codebase_tree.py` rejects any `daytona` import outside that package and also rejects routes that bypass injected modules to reach `fleet_rlm.persistence` or `fleet_rlm.daytona`.
+## Testing composition stays out of the runtime
 
-**Rationale.** A single boundary keeps provider errors normalized in one place (`src/fleet_rlm/daytona/errors.py`) and prevents the SDK from leaking into routes or public events. Raw provider calls and exceptions never cross into routes.
+`src/fleet_rlm/composition/testing.py` provides a credential-free deterministic inventory for private tests, imported directly by tests, never re-exported from `composition` and never installed by lifespan. Why: a "deterministic mode" reachable through the public profile path silently changes product behavior under misconfiguration; keeping the test inventory installed only by explicit test code makes every production boot fail closed on missing prerequisites.
 
-**Trade-off.** Code outside `daytona/` must go through domain interfaces, which adds layers. The mechanical check makes it hard to accidentally widen the boundary.
+## Bounded budgets everywhere
 
-**Where it lives.** `scripts/check_codebase_tree.py`; the boundary itself is `src/fleet_rlm/daytona/`.
+Limits are fixed and checked at boundaries: the 256 KiB aggregate byte budget on `read_session_history` message bodies, the 4 KiB `workspace_memory tail` digest per Turn, 10 MiB upload/artifact/URL caps, bounded output deltas and memory read (256 KiB) and memory record (4 KiB) limits, and DSPy's `max_iters` end-to-end. Why: unbounded inputs degrade into provider-cost blowups and OOMs on a shared Volume; an explicit budget fails closed or truncates with continuation metadata (`truncated`, `bytes_returned`, `skipped_ordinal`) instead of degrading silently.
 
-## 4. Fail-closed philosophy
+## Canonical events adaptation rule
 
-**Decision.** Public error messages are closed and sanitized. Provider failures return fixed public text, never raw `str(exc)`, stack traces, or credentials. Request-schema and composition-readiness failures answer pre-header HTTP errors (422/503), while claim, ownership, and preparation failures after the stream opens become closed `error` + `finish` chunks.
+Since P24, every new progress surface adapts INTO `src/fleet_rlm/events/canonical.py`; it must not add RuntimeEvent kinds for one consumer (MLflow `traceId`, for example, rides `messageMetadata` on existing chunks) and compatibility shims live only in adapters. Why: open vocabularies multiplied near-duplicate kinds across SSE and durable reload, which is why the TUI used to carry per-source reducers; the closed vocabulary plus one reducer `tui/turn-reducer.ts` ended that.
 
-**Rationale.** Credentials and provider internals must not reach clients. This is a security and operational invariant: `src/fleet_rlm/api/errors.py` and the Daytona error normalization in `src/fleet_rlm/daytona/errors.py` own the closed message set.
+## At most one tool-provided Signature
 
-**Trade-off.** Clients get less diagnostic detail. Fleet compensates with server-side logs and tracing.
+Skill resolution admits up to four exact pinned selections, but at most one selected Skill may supply a validated DSPy Signature; `data-analysis` is the only bundled one. Why: multiple custom Signatures would face an ambiguous conversion contract at `rlm.acall` time with no principled tiebreak; one Signature per Turn keeps `src/fleet_rlm/rlm/inputs.py`'s validate-and-serialize step single-sourced.
 
-**Where it lives.** `src/fleet_rlm/api/errors.py`, `src/fleet_rlm/daytona/errors.py`. See [Composition](systems--composition).
+## Alembic canonical baseline
 
-## 5. Idempotency and Run Claims with a pure transition policy
+Alembic owns the live schema through one fresh canonical baseline, and `create_tables` is restricted to explicit SQLite test or offline helpers. `alembic check` against an upgraded empty database gates drift. Why: allowing code to bootstrap tables produced schema drift between installs that shared a database but not a migration version; one migration lineage keeps every dialect on the same typed surface.
 
-**Decision.** `POST /api/sessions/{session_id}/turns` requires an `Idempotency-Key`. Run ownership is tracked as Claims, and both the in-memory and SQL stores share one pure `transition_claim()` operation and the same decision policy.
+## Related pages
 
-**Rationale.** Idempotent Turns and a single claim policy keep test and production behavior identical. The pure policy lives in `src/fleet_rlm/chat/run_claim.py` (`decide_claim_transition`), and the adapters apply it behind facades in `src/fleet_rlm/persistence/repositories/turns.py`.
-
-**Trade-off.** Claim state adds a durable lifecycle that must be settled on every terminal path. The pure-policy split keeps the rules testable without a database.
-
-**Where it lives.** `src/fleet_rlm/chat/run_claim.py` and `src/fleet_rlm/persistence/repositories/run_claim_decisions.py`. See [Runs and claims](primitives--runs-and-claims) and [Idempotency and cancellation](features--idempotency-cancellation).
-
-## 6. Atomic Turn Commit as the only Artifact publication boundary
-
-**Decision.** Artifact Candidates remain private until verified bytes reach durable paths and the atomic Turn Commit succeeds. `RunLifecycle.finish()` owns result snapshots, Artifact promotion, and the atomic commit. A failed commit advances no Session history and publishes no Artifact identity.
-
-**Rationale.** `CommittedTurn` is the only replay source. Bytes precede metadata: on success the SQL store writes the user and assistant rows plus Artifact rows in one transaction. A failed commit can leave GC-eligible orphan bytes but never a public success claim.
-
-**Trade-off.** Publication is all-or-nothing, which makes the commit path strict. That strictness is what guarantees the client never sees an artifact for a Turn that did not commit.
-
-**Where it lives.** `src/fleet_rlm/chat/run_lifecycle.py`. See [Turn pipeline](systems--turn-pipeline) and [Artifacts publication](features--artifacts-publication).
-
-## 7. Workspace Memory as immediate durable state
-
-**Decision.** Workspace Memory is separate workspace-wide state, not Session History. It is the `memory/MEMORIES.md` log (migrated from a legacy root `MEMORIES.md` on first open) and becomes durable immediately, independently of Turn Commit, so it survives failed Turns and Sandbox replacement.
-
-**Rationale.** Memory is a cross-Turn learning surface that must outlive any single Run. Keeping it separate from committed Session History lets records persist even when a Turn fails or is cancelled.
-
-**Trade-off.** There are now two kinds of durable state with different durability guarantees. The distinction is documented as an invariant rather than blurred.
-
-**Where it lives.** `src/fleet_rlm/daytona/workspace_memory.py`, `src/fleet_rlm/files/memory_*.py`. See [Workspace memory](features--workspace-memory).
-
-## 8. Bounded memory digest in `session_context`
-
-**Decision.** Each Turn receives a bounded, tolerant `workspace_memory tail` digest (at most 4 KiB, on whole-record boundaries) of relevant plus newest records inside its `session_context`. Full history stays behind the read/list/search Tools.
-
-**Rationale.** The model should see recent, query-relevant memory without a Tool call, but the context budget must stay bounded. The digest is injected by `src/fleet_rlm/chat/session_context.py` and `src/fleet_rlm/files/memory_tools.py`.
-
-**Trade-off.** The digest is a projection, so it can miss context that the read Tools would return. Reads remain the authoritative path for deep queries.
-
-**Where it lives.** `src/fleet_rlm/chat/session_context.py`. See [Workspace memory](features--workspace-memory).
-
-## 9. Progressive Skill disclosure with an immutable bundled catalog
-
-**Decision.** Skills are versioned instruction/resource packages resolved against an immutable bundled catalog. Unrestricted Turns discover the full catalog; exactly pinned Turns discover only their authorized set. Skill bodies and resources load progressively, and bundled Skills never register host tools.
-
-**Rationale.** Skills steer guidance only; they never gate which host executables exist. The catalog is built once by `src/fleet_rlm/skills/catalog.py` (`build_bundled_skill_catalog`), and runtime execution uses an explicit `RLMExecutionSpec` with host-owned `dspy.Tool` objects.
-
-**Trade-off.** Progressive disclosure means an unrestricted Turn sees only Cards at first and loads full bodies on invocation. This saves tokens but adds a load step.
-
-**Where it lives.** `src/fleet_rlm/skills/`. See [Skills progressive disclosure](features--skills-progressive-disclosure).
-
-## 10. The delegation ladder with atomic budget reservation
-
-**Decision.** The Root follows a bounded delegation ladder: Python for deterministic work, native `llm_query`/`llm_query_batched` for semantic work, `rlm_query` for one iterative subproblem, and Root-only `rlm_query_batched` for ordered independent child RLMs. Recursive children stay one native level deep.
-
-**Rationale.** Width is controlled at a fixed native depth. `RecursiveRLMExecutor` in `src/fleet_rlm/rlm/recursive_calls.py` reserves the shared call budget atomically under a lock, copies child runtimes, and gives each child a fresh Sandbox lease. `RLM_NATIVE_CHILD_DEPTH = 1` is a product invariant.
-
-**Trade-off.** Deeper recursion and unbounded fan-out are deliberately disallowed. The constraint keeps resource use predictable.
-
-**Where it lives.** `src/fleet_rlm/rlm/recursive_calls.py`, `src/fleet_rlm/rlm/`. See [Turn pipeline](systems--turn-pipeline).
-
-## 11. Fail-soft MLflow tracing
-
-**Decision.** Databricks MLflow tracing is fail-soft engineering observability controlled by the selected TOML profile. It opens a `fleet_turn` root span on live Turns, and when policy enables exposure, `traceId` appears only as optional `messageMetadata` on existing `start`/`finish` chunks, never as a new RuntimeEvent kind.
-
-**Rationale.** Tracing must never change Turn outcomes. `src/fleet_rlm/observability/` owns configuration, sanitation, and Turn spans.
-
-**Trade-off.** Fail-soft tracing can silently not trace if the backend is unavailable. That is acceptable because tracing is diagnostic, not operational.
-
-**Where it lives.** `src/fleet_rlm/observability/`. See [Observability](systems--observability).
-
-## 12. Strict exact pins
-
-**Decision.** FastAPI is pinned exactly (`fastapi[standard]==0.141.1`), Daytona is pinned exactly (`daytona==0.202.0`), and DSPy is pinned to the 3.3.x line (`dspy>=3.3.0,<3.4`). `rlm.dspy_contract` runs `assert_dspy_version()` to reject other lines.
-
-**Rationale.** DSPy 3.3.x provides the native RLM and SandboxSerializable contracts Fleet relies on. The exact FastAPI and Daytona pins freeze the contract Fleet is validated against. See `pyproject.toml`.
-
-**Trade-off.** Version upgrades are deliberate, gated changes rather than automatic. That is the point: a native RLM contract is not something to move under a moving dependency.
-
-**Where it lives.** `pyproject.toml`, enforced at runtime by `src/fleet_rlm/rlm/dspy_contract.py`.
-
-## 13. Deterministic private test composition
-
-**Decision.** `src/fleet_rlm/composition/testing.py` installs a credential-free deterministic composition with in-memory sinks and a `TestingRLM` that never calls a provider. It is a private runtime, not a public fallback profile.
-
-**Rationale.** Tests need deterministic behavior without network or credentials. The testing composition installs `TestingRunEnvironmentProvider`, `TestingRunSink`, and a keyword-only `_TestingRLM` through `install_testing_composition`.
-
-**Trade-off.** Tests do not exercise the real Daytona path. Live behavior is covered separately by opt-in `tests/live/backend/` tests and the live MVP proof.
-
-**Where it lives.** `src/fleet_rlm/composition/testing.py`.
-
-## 14. Local BYOK scope without auth headers
-
-**Decision.** The local API uses one deterministic process-local User and Workspace scope and accepts no Authorization or synthetic identity headers. Only the loopback client may reach the settings surface.
-
-**Rationale.** Bring-your-own-key operation trusts the local process, so there is no need for identity headers. `src/fleet_rlm/api/local_scope.py` owns the local scope, and `src/fleet_rlm/api/dependencies.py` (`require_loopback_client`) rejects forwarded headers.
-
-**Trade-off.** The API is not multi-tenant by itself. Multi-tenancy and hosted auth were removed rather than kept.
-
-**Where it lives.** `src/fleet_rlm/api/local_scope.py`.
-
-## 15. No `/api/v1`, WebSocket, or legacy surfaces
-
-**Decision.** There is no `/api/v1`, no WebSocket execution, no dual-serve, no legacy top-level chat, and no optimization/evaluation API. The only public transport is AI SDK UI v1 over SSE (`src/fleet_rlm/api/sse.py`).
-
-**Rationale.** These surfaces were removed to narrow the contract. Keeping one transport means one validation path and one generated client contract.
-
-**Trade-off.** Anything that previously used those surfaces must migrate. The trade was accepted to reduce surface area.
-
-**Where it lives.** Enforced by convention and the empty `src/fleet_rlm/api/routers/optimization` and `src/fleet_rlm/api/routers/ws` directories. See [Migration context](background--migration-context).
+- [Pitfalls](background--pitfalls) for what breaks when these are ignored.
+- [Migration context](background--migration-context) for why some of these replaced older shapes.
+- [Architecture overview](overview--architecture) for the runtime flow itself.

@@ -1,90 +1,102 @@
 # Sandboxes and leases
+
 Active contributors: Zachary BENSALEM
 
 ## Purpose
 
-This page covers how Fleet RLM provisions sandboxes from the immutable snapshot, how a Run acquires an Interpreter Lease, what admission bounds that acquisition, and how released Session Sandboxes stop after idle and restart on the next acquisition. It also covers the synchronous bridge that lets DSPy's worker thread use async sandbox objects and the `fleet doctor daytona` diagnostics.
+Fleet treats a Daytona Sandbox as owned state, never as a fire-and-forget provider request. Two seams carry that ownership: `src/fleet_rlm/daytona/session_manager.py` decides how one Session's Sandbox is reused, replaced, or stopped, and `src/fleet_rlm/daytona/sandbox_lease.py` (introduced in P20/QRE-155) makes every teardown — retained Session release, recursive-child close, temporary Volume-I/O disposal, startup recovery fencing — follow one confirmed lifecycle with a typed receipt.
 
 ## Directory layout
 
 ```
-src/fleet_rlm/daytona/provisioning.py        # DaytonaSandboxSpec, VolumeConfig, ExpectedWorkspaceMount, SandboxProvisioner
-src/fleet_rlm/daytona/platform.py            # LiveDaytonaPlatform (SandboxPlatform impl), LiveDaytonaVolumeClient
-src/fleet_rlm/daytona/session_manager.py     # DaytonaSessionManager, DaytonaAdmission, ActiveLeaseRegistry, InterpreterLease
-src/fleet_rlm/daytona/dspy_sync_bridge.py    # allowlisted synchronous sandbox view for DSPy worker threads
-src/fleet_rlm/daytona/diagnostics.py         # run_daytona_doctor steps and failure categories
-src/fleet_rlm/daytona/errors.py              # ProviderRequestError, map_provider_error, classify_provider_error
+src/fleet_rlm/daytona/
+├── session_manager.py   # DaytonaSessionManager, InterpreterLease, ActiveLeaseRegistry
+├── sandbox_lease.py     # SandboxLease, SandboxLeasePolicy, SandboxLeaseReceipt, OwnedAcquisition
+├── lifecycle.py         # classify_deletion_phase, confirm_absence
+├── admission.py         # DaytonaAdmission, DaytonaAdmissionPermit
+├── platform.py          # LiveDaytonaPlatform (get/create/delete/start/stop)
+└── provisioning.py      # SandboxProvisioner.verify / verify_run_layout
 ```
 
 ## Key abstractions
 
-| Type | File | One-line description |
-| --- | --- | --- |
-| `DaytonaSandboxSpec` | `src/fleet_rlm/daytona/provisioning.py` | Immutable image and resource contract: snapshot name, Python 3.13.13, exactly 2 CPU / 4 GiB / 8 GiB |
-| `SandboxProvisioner` | `src/fleet_rlm/daytona/provisioning.py` | One policy boundary for creation, provenance, mount, and layout verification |
-| `LiveDaytonaPlatform` | `src/fleet_rlm/daytona/platform.py` | `SandboxPlatform` over the SDK: get, create, delete, start, stop |
-| `LiveDaytonaVolumeClient` | `src/fleet_rlm/daytona/platform.py` | `volume.get(name, create=...)` with volume-ready retries |
-| `DaytonaSessionManager` | `src/fleet_rlm/daytona/session_manager.py` | Owns sandbox reuse, creation, replacement, idle stop, and lease release |
-| `DaytonaAdmission` | `src/fleet_rlm/daytona/session_manager.py` | Bounded semaphore capping acquiring plus active leases at `max_active_daytona_leases` (max 8) |
-| `ActiveLeaseRegistry` | `src/fleet_rlm/daytona/session_manager.py` | At most one active Interpreter Lease per Session per process |
-| `InterpreterLease` | `src/fleet_rlm/daytona/session_manager.py` | Sandbox id, interpreter, volume identity, and caller-owned shutdown |
-| `SandboxBinding` | `src/fleet_rlm/runtime/bindings.py` | Provider-neutral persisted row: sandbox, volume, mount, provider state |
+| Type / function | File | Description |
+|---|---|---|
+| `DaytonaSessionManager` | `src/fleet_rlm/daytona/session_manager.py` | Acquire/release/replace/fence Session Sandboxes |
+| `InterpreterLease` | `src/fleet_rlm/daytona/session_manager.py` | Acquired interpreter binding for one Run |
+| `ActiveLeaseRegistry` | `src/fleet_rlm/daytona/session_manager.py` | At most one active lease per Session per process |
+| `SandboxLease` | `src/fleet_rlm/daytona/sandbox_lease.py` | Owns one handle and its idempotent close |
+| `SandboxLeasePolicy` | `src/fleet_rlm/daytona/sandbox_lease.py` | Lifecycle shape: provider action, confirmation, admission coupling |
+| `SandboxLeaseReceipt` | `src/fleet_rlm/daytona/sandbox_lease.py` | Typed close outcomes (interpreter/provider/admission/quarantine) |
+| `acquire_owned_lease` / `OwnedAcquisition` | `src/fleet_rlm/daytona/sandbox_lease.py` | Late-acquisition ownership: adopt provider work, never cancel it |
+| `confirm_absence` | `src/fleet_rlm/daytona/lifecycle.py` | Bounded poll until the Sandbox is confirmed absent |
+| `DaytonaAdmission` | `src/fleet_rlm/daytona/admission.py` | BoundedSemaphore (max 8) of idempotently releasable permits |
+| `LiveDaytonaPlatform` | `src/fleet_rlm/daytona/platform.py` | SDK adapter; 404 is `None`, everything else raises typed |
 
 ## How it works
 
-Admission bounds acquiring plus active Interpreter Leases, not retained Session Sandboxes. `DaytonaAdmission` is an `asyncio.BoundedSemaphore` sized by `max_active_daytona_leases` (8 in the committed policy in `config/fleet.toml`); a Turn whose deadline elapses while waiting gets `DaytonaAdmissionTimeoutError`.
+### Acquisition
 
-`acquire()` first takes the per-Session active-lease slot, then the admission permit, then runs provider work under the Turn deadline. It resolves the Volume id, builds the expected Workspace mount, reuses a verified binding when one exists, otherwise creates a Sandbox from the snapshot, verifies the mount and run layout, persists the binding as `running`, and returns the lease. A released Session Sandbox is never deleted: `release()` shuts down the interpreter in a worker thread and schedules the explicit five-minute idle stop, which the next `acquire()` cancels and `_ensure_running()` reverses by starting the stopped Sandbox.
+`DaytonaSessionManager.acquire()` (`src/fleet_rlm/daytona/session_manager.py`):
+
+1. Cancels any scheduled idle stop, then registers the Session→Run pair in the process-local `ActiveLeaseRegistry`.
+2. Waits on a `DaytonaAdmissionPermit` against the Turn deadline (`src/fleet_rlm/daytona/admission.py`); the semaphore caps active leases at 8 and `DaytonaAdmissionTimeoutError` is the public failure.
+3. Starts provider work as a shielded task. If the deadline or caller cancellation lands first, `_adopt_late_acquisition()` hands the in-flight acquisition to the cleanup supervisor: the Sandbox is still settled (released, fenced, retired), never stranded by a cancelled coroutine.
+4. Reuses a verified `SandboxBinding` whose workspace mount matches (`binding_matches_expected`), replaces `SandboxUnrecoverable`/`SandboxSnapshotMismatch` Sandboxes lazily, or creates a new one via `SandboxProvisioner` with `workspaces/<workspace_id>` Volume subpath.
+5. Verifies the run layout, persists the binding as `provider_state="running"`, and returns an `InterpreterLease` whose release clears both the permit and the active-lease registry entry.
+
+### Confirmed deletion (the lease seam)
+
+Provider deletion is asynchronous. `src/fleet_rlm/daytona/lifecycle.py` classifies raw provider state into `requested` → `deleting` → `absent` (plus terminal `failed`), and `confirm_absence()` polls a caller-owned probe until a not-found or destroyed observation closes ownership; timeouts and probe errors are returned as closed outcome values, not exceptions.
+
+`SandboxLease.aclose()` runs a fixed pipeline: interpreter shutdown (off the owner loop, quarantined if it outlives `close_result_timeout_s`) → caller purge hook → provider action (`delete`/`stop`/`none`) → absence confirmation → admission permit release. The permit is always released strictly after the confirmed provider outcome or an explicit quarantine failure, and the receipt records when and why via `released_after` ∈ {`confirmed_cleanup`, `quarantine_failure`, `not_held`}. Receipts never carry raw exceptions — `_sanitize_error` keeps them typed and credential-free.
 
 ```mermaid
 graph TD
-    RUN[Run preparation] --> ACQ[DaytonaSessionManager.acquire]
-    ACQ --> REG[ActiveLeaseRegistry<br/>one lease per Session]
-    ACQ --> ADM[DaytonaAdmission<br/>bounded semaphore <= 8]
-    ACQ --> RES[resolve volume + expected mount]
-    RES --> REUSE[Reuse verified binding?]
-    REUSE -->|no| CREATE[Create Sandbox from snapshot]
-    REUSE -->|yes| VERIFY[verify mount + snapshot]
-    CREATE --> VERIFY
-    VERIFY --> RUNL[ensure run volume layout]
-    RUNL --> PERSIST[persist SandboxBinding running]
-    PERSIST --> LEASE[InterpreterLease returned]
-    LEASE --> REL[release]
-    REL --> IDLE[idle stop after 300s<br/>if no active lease]
-    IDLE --> START[restart on next acquisition]
+    REQ["LeaseRequest"] --> REG["ActiveLeaseRegistry"]
+    REG --> ADMIT["DaytonaAdmission permit"]
+    ADMIT --> BIND{"SandboxBinding valid?"}
+    BIND -->|yes| REUSE["_ensure_running + verify"]
+    BIND -->|no/replace| CREATE["SandboxProvisioner.create"]
+    REUSE --> LEASE["InterpreterLease"]
+    CREATE --> LEASE
+    LEASE -->|release| IDLE["idle stop after 300 s"]
+    LEASE -->|retire| SL["SandboxLease.aclose"]
+    SL --> ISHUT["interpreter shutdown (off-loop)"]
+    ISHUT --> PURGE["purge hook"]
+    PURGE --> DEL["provider delete/stop"]
+    DEL --> CONF["lifecycle.confirm_absence poll"]
+    CONF --> RECEIPT["SandboxLeaseReceipt + permit release"]
 ```
+
+`stop(force=True)` in `src/fleet_rlm/daytona/platform.py` silently *deletes* when a stop fails. The lease policy exposes this as `stop_force`, reserved for `recovery_fence` leases; retained-session/idle stops must never force.
+
+### Five-minute idle stop
+
+`release()` never deletes a Session Sandbox. When `idle_stop_seconds` is set (default `DEFAULT_IDLE_STOP_SECONDS = 300.0`), release schedules an asyncio task that, after the delay, stops the Sandbox only if no active lease holder exists and the binding is still `running`, then records `provider_state="stopped"`. A subsequent acquisition cancels the pending stop via `_cancel_idle_stop()` and restarts the stopped Sandbox through `_ensure_running`.
 
 ## Integration points
 
-- `SqlAlchemySandboxBindingStore` in `src/fleet_rlm/persistence/repositories/` persists bindings; `binding_matches_expected` in `src/fleet_rlm/daytona/session_manager.py` rejects bindings that no longer match the workspace scope.
-- `_DaytonaEnvironmentProvider` in `src/fleet_rlm/daytona/run_environment.py` is the only caller of `session_manager.acquire`; it maps admission and lease timeouts to `RunPreparationUnavailableError` and `RunPreparationTimeoutError`.
-- `src/fleet_rlm/daytona/recursive_child_runtime.py` uses the same `SandboxPlatform`, `DaytonaAdmission`, and volume identity to give each child RLM a fresh Sandbox lease under `recursive/<workspace>/<run>/<call_index>`.
-- `RunCleanupSupervisor` in `src/fleet_rlm/chat/run_cleanup.py` runs late acquisitions that outlive a Turn deadline; `_adopt_late_acquisition` quarantines the Sandbox after the lease settles.
-- Startup recovery in `src/fleet_rlm/composition/daytona.py` calls `fence_session` to stop Sandboxes retained by settling Runs before readiness.
-
-## The synchronous bridge
-
-DSPy's interpreter port is synchronous, but the composition owns async `AsyncSandbox` objects on the uvicorn loop. `src/fleet_rlm/daytona/dspy_sync_bridge.py` is the explicit transport: `_DSPySyncSandboxView` exposes `code_interpreter`, `process`, `fs`, and `get_preview_link`, and every call posts the SDK coroutine to the registered bridge service loop with `asyncio.run_coroutine_threadsafe` and blocks on the result. Only the DSPy worker thread sees this view. A fail-fast guard rejects calls from the owning loop itself, and `tombstone_sync_sandbox` makes late calls fail typed-fast after lease release. Details live on the [Interpreter and broker](systems--daytona-runtime--interpreter-and-broker) page.
-
-## Diagnostics
-
-`run_daytona_doctor()` in `src/fleet_rlm/daytona/diagnostics.py` runs the opt-in `uv run fleet doctor daytona` probe. It is disposable: it never creates Fleet domain rows or bindings, and external work sits behind the injectable `DaytonaDoctorDependencies` seam so unit tests stay credential-free. The production dependencies build the client, resolve the Volume, probe the Root LM, create one ephemeral Sandbox with `purpose=fleet-daytona-doctor` labels, verify the mount and snapshot, execute a diagnostic that asserts Python 3.13.13, non-root user, `/home/daytona` cwd, `git`, and every pinned dependency import, then delete the Sandbox. Failures map to bounded categories: `settings`, `database`, `auth`, `quota`, `network_timeout`, `provider_5xx`, `request_validation`, `mount_mismatch`, `rlm_provider`, `interpreter`, `cleanup`, `unknown`.
+- `src/fleet_rlm/chat/run_ownership.py` and the Turn pipeline acquire and release leases around each Run; see [Turn pipeline](systems--turn-pipeline).
+- `src/fleet_rlm/daytona/workspace_gateway.py` creates its ephemeral I/O Sandboxes directly through `SandboxProvisioner` and tears them down with a `volume_io` `SandboxLease`.
+- Startup recovery calls `DaytonaSessionManager.fence_session()` for Sandboxes retained by settling Runs; fencing rides a `recovery_fence` lease with `stop_force=True` and marks bindings `fencing` then `quarantined`.
+- Recursive child RLMs close through `recursive_child` leases; see [Interpreter and broker](systems--daytona-runtime--interpreter-and-broker) and [Recursive calls](systems--rlm-runtime--recursive-calls).
 
 ## Entry points for modification
 
-- Change admission bounds in `config/fleet.toml` (`max_active_daytona_leases`) or `DaytonaAdmission` in `src/fleet_rlm/daytona/session_manager.py`.
-- Change the idle stop window via `DEFAULT_IDLE_STOP_SECONDS` (300.0) or `idle_stop_seconds` in `src/fleet_rlm/daytona/run_environment.py`.
-- Change sandbox resource or snapshot policy in `DaytonaSandboxSpec` in `src/fleet_rlm/daytona/provisioning.py`.
-- Extend doctor checks in `src/fleet_rlm/daytona/diagnostics.py`.
+- Change capacity: `DaytonaAdmission(max_active_leases=...)` in `src/fleet_rlm/daytona/admission.py` (hard ceiling 8).
+- Change the close order or confirmation budgets: `SandboxLeasePolicy` in `src/fleet_rlm/daytona/sandbox_lease.py`; defaults `confirm_timeout_s=120`, `close_result_timeout_s=60`.
+- Change idle-stop behavior: `idle_stop_seconds` on `DaytonaSessionManager` (`src/fleet_rlm/daytona/session_manager.py`); a non-positive value is rejected, `None` disables the policy.
+- Add a lease kind: extend `LeaseKind` and choose a matching `SandboxLeasePolicy`; receipts already classify outcomes generically.
 
 ## Key source files
 
-| File | What it owns |
-| --- | --- |
-| `src/fleet_rlm/daytona/provisioning.py` | Sandbox spec, volume config, mount validation, layout, `SandboxProvisioner` |
-| `src/fleet_rlm/daytona/session_manager.py` | Admission, active-lease registry, acquire/release, reuse, replace, idle stop |
-| `src/fleet_rlm/daytona/dspy_sync_bridge.py` | Sync sandbox view, bridge service loop, tombstoning |
-| `src/fleet_rlm/daytona/diagnostics.py` | Doctor steps, failure categories, production dependencies |
-| `src/fleet_rlm/daytona/errors.py` | Provider error classification and sanitization |
+| File | Role |
+|---|---|
+| `src/fleet_rlm/daytona/session_manager.py` | Session sandbox ownership, reuse, replace, idle stop |
+| `src/fleet_rlm/daytona/sandbox_lease.py` | Confirmed close seam and receipts |
+| `src/fleet_rlm/daytona/lifecycle.py` | Deletion phase model and absence probing |
+| `src/fleet_rlm/daytona/admission.py` | Lease capacity permits |
+| `src/fleet_rlm/daytona/platform.py` | Live SDK platform adapter |
 
-See [Daytona runtime](systems--daytona-runtime) for the subsystem overview and [Live verification](features--live-verification) for the credentialed proof that exercises these lifecycle paths.
+Related: [Daytona runtime](systems--daytona-runtime) and [Provisioning and snapshots](systems--daytona-runtime--provisioning-and-snapshots).

@@ -1,106 +1,89 @@
 # Lifecycle and commit
-Active contributors: Zachary BENSALEM
 
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
-`RunLifecycle.finish()` turns an execution outcome into durable state. For a successful Run it validates Artifact Candidates, publishes verified bytes, builds the `CommittedTurn`, writes the private result snapshot, and commits the Turn, Run, Checkpoint, and Artifact rows in one atomic transaction. For a failure it settles the claim to a terminal state without advancing Session history. It also runs the bounded post-commit Workspace Memory promotion and hands detached staging cleanup to the cleanup supervisor.
-
-`RunLifecycleService` is the only implementation of the `RunLifecycle` protocol that `TurnCoordinator` and `RunExecutionDriver` call. It translates lifecycle outcomes into typed claim commands and delegates them to the Run state store, which applies the pure policy from `src/fleet_rlm/chat/run_claim.py` under its own lock or transaction. Coordination and the claim transitions are in [coordination.md](systems--turn-pipeline--coordination).
+`src/fleet_rlm/chat/run_lifecycle.py` owns the two durable edges of a Run: `begin()` (idempotent replay or atomic claim) and `finish()` (result snapshot, Artifact promotion, atomic Turn commit, or failure settlement). Nothing else commits a Turn. `src/fleet_rlm/chat/turn_detail_policy.py` normalizes a successful outcome into the durable `CommittedTurn`, `src/fleet_rlm/chat/committed_turn_events.py` projects it back into events, and `src/fleet_rlm/chat/post_commit_memory.py` keeps post-commit Memory promotion owned until Run resources release.
 
 ## Directory layout
 
 ```text
 src/fleet_rlm/chat/
-  run_lifecycle.py       # RunLifecycleService: finish(), rollback, promotion, settlement
-  turn_detail_policy.py  # commit_success: outcome -> CommittedTurn; cancelled tombstone
-  post_commit_memory.py  # OwnedPostCommitMemoryPromotion (2 s bounded wait)
-  run_authority.py       # RunAuthority gate checked during finish
-  run_ownership.py       # shield_cleanup / settle-owned helpers
-  run_cleanup.py         # RunCleanupSupervisor for detached staging removal
-src/fleet_rlm/result_snapshot.py          # encode_result_snapshot, ResultSnapshotSink
-src/fleet_rlm/artifacts/
-  models.py              # ArtifactCandidate, ArtifactRef, ArtifactAccess
-  promotion.py           # ArtifactPromotion.validate, PromotedArtifact, RunArtifactSink
-src/fleet_rlm/persistence/repositories/
-  run_final_state.py     # _commit_sql_run / _commit_memory_run / claim transitions
-  run_codec.py           # ORM/domain conversion and durable JSON codecs
-  run_queries.py         # committed receipt and replay projections
-src/fleet_rlm/sessions/committed_turn.py # CommittedTurn and parts vocabulary
+├── run_lifecycle.py          # RunLifecycleService, ClaimedRun, receipts, finish policy
+├── turn_detail_policy.py     # commit_success() and cancelled tombstone
+├── committed_turn_events.py  # CommittedTurnEventProjector (replay / live_suffix)
+├── post_commit_memory.py     # OwnedPostCommitMemoryPromotion
+└── run_claim.py              # ClaimCommand vocabulary consumed by finish paths
 ```
 
 ## Key abstractions
 
-| Type | File | One-line description |
+| Type / function | File | Description |
 | --- | --- | --- |
-| `RunLifecycleService` | `src/fleet_rlm/chat/run_lifecycle.py` | Coordinates validation, Artifact publication, atomic commit, failure settlement |
-| `ArtifactPromotion` | `src/fleet_rlm/artifacts/promotion.py` | Validates one complete candidate batch before durable byte writes |
-| `commit_success` | `src/fleet_rlm/chat/turn_detail_policy.py` | Normalizes execution details into the canonical `CommittedTurn` |
-| `encode_result_snapshot` | `src/fleet_rlm/result_snapshot.py` | Deterministic UTF-8 JSON snapshot of the typed result |
-| `OwnedPostCommitMemoryPromotion` | `src/fleet_rlm/chat/post_commit_memory.py` | Keeps the started promotion task owned until it settles |
-| `CommittedTurnReceipt` / `FailedRunReceipt` | `src/fleet_rlm/chat/run_lifecycle.py` | Durable settlement outcomes returned to the stream |
-| `RunAuthority` | `src/fleet_rlm/chat/run_authority.py` | Revocation flag checked at each finish stage |
+| `RunLifecycleService` | `src/fleet_rlm/chat/run_lifecycle.py` | Coordinates validation, Artifact publication, and atomic Turn state |
+| `RunClaim` / `ClaimedRun` | `src/fleet_rlm/chat/run_lifecycle.py` | Claim request and the claimed Run carrying history, deadline, authority |
+| `CommittedRunReplay` | `src/fleet_rlm/chat/run_lifecycle.py` | `begin()` result for an idempotent retry of a committed Turn |
+| `RunFailure` / `FailedRunReceipt` | `src/fleet_rlm/chat/run_lifecycle.py` | Typed failure input and durable settlement proof |
+| `RunSettlement` | `src/fleet_rlm/chat/run_lifecycle.py` | `CommittedTurnReceipt \| FailedRunReceipt` union returned by `finish()` |
+| `commit_success` | `src/fleet_rlm/chat/turn_detail_policy.py` | Normalizes `RLMOutcome.execution_details` into ordered `CommittedPart`s |
+| `OwnedPostCommitMemoryPromotion` | `src/fleet_rlm/chat/post_commit_memory.py` | Starts promotion once, waits a bounded deadline, stays owned until lease closes |
+| `CommittedTurnEventProjector` | `src/fleet_rlm/chat/committed_turn_events.py` | Exhaustive part-to-event projection; raises on semantic loss |
 
 ## How it works
 
+`begin()` is a thin pass-through to the state store: the store decides replay vs claim using the `Idempotency-Key`, and a claim returns a `ClaimedRun` whose `checkpoint_version` freezes the history basis for the Turn.
+
+`finish()` handles three cases, in order:
+
+1. **Explicit failure.** A `RunFailure` input goes straight to `transition_claim(FailClaim)` and returns a `FailedRunReceipt`. No artifacts or snapshot are touched.
+2. **Failed outcome.** A non-succeeded `RLMOutcome` rolls back candidate staging paths and settles with the matching failure code (`cancelled`, `timeout`, `execution_failed`).
+3. **Success.** The staged happy path:
+
 ```mermaid
 graph TD
-    A[finish: revoked check] --> B{resolution?}
-    B -->|RunFailure| F[FailClaim transition]
-    B -->|not succeeded| G[rollback staged candidates + FailClaim]
-    B -->|succeeded| C[validate Artifact Candidates]
-    C --> D[read candidates: byte_size + sha256]
-    D --> E[publish durable bytes]
-    E --> H[build CommittedTurn]
-    H --> I[encode and overlap result snapshot]
-    I --> J[atomic store.commit]
-    J --> K[reconcile snapshot after commit]
-    K --> M[promote Memory Candidates]
-    M --> N[settle staging]
-    N --> O[CommittedTurnReceipt]
+    O[RLMOutcome succeeded] --> V["ArtifactPromotion.validate<br/>(access, session, run identity)"]
+    V --> R["_read_candidates<br/>concurrent reads, sequential sha256 check"]
+    R --> P["_publish to durable paths<br/>reverse-order rollback list kept"]
+    P --> C["commit_success -> CommittedTurn"]
+    C --> S["encode result snapshot<br/>write overlaps commit as task"]
+    C --> M["pin MemoryPromotionIntents<br/>(same durable transaction, P23)"]
+    M --> TX["_settle_owned store.commit:<br/>atomic Turn/Run/Checkpoint/Artifact"]
+    TX --> REC["_reconcile_snapshot_after_commit"]
+    TX --> MEM["_promote_memory_candidates_after_commit<br/>bounded 2 s wait"]
+    TX --> ST["_settle_staging: remove candidate paths"]
 ```
 
-Stages in `finish()` (`src/fleet_rlm/chat/run_lifecycle.py`):
+The commit is shielded by `_settle_owned`, which keeps awaiting the store operation even under repeated caller cancellation so a committed Turn can never be half-written from the caller's view. Any exception before the commit reverse-rolls the durable artifact writes, then staging paths, then the snapshot path, and finally settles as `commit_failed`.
 
-1. Refuse to settle a Run whose `RunAuthority` was revoked (`RunLifecycleUnavailableError`).
-2. `RunFailure` resolution becomes a `FailClaim` claim command directly.
-3. A non-successful outcome rolls back any staged candidate bytes and settles `FailClaim` with a mapped code (`preparation_failed`, `execution_failed`, `cancelled`, `timeout`, or `commit_failed`).
-4. Success path: `ArtifactPromotion.validate` enforces candidate ownership against `ArtifactAccess`, unique IDs and paths, distinct staging and durable paths, `1 <= byte_size <= max_artifact_bytes`, and a 64-hex SHA-256 checksum. Candidates require a `RunArtifactSink`.
-5. `_read_candidates` reads staging bytes concurrently (shielding each read) then verifies size and checksum sequentially so the first bad candidate fails fast.
-6. `_publish` writes each candidate to its UUID-unique durable path and records `PromotedArtifact` refs.
-7. `commit_success` (`src/fleet_rlm/chat/turn_detail_policy.py`) normalizes the execution details into ordered `CommittedPart` entries, appends one `ArtifactPart` per promoted Artifact, a `UsagePart`, an optional `StructuredResultPart` (only when the prediction has more than one output), and the final `TextPart`. `CommittedTurn` has `schema_version=1`.
-8. When a `ResultSnapshotSink` exists, `encode_result_snapshot` builds the deterministic `result.json` derivative and the snapshot write starts as a task before the commit so the volume round-trip overlaps the DB transaction.
-9. `_settle_owned` runs the store commit through repeated caller cancellation. The SQL commit (`_commit_sql_run` in `src/fleet_rlm/persistence/repositories/run_final_state.py`) locks the RunRow and SessionRow, re-validates claim owner and base Checkpoint, inserts the user and assistant `TurnRow` pair (assistant row id is the run id), inserts `ArtifactRow`s, bumps `session.checkpoint_version`, sets `commit_checkpoint_version`, and clears `claim_owner` and `claim_heartbeat_at`.
-10. After a durable commit, `_reconcile_snapshot_after_commit` settles the overlapped snapshot write best-effort: a snapshot failure logs a warning and removes partial bytes but never rolls back the committed Turn, because the snapshot is a read cache the committed state never references.
-11. `_promote_memory_candidates_after_commit` runs one optional memory promotion through `OwnedPostCommitMemoryPromotion.promote` with a 2-second deadline, recording `completed`, `deadline_exceeded`, `interrupted`, or `failed` outcomes. A failure or timeout leaves the Turn committed.
-12. `_settle_staging` removes staging paths, detached through the cleanup supervisor when capacity is available, inline otherwise.
+Details worth knowing:
 
-Any exception mid-way enters the rollback path: it settles an in-flight snapshot write, removes the snapshot path, removes written durable artifacts in reverse, removes staging paths, and returns a `FailClaim` with `commit_failed` and the closed message "Turn could not be committed". If the caller was cancelled during cleanup, the failure re-raises as `CancelledError`. `PreparedRun.aclose()` first awaits `post_commit_memory_promotion.wait_owned()` so promotion work that still needs the Run lease settles before Run resources release.
-
-Terminal events: after a committed receipt the driver projects the durable suffix (`artifact.created*`, usage, structured result, text) from `CommittedTurnEventProjector` in `live_suffix` mode, then emits exactly one `run.completed` with the committed `checkpoint_version`. Failures project a single `run.failed` (closed public message), `run.cancelled` (abort chunk), or `run.timed_out`.
+- **Result snapshot** is a read cache, never part of committed state; its write starts before the commit to overlap the volume round trip and is reconciled after. Post-commit snapshot failure never rolls back the Turn.
+- **Memory promotion intents** (P23) ride the same durable transaction as the Turn commit, making promotion crash-recoverable through the outbox reconciler in `src/fleet_rlm/daytona/memory_outbox_reconcile.py`. Intent-build failure degrades softly: the Turn commits without intents.
+- **Outbound promotion** runs after the durable commit with a 2 s bounded wait (`_POST_COMMIT_MEMORY_PROMOTION_TIMEOUT_S`). Deadline, interruption, or failure marks the outbox best-effort and never changes the committed receipt. `PreparedRun.aclose()` waits on `wait_owned()` so a still-running promotion settles before the Run lease releases.
+- **Durable failure settlement.** `settle()`, `revoke_claim()`, and `complete_settling()` map to `BeginSettlement`, `RevokeClaim`, and `CompleteSettlement` commands. A stale claim first keeps the Run in `settling` so owned cleanup can finish, then `complete_settling` records the terminal row; see the pure policy in [Run and claim domain types](primitives--runs-and-claims).
+- **Cancelled tombstone.** `commit_cancelled_tombstone` in `src/fleet_rlm/chat/turn_detail_policy.py` builds the closed three-part durable record for cancelled Runs (status, usage, constant text) with no evidence parts.
 
 ## Integration points
 
-- The store facade `src/fleet_rlm/persistence/repositories/turns.py` applies `finish()` commands; `src/fleet_rlm/persistence/repositories/run_codec.py` owns ORM/domain and durable JSON conversion; `src/fleet_rlm/persistence/repositories/run_queries.py` projects committed receipts and replays.
-- `RunArtifactSink` and `ResultSnapshotSink` come from the prepared environment (`src/fleet_rlm/daytona/run_environment.py`).
-- The Daytona composition builds `RunLifecycleService` with `max_artifact_bytes`, heartbeat and stale thresholds, and the shared `RunCleanupSupervisor` (`src/fleet_rlm/composition/daytona.py`).
-- `ArtifactCreated` events reach the client only after a durable commit, through the SSE projector in `src/fleet_rlm/api/sse.py`.
+- Store protocol: `_RunStateStore` implemented by SQL in `src/fleet_rlm/persistence/repositories/turns.py` and the private in-memory store; see [SQL repositories and claim policy](systems--persistence).
+- Terminal projection of the receipt: `terminal()` in `src/fleet_rlm/chat/run_execution.py`; see [Coordination](systems--turn-pipeline--coordination).
+- Artifact promotion models: `src/fleet_rlm/artifacts/promotion.py`; public behavior in [Artifacts publication](features--artifacts-publication).
+- Memory candidates feature narrative: [Post-commit memory promotion](features--memory-candidates).
 
 ## Entry points for modification
 
-- Change commit policy or settlement mapping: `src/fleet_rlm/chat/run_lifecycle.py`.
-- Change the durable Turn vocabulary: `src/fleet_rlm/chat/turn_detail_policy.py` and `src/fleet_rlm/sessions/committed_turn.py`.
-- Change the SQL transaction shape: `src/fleet_rlm/persistence/repositories/run_final_state.py` and `src/fleet_rlm/persistence/repositories/run_codec.py`.
-- Change the result snapshot: `src/fleet_rlm/result_snapshot.py`.
-- Change post-commit promotion: `src/fleet_rlm/chat/post_commit_memory.py`.
+- Changing commit atomicity or ordering inside `finish()`: `_commit path` in `src/fleet_rlm/chat/run_lifecycle.py` (keep the staged stage labels; the failure log uses them).
+- Changing durable turn shape: `commit_success` in `src/fleet_rlm/chat/turn_detail_policy.py`; the projector in `src/fleet_rlm/chat/committed_turn_events.py` must accept any new part type or raises `CommittedTurnProjectionError`.
+- Changing post-commit memory timing: `_POST_COMMIT_MEMORY_PROMOTION_TIMEOUT_S` in `src/fleet_rlm/chat/run_lifecycle.py` and `promote()` in `src/fleet_rlm/chat/post_commit_memory.py`.
+- New claim transition: add a `ClaimCommand` in `src/fleet_rlm/chat/run_claim.py`, a facade method on `RunLifecycleService`, and handling in both state stores.
 
 ## Key source files
 
-| File | Purpose |
+| File | Role |
 | --- | --- |
-| `src/fleet_rlm/chat/run_lifecycle.py` | Successful commit and failure settlement policy |
-| `src/fleet_rlm/chat/turn_detail_policy.py` | Outcome to `CommittedTurn` normalization and tombstone |
-| `src/fleet_rlm/artifacts/promotion.py` | Candidate validation and promotion policy |
-| `src/fleet_rlm/result_snapshot.py` | Private typed-result snapshot encoding |
-| `src/fleet_rlm/persistence/repositories/run_final_state.py` | Atomic SQL and in-memory commit transitions |
-| `src/fleet_rlm/chat/post_commit_memory.py` | Owned post-commit Memory promotion |
+| `src/fleet_rlm/chat/run_lifecycle.py` | begin/finish, receipts, promotion, commit rollback |
+| `src/fleet_rlm/chat/turn_detail_policy.py` | Outcome to `CommittedTurn` normalization |
+| `src/fleet_rlm/chat/post_commit_memory.py` | Owned post-commit promotion effect |
+| `src/fleet_rlm/chat/committed_turn_events.py` | Durable to live event projection |
+| `src/fleet_rlm/persistence/repositories/turns.py` | SQL claim, commit, and startup recovery |

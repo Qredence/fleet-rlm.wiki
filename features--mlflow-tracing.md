@@ -1,66 +1,64 @@
 # MLflow tracing
-Active contributors: Zachary BENSALEM
 
-
-MLflow tracing is fail-soft engineering observability for the Fleet backend. The selected TOML profile decides whether tracing runs, where traces land, and whether a `traceId` is exposed to the client. Tracing never changes Turn outcomes.
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
-Fleet operators need to inspect what a Turn did after the fact without that inspection getting in the way of the run. MLflow tracing records a `fleet_turn` root span plus nested phase and DSPy spans for live Turns. It is deliberately separate from the product evidence stream (Runtime Events to SSE to TUI). Every setup step is fail-soft: if MLflow or the tracking backend is unavailable, the backend continues without traces.
+Fleet RLM emits Databricks-compatible MLflow traces as engineering observability: a `fleet_turn` root span per live Turn with bounded, sanitized inputs and outputs, plus standard DSPy autolog spans underneath. The guarantee that shapes everything is simple: tracing is fail-soft and must never change a Turn's outcome. If MLflow is missing, the tracking server is down, or policy disables it, the Turn runs identically without traces. Implementation ownership detail lives in [Observability](systems--observability).
 
 ## How it works
 
-Tracing is configured once per application lifespan. `MLflowRuntime.start()` in the FastAPI lifespan calls `configure_tracing()`, which sets the tracking URI, the experiment, MLflow's DSPy inference callback, and a sanitizing span processor. `MLflowRuntime.close()` flushes async trace uploads on shutdown.
+Three modules split responsibility, all under `src/fleet_rlm/observability/`:
+
+- `mlflow_runtime.py`: `MLflowRuntime`, owned by the FastAPI lifespan, holds an explicit state machine (`inactive → starting → active | unavailable → closed`). Startup runs `configure_tracing` off the event loop via `asyncio.to_thread`; shutdown flushes async logging only after a successful start. There is no sticky process-global "configured" flag.
+- `tracing.py`: configuration and sanitization. `configure_tracing(settings)` reads the selected TOML profile's `mlflow.*` block, probes reachability, sets the experiment, pins the sampler, installs the span sanitizer, and enables `mlflow.dspy.autolog(log_traces=True)`. Only on success does it flip the `is_tracing_active()` gate.
+- `turn_tracing.py`: per-Turn spans. `turn_trace(session_id, run_id, enabled=..., expose_trace_id=...)` opens the `fleet_turn` root span and yields a `TraceHandle`; `turn_phase_span` records bounded nested phases. When no root trace is active these are no-ops that never import MLflow, so tracing-disabled turns carry zero MLflow footprint.
+
+### Destinations per profile
+
+Policy chooses the destination in `config/fleet.toml`:
+
+- Local server: `tracking_uri = "http://127.0.0.1:5001"` with a plain `experiment_name` (`daytona`, `daytona-recursive` profiles). Before binding the URI, `tracing.py` probes the HTTP endpoint with a 0.5s socket connect; a dead server disables tracing instead of sending later Turn spans into MLflow's HTTP retry loop.
+- Managed Databricks: `tracking_uri = "databricks"` (`daytona-managed`). The experiment name and Unity Catalog trace location come from env vars named by policy: `FLEET_MLFLOW_EXPERIMENT_NAME`, `FLEET_MLFLOW_TRACE_CATALOG`, `FLEET_MLFLOW_TRACE_SCHEMA`, `FLEET_MLFLOW_TRACE_TABLE_PREFIX`, `FLEET_MLFLOW_TRACING_SQL_WAREHOUSE_ID`. Databricks auth stays on `DATABRICKS_HOST`/`DATABRICKS_TOKEN` or the databricks-cli keyring. A preflight check compares an existing experiment's linked trace location against policy and raises `FleetConfigurationError` on mismatch, one of the only hard failures in the tracing path.
+
+### Failure modes are soft by construction
+
+The global `is_tracing_active()` gate exists so that policy-requested tracing combined with a dead backend does not starve claim heartbeats: `turn_trace` checks it and yields a no-op handle instead of opening spans. The sampler is set from policy (`trace_sampling_ratio`, default 1.0) into `MLFLOW_TRACE_SAMPLING_RATIO` at configure time so an ambient variable cannot change effective trace volume. Async logging (`mlflow_async_logging`, MLflow 3.15) keeps trace export off the Turn critical path, and `flush_tracing` runs at lifespan close.
+
+### Sanitization and traceId exposure
+
+A span processor (`_sanitize_mlflow_span` in `tracing.py`) bounds every exported span: keys whose normalized name contains a credential word (`api_key`, `token`, `secret`, …) are redacted, nesting is bounded at depth 8, strings are passed through `rlm/sanitize.py` and capped at `trace_content_max_chars` (default 10000, clamped 256–50000), and operational keys get a tighter 256-char bound. Provider exceptions are deliberately never passed to span teardown because their messages can contain prompts or gateway bodies.
+
+When `expose_trace_id` is on (the shipped default), the root span's request id surfaces to the operator as `traceId` on the existing `start` and `finish` SSE chunks (`messageMetadata` in `src/fleet_rlm/api/sse.py`), never as a new RuntimeEvent kind. The TUI can show it in status, and `api/ui_message.py` persists it as durable assistant metadata. Runtime Events are intentionally not mirrored as MLflow spans; the product evidence stream stays RuntimeEvents → SSE → TUI, and traces stay engineering-side. Turn failures mark the trace `ERROR` via `mlflow.update_current_trace` without touching the Turn result.
+
+`scripts/validate_mlflow_tracing.py` is the standalone smoke path: it loads `.env` with `override=False`, resolves the selected policy, and emits and validates one GenAI trace against the local or managed destination.
 
 ```mermaid
-flowchart TD
-    LIFESPAN[FastAPI lifespan] --> MLR[MLflowRuntime.start]
-    MLR --> CONF[configure_tracing]
-    CONF --> GATE{mlflow.tracing_enabled?}
-    GATE -->|no| OFF[inactive]
-    GATE -->|yes| DEST{destination}
-    DEST -->|daytona / daytona-recursive| LOCAL[tracking_uri http://127.0.0.1:5001<br/>local MLflow server]
-    DEST -->|daytona-managed| DBRX[tracking_uri databricks<br/>Unity Catalog trace location]
-    DEST -->|bench profiles| DISABLED[tracing_enabled = false]
-    CONF --> SETUP[set_tracking_uri + set_experiment<br/>+ mlflow.dspy.autolog + span processor]
-    SETUP --> ACTIVE{active?}
-    ACTIVE -->|yes| TURN[per-Turn fleet_turn root span]
-    TURN --> EXPOSE{expose_trace_id?}
-    EXPOSE -->|yes| SSE[optional traceId in messageMetadata on start/finish]
+graph LR
+    lifespan["FastAPI lifespan"] --> runtime["MLflowRuntime (mlflow_runtime.py)"]
+    runtime --> config["configure_tracing (tracing.py)"]
+    config --> probe["0.5s reachability probe / UC preflight"]
+    config --> autolog["mlflow.dspy.autolog + span sanitizer"]
+    turn["chat turn execution"] --> span["turn_trace fleet_turn root span (turn_tracing.py)"]
+    span --> phases["turn_phase_span phases"]
+    span --> sse["traceId on SSE messageMetadata (api/sse.py)"]
+    span --> tui["TUI status + durable metadata"]
 ```
-
-- **Destination follows the profile.** Interactive profiles (`daytona`, `daytona-recursive`) point at a supervised local server (`http://127.0.0.1:5001`, experiment `fleet-rlm`). The managed profile uses `tracking_uri = databricks` with Unity Catalog catalog/schema/table-prefix and a SQL warehouse id. Benchmark profiles set `tracing_enabled = false` and stay traceless.
-- **Sampling and content are explicit policy.** `trace_sampling_ratio` is written to `MLFLOW_TRACE_SAMPLING_RATIO` so an ambient variable cannot change trace volume. `trace_content_max_chars` (default 10000) bounds readable trace content.
-- **Per-Turn span.** `turn_trace()` opens a root `fleet_turn` CHAIN span with the session and run id, sets current-trace state to OK or ERROR, and annotates sanitized request and response. Nested `turn_phase_span` spans record bounded phase metadata. Runtime Events are not echoed as spans; observability comes from the root span, phase spans, and standard DSPy autolog spans.
-- **traceId exposure is narrow.** A public `traceId` appears only as optional `messageMetadata` on existing `start`/`finish` SSE chunks, gated by `mlflow.expose_trace_id`. It is never a new RuntimeEvent kind and never carries credentials.
-- **Sanitization at the boundary.** A span processor redacts credential-named keys, bounds text to the configured limit, and caps collection depth and width before export.
-
-Fail-soft guarantees: missing required settings disable tracing, a dead HTTP tracking server is probed and skipped before it becomes the global target, and span open/annotation/flush failures are logged and suppressed. `turn_trace()` yields a no-op handle with `trace_id=None` when tracing is disabled or inactive, and outside an active trace `turn_phase_span` never imports MLflow at all.
 
 ## Integration points
 
-- Lifespan startup and shutdown are owned by `MLflowRuntime` in `src/fleet_rlm/observability/mlflow_runtime.py`.
-- Configuration, sanitization, and MLflow API details live in `src/fleet_rlm/observability/tracing.py`; the sanitizer reuses `src/fleet_rlm/rlm/sanitize.py`.
-- Per-Turn spans are opened through `src/fleet_rlm/observability/turn_tracing.py`.
-- Settings come from the selected profile's `[mlflow]` section (see [Profiles and policy](features--profiles-and-policy)). Databricks auth stays on `DATABRICKS_HOST`/`DATABRICKS_TOKEN` or the databricks CLI.
-- `databricks.yml` defines the Databricks bundle for the managed deploy target.
-
-## Entry points for modification
-
-- Change tracing lifecycle behavior in `src/fleet_rlm/observability/mlflow_runtime.py`.
-- Change configuration, sanitization, or the span processor in `src/fleet_rlm/observability/tracing.py`.
-- Change per-Turn span structure or traceId handling in `src/fleet_rlm/observability/turn_tracing.py`.
-- Change MLflow policy (enabled, destination, sampling, exposure) in `config/fleet.toml` per profile.
+- Policy: the `mlflow` block of the selected profile in `config/fleet.toml`; see [Profiles and policy](features--profiles-and-policy).
+- Turn pipeline: `turn_tracing.turn_trace` wraps live Turn execution and annotates sanitized request/response previews through `annotate_trace_io`.
+- SSE/TUI: optional `traceId` on `start`/`finish` chunks; see [Runtime events](primitives--runtime-events).
+- Benchmarks: `daytona-bench*` profiles set `tracing_enabled = false` so benchmark runs stay traceless.
 
 ## Key source files
 
 | File | Role |
 | --- | --- |
-| `src/fleet_rlm/observability/mlflow_runtime.py` | Application-owned tracing lifecycle (start/close). |
-| `src/fleet_rlm/observability/tracing.py` | Configuration, sanitization, active-state gate, flush. |
-| `src/fleet_rlm/observability/turn_tracing.py` | `fleet_turn` root spans and nested phase spans. |
-| `src/fleet_rlm/rlm/sanitize.py` | Credential and prompt sanitization reused by tracing. |
-| `scripts/validate_mlflow_tracing.py` | Emits and verifies one MLflow GenAI trace under the selected policy. |
-| `databricks.yml` | Databricks Declarative Automation Bundle for the managed target. |
-
-Related: [Profiles and policy](features--profiles-and-policy), [BYOK](features--byok), [Live verification](features--live-verification), and the [Observability system](systems--observability).
+| `src/fleet_rlm/observability/mlflow_runtime.py` | Lifespan-owned startup state machine and flush |
+| `src/fleet_rlm/observability/tracing.py` | Configuration, destination selection, sampler pinning, span sanitization |
+| `src/fleet_rlm/observability/turn_tracing.py` | `turn_trace`, `turn_phase_span`, `TraceHandle`, sanitized annotation |
+| `src/fleet_rlm/observability/failure_diagnostics.py` | Sanitized failure categories for traces and errors |
+| `src/fleet_rlm/api/sse.py` | Optional `traceId` projection onto SSE metadata |
+| `scripts/validate_mlflow_tracing.py` | Manual end-to-end trace validation against the selected policy |

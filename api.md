@@ -1,65 +1,37 @@
-# Fleet-RLM API
-Active contributors: Zachary BENSALEM
+# HTTP API
 
+Fleet RLM exposes one FastAPI HTTP surface, served on local port 8000 by `fleet web` or `fleet-rlm serve-api`. `src/fleet_rlm/app.py` `create_app()` installs nine routers, all thin HTTP translators that retrieve runtime modules through dependency aliases in `src/fleet_rlm/api/dependencies.py`. There is no `/api/v1`, no WebSocket, and no legacy chat surface.
 
-The fleet-rlm backend exposes one compact, Session-first HTTP API. It creates and manages Sessions, runs one fresh native `dspy.RLM` per Turn, streams Runtime Events over SSE, and serves durable Attachments, Artifacts, workspace files, and local settings policy. There is no `/api/v1`, no WebSocket execution surface, and no auth header: every request resolves to one deterministic process-local User and Workspace.
+## Scope model
 
-## Purpose
+The API is single-user by construction. `src/fleet_rlm/api/local_scope.py` defines one deterministic process-local `LocalScope` with a fixed user id (`uuid5(NAMESPACE_URL, "fleet-rlm/local-user")`) and workspace id. Every scoped route resolves that scope through the `LocalScopeDep` dependency; the API accepts no `Authorization` header and no caller-supplied identity headers. Credentials stay in the BYOK profile policy, never in requests (see [BYOK](features--byok)).
 
-The API is the only public contract between the backend and the terminal client (`tools/fleet-tui/`). It is deliberately narrow. It exposes no optimization or evaluation API, no runtime-admin API, no caller-selected BYOK profile surface, and no public Artifact creation endpoint. `POST /api/artifacts` does not exist. The goal is a small, reviewable surface that the TypeScript client can implement fully and that the backend can keep type-safe.
+The `/api/settings` routes are a separate administration surface: `require_loopback_client` in `src/fleet_rlm/api/dependencies.py` rejects any request with proxy-forwarding headers (`x-forwarded-for`, `forwarded`, `x-real-ip`) or a non-loopback client address, even if the API was bound to a network interface.
 
-## How it works
+## Contract sources
 
-The backend is a FastAPI app assembled by `create_app()` in `src/fleet_rlm/api/app.py`. Routers in `src/fleet_rlm/api/routes/` are HTTP translators: they resolve runtime modules through dependencies in `src/fleet_rlm/api/dependencies.py` and never construct stores, engines, or provider clients directly. Lifespan composition installs one complete Daytona inventory through `src/fleet_rlm/composition/`, and private tests inject their own inventory.
+The machine-readable contract is `openapi.yaml`, generated from the running app by `make api-sync` together with `tools/fleet-tui/src/generated/openapi.ts`; neither may be hand-edited, and `make api-check` enforces sync. `docs/reference/http-api.md` is the human-readable summary. The request/response Pydantic models live in `src/fleet_rlm/api/schemas.py`, and the typed live SSE chunk union lives in `src/fleet_rlm/api/ui_stream.py`.
 
-Turn execution is the one streaming surface. `POST /api/sessions/{session_id}/turns` opens the AI SDK UI v1 SSE stream immediately and projects transport-neutral Runtime Events as typed chunks. The Event objects themselves are defined in `src/fleet_rlm/rlm/events.py` and covered on [Runtime Events](primitives--runtime-events); only `src/fleet_rlm/api/sse.py` owns their projection onto the wire.
+## Route groups
 
-## Endpoint groups
+| Group | Router file | Prefix | Purpose |
+| --- | --- | --- | --- |
+| Turns | `src/fleet_rlm/api/routes/turns.py` | `/api/sessions` | Idempotent Turn creation with SSE streaming |
+| Sessions | `src/fleet_rlm/api/routes/sessions.py` | `/api/sessions` | Session CRUD and committed Turn history |
+| Attachments | `src/fleet_rlm/api/routes/attachments.py` | `/api/attachments` | Durable upload and metadata lookup |
+| Artifacts | `src/fleet_rlm/api/routes/artifacts.py` | `/api/artifacts` | Committed Artifact metadata and bytes |
+| Runs | `src/fleet_rlm/api/routes/runs.py` | `/api/runs` | Durable Run cancellation |
+| Skills | `src/fleet_rlm/api/routes/skills.py` | `/api/skills` | Bundled Skill Card discovery |
+| Settings | `src/fleet_rlm/api/routes/settings.py` | `/api/settings` | Loopback-only non-secret policy editor |
+| Workspace files | `src/fleet_rlm/api/routes/workspace_files.py` | `/api/files` | Public `files/` namespace operations |
+| Volume | `src/fleet_rlm/api/routes/volume.py` | `/api/volume` | Read-only logical volume tree |
 
-| Group | Base path | Purpose |
-| --- | --- | --- |
-| Sessions | `/api/sessions` | Session CRUD and ordered committed Turn history |
-| Turns | `/api/sessions/{session_id}/turns` | Idempotent Turn execution over SSE |
-| Attachments | `/api/attachments` | Durable Attachment upload and metadata lookup |
-| Artifacts | `/api/artifacts` | Committed metadata and verified content download |
-| Runs | `/api/runs/{run_id}/cancellation` | Durable Run cancellation |
-| Skills | `/api/skills` | Bounded system Skill Card discovery |
-| Volume | `/api/volume/tree` | Daytona-only read-only logical Volume path view |
-| Workspace files | `/api/files` | Session Workspace `files/` list/read/write/append/delete/edit |
-| Settings | `/api/settings` | Loopback-only read/edit of non-secret TOML policy |
+## Pages in this section
 
-See [REST endpoints](api--rest-endpoints) for the full method-and-path table.
-
-## Base URL
-
-Local development serves on `http://127.0.0.1:8000`. All public routes live under the `/api` prefix. Turn creation and settings edits require the process to be reachable locally: the settings surface rejects non-loopback clients even when the API has been explicitly bound to a network interface.
-
-## How the generated contracts work
-
-The runtime contract is derived from one source of truth. `src/fleet_rlm/api/ui_stream.py` owns the typed discriminated `FleetUIMessageChunk` union, and `src/fleet_rlm/api/openapi.py` installs an OpenAPI hook that inlines that schema plus the closed `ErrorResponse` shape. `make api-sync` then writes two checked artifacts:
-
-- `openapi.yaml` at the repo root: the generated API document.
-- `tools/fleet-tui/src/generated/openapi.ts`: generated TUI HTTP types.
-
-The TUI also consumes generated chunk validation tables in `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`. Do not hand-edit any of these generated files; regenerate them with `make api-sync` after an HTTP contract change and run `make api-check` to verify. The authoritative human-readable reference is `docs/reference/http-api.md`.
-
-## Integration points
-
-- The terminal client is `tools/fleet-tui/`, which consumes the SSE stream through `tools/fleet-tui/src/fleet-turn-stream.ts` and the settings policy through `tools/fleet-tui/src/fleet-api-client.ts`.
-- Persistence is SQLAlchemy behind Alembic; see [Persistence](systems--persistence).
-- Turn execution and idempotency are owned by the chat pipeline; see [Turn pipeline](systems--turn-pipeline).
-- Runtime policy resolution is described in [Reference configuration](systems--configuration) and the [settings surface](api--policy-and-settings).
-- The backend service entry point is documented in [Backend service](applications--backend-service).
-
-## Key source files
-
-| File | Role |
+| Page | Contents |
 | --- | --- |
-| `src/fleet_rlm/api/app.py` | `create_app()` app factory and router installation |
-| `src/fleet_rlm/api/routes/` | Router modules for each endpoint group |
-| `src/fleet_rlm/api/dependencies.py` | Dependency aliases that resolve runtime modules |
-| `src/fleet_rlm/api/schemas.py` | Pydantic request and response models |
-| `src/fleet_rlm/api/sse.py` | Public AI SDK UI v1 SSE projection |
-| `src/fleet_rlm/api/ui_stream.py` | Typed live transport chunk union |
-| `src/fleet_rlm/api/openapi.py` | OpenAPI derivation from the chunk models |
-| `openapi.yaml` | Generated OpenAPI document (checked artifact) |
+| [REST endpoints](api--rest-endpoints) | Full endpoint inventory, request/response schemas, and error codes |
+| [SSE stream](api--sse-stream) | The AI SDK UI v1 live stream contract for Turn execution |
+| [Policy and settings](api--policy-and-settings) | `/api/settings` policy editing, Skills discovery, and the volume tree |
+
+For the runtime modules behind the routes, see [Backend service](applications--backend-service) and [Turn execution](features--turn-execution).

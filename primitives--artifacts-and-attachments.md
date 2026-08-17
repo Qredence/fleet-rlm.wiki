@@ -1,79 +1,98 @@
 # Artifacts and attachments
-Active contributors: Zachary BENSALEM
 
-
-Attachments are durable uploaded files staged for a Run before execution. Artifacts are published Run outputs with verified bytes at a UUID-unique durable path, published only at Turn Commit. Artifact Candidates are private Run outputs staged for that promotion. The two are distinct: an Attachment is input, an Artifact is output, and neither is deletable or editable by model tools.
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
-Attachments move user-supplied files into the Workspace Volume Scope before a Run so the RLM's tools can read them. Artifacts move verified Run output out of the private Run into durable Session history, and expose it to clients through a read-only route. `src/fleet_rlm/artifacts/promotion.py` holds pure policy that only permits an Artifact to enter durable storage through the atomic Turn Commit path, not through any model-facing tool.
+This page catalogs the byte-bearing domain objects: uploaded Attachments,
+private Artifact Candidates promoted at Turn Commit, the logical Volume path
+layout they live under, and Workspace Memory records (treated at this level as
+workspace state, not session content). Storage, promotion, and tool flows are
+in [artifacts](systems--artifacts), [files and workspace](systems--files-workspace),
+and [workspace memory](systems--workspace-memory).
 
-## Object model
+## Key abstractions
 
-`src/fleet_rlm/files/models.py` defines attachments:
+| Type | File | Description |
+|------|------|-------------|
+| `AttachmentAccess` | `src/fleet_rlm/files/models.py` | Tenant authority `(user_id, workspace_id)` for attachment operations. |
+| `AttachmentUpload` / `AsyncByteSource` | `src/fleet_rlm/files/models.py` | Streaming upload input: filename, optional content type, async byte reader. |
+| `AttachmentRef` | `src/fleet_rlm/files/models.py` | Safe public metadata: `id`, `filename`, `content_type`, `byte_size`, `checksum_sha256`. No host or sandbox paths. |
+| `StagedAttachment` | `src/fleet_rlm/files/models.py` | Fleet-controlled logical sandbox path for one staged attachment, e.g. `sessions/{sid}/runs/{rid}/attachments/{id}/`. |
+| `PreparedAttachment` / `PreparedAttachments` | `src/fleet_rlm/files/models.py` | Authorized, integrity-checked metadata ready for one Run, plus staged paths. |
+| `RunAttachmentSink` (Protocol) | `src/fleet_rlm/files/models.py` | `write_private` / `remove_private` port used during preparation. |
+| `ArtifactKind` | `src/fleet_rlm/artifacts/models.py` | Closed kind set `text` / `markdown` / `json` with fixed media types (`text/plain`, `text/markdown`, `application/json`) and extensions. |
+| `ArtifactCandidate` | `src/fleet_rlm/artifacts/models.py` | Private Run output that becomes an Artifact only through Turn Commit: identity + `staging_path` + `durable_path`, both Fleet-internal. |
+| `ArtifactRef` | `src/fleet_rlm/artifacts/models.py` | Public metadata after promotion: `id`, `session_id`, `run_id`, `kind`, `title`, `media_type`, `byte_size`, `checksum_sha256`. |
+| `ArtifactContent` | `src/fleet_rlm/artifacts/models.py` | `ArtifactRef` plus the verified bytes. |
+| `CompletedRun` | `src/fleet_rlm/artifacts/models.py` | Run identity whose private `result.json` snapshot may remain; not an Artifact. |
+| `VolumePaths` | `src/fleet_rlm/files/volume_paths.py` | Deep facade over the logical volume layout under one validated mount (`/home/daytona/fleet` by default). |
+| `validate_mount_path` / `validate_path_id` / `validate_project_slug` / `resolve_under_root` | `src/fleet_rlm/files/volume_paths.py` | Reject relative mounts, prohibited system prefixes (`/proc`, `/sys`, …), non-UUID ids, traversal, and reserved project slugs (`sessions`, `files`, `artifacts`, `attachments`, `memory`). |
 
-- **AttachmentUpload**: `filename`, optional `content_type`, and an async byte `source`.
-- **AttachmentRef**: safe public metadata: `id`, `filename`, `content_type`, `byte_size`, `checksum_sha256`.
-- **AttachmentRun**: the `session_id`/`run_id` a set of Attachments is prepared for.
-- **StagedAttachment**: the logical sandbox/volume path (`sandbox_path`) for one Attachment.
-- **PreparedAttachment(s)**: authorized, integrity-checked metadata ready for one Run.
-- **RunAttachmentSink**: private write/remove byte access scoped to the Run environment.
+## Verified bytes and checksums
 
-`src/fleet_rlm/artifacts/models.py` defines artifacts:
+Integrity is part of the type, not a side channel. `AttachmentRef`,
+`PreparedAttachment`, `ArtifactCandidate`, `ArtifactRef`, and the durable
+`ArtifactPart` in `src/fleet_rlm/sessions/committed_turn.py` all carry
+`checksum_sha256` (exactly 64 lowercase hex digits) plus `byte_size`.
+Write/append workspace mutations accept optional `expected_sha256`
+preconditions, and compare-and-mutate happens inside one mounted Workspace
+Agent operation so no cross-sandbox TOCTOU window opens.
 
-- **ArtifactKind**: `text`, `markdown`, or `json`, with fixed media types and extensions.
-- **ArtifactAccess**: the scope (`user_id`, `workspace_id`) guarding read and promotion.
-- **ArtifactRef**: safe metadata returned to clients: `id`, `session_id`, `run_id`, `kind`, `title`, `media_type`, `byte_size`, `checksum_sha256`.
-- **ArtifactCandidate**: private Run output with ownership fields, staging and durable paths, size, and checksum, that becomes an Artifact only through commit.
-- **ArtifactContent**: `ArtifactRef` plus verified `data` bytes.
+## Volume paths
 
-`src/fleet_rlm/artifacts/promotion.py` defines `ArtifactPromotion.validate()` and `PromotedArtifact`, which enforces unique IDs, unique paths, distinct staging vs durable paths, path safety (no `..`, no backslashes, no NUL), and a bounded size and 64-hex checksum.
+All location types are `PurePosixPath` logical paths on the shared Workspace
+Volume, never host paths. `VolumePaths` fixes the layout:
 
-## Where it appears
+| Root | Path | Contents |
+|------|------|----------|
+| Attachments | `attachments/{attachment_id}/blob` | Durable uploaded bytes |
+| Artifacts | `artifacts/{artifact_id}/blob` + `meta.json` | Promoted public artifacts |
+| Session workspace | `sessions/{session_id}/workspace/` | Immediate private session files |
+| Run state | `sessions/{sid}/runs/{rid}/` | Per-run artifacts, staged attachments, private `result.json` |
+| Public files | `files/` | Independent user workspace files, isolated from Fleet-managed roots |
+| Projects | `projects/<slug>/` | Agent-named durable deliverable roots |
+| Memory | `memory/MEMORIES.md` | Canonical Workspace Memory log |
 
-| System | Appearance |
-| --- | --- |
-| Upload | Attachment upload and integrity flow in `src/fleet_rlm/files/lifecycle.py` (`AttachmentLifecycleService`). |
-| HTTP routes | `src/fleet_rlm/api/routes/attachments.py`; `GET /api/artifacts/{id}` and `/content` in `src/fleet_rlm/api/routes/artifacts.py`. |
-| Turn input | Attachment IDs bound into `TurnInput` (`src/fleet_rlm/sessions/models.py`). |
-| Commit | Promotion runs inside the atomic state transaction in `src/fleet_rlm/artifacts/promotion.py` and `src/fleet_rlm/persistence/repositories/run_final_state.py`. |
-| Durable parts | `ArtifactPart` in `src/fleet_rlm/sessions/committed_turn.py` records published artifacts. |
-| Runtime Events | `artifact.created` events over SSE (`src/fleet_rlm/rlm/events.py`). |
+## Workspace memory records
 
-## How it flows
+The upper-level shapes live in `src/fleet_rlm/files/memory_models.py`. Storage
+is one human-browsable volume file, `memory/MEMORIES.md`, with an optional
+`# Fleet Memory v2` header and line-per-record entries in v1, v2, or
+provenance-aware v3 (fixed-order `id` / `source` / `updated` metadata, optional
+`supersedes`). Every listed row has one stable 8-hex-digit id; duplicate ids
+fail closed. Budgets are constants: 256 KiB whole-file
+(`WORKSPACE_MEMORY_BYTE_BUDGET`), 4 KiB per record
+(`WORKSPACE_MEMORY_MAX_RECORD_BYTES`), and a 4 KiB per-Turn injection tail
+(`WORKSPACE_MEMORY_INJECTION_TAIL_BYTES`). Like workspace files, memory appends
+are immediate state that survive failed Runs and sandbox replacement
+independent of Turn Commit.
 
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as Attachments route
-    participant L as AttachmentLifecycleService
-    participant V as Workspace Volume
-    participant R as Run
-    participant P as Promotion
+## Integration points
 
-    C->>A: upload file
-    A->>L: upload() writes blob, verifies sha256
-    L->>V: write blob bytes (before metadata)
-    R->>L: prepare_run() reads + stages attachments
-    R->>P: ArtifactCandidate batch
-    P->>P: validate() ownership/path/size
-    R->>V: verify + promote bytes to durable path
-    R-->>C: artifact.created* then run.completed
-    C->>A: GET /api/artifacts/{id}/content (verified bytes)
-```
+- Candidates become durable artifacts only inside `RunLifecycle.finish()`'s
+  atomic Turn Commit (see [turn pipeline](systems--turn-pipeline)).
+- Staged and promoted records project into events: `attachment.read`,
+  `artifact.created` (see [runtime events](primitives--runtime-events)) and the durable
+  `AttachmentPart` / `ArtifactPart` in
+  [sessions and turns](primitives--sessions-and-turns).
 
-Invariants: Attachments are written to the volume before their metadata; Artifact Candidates are private until verified bytes reach a UUID-unique durable path; and an Artifact is never published by a model tool, only by Turn Commit.
+## Entry points for modification
+
+- New artifact kind: extend `ArtifactKind`, `KIND_MEDIA_TYPES`, and
+  `KIND_EXTENSIONS` in `src/fleet_rlm/artifacts/models.py`, plus the
+  `ArtifactAssistantPart` kind Literal in `src/fleet_rlm/sessions/assistant_parts.py`.
+- New volume root: add a resolver to `VolumePaths` in
+  `src/fleet_rlm/files/volume_paths.py`; keep it behind `resolve_under_root`
+  and update `_RESERVED_PROJECT_SLUGS` if user-visible.
+- Upload/artifact byte caps: `[defaults.storage]` in `config/fleet.toml`
+  (10 MiB each).
 
 ## Key source files
 
 | File | Role |
-| --- | --- |
-| `src/fleet_rlm/files/models.py` | Attachment domain types and sinks. |
-| `src/fleet_rlm/files/lifecycle.py` | Upload, authorization, integrity, and staging lifecycle. |
-| `src/fleet_rlm/artifacts/models.py` | Artifact refs, candidates, and content types. |
-| `src/fleet_rlm/artifacts/promotion.py` | Pure candidate promotion and validation policy. |
-| `src/fleet_rlm/api/routes/attachments.py` | Attachment upload/metadata routes. |
-| `src/fleet_rlm/api/routes/artifacts.py` | Verified artifact metadata and content routes. |
-| `src/fleet_rlm/persistence/repositories/run_final_state.py` | Artifact rows written at commit. |
-
-See also [Artifacts](systems--artifacts) and [Turn pipeline](systems--turn-pipeline) for implementation depth.
+|------|------|
+| `src/fleet_rlm/files/models.py` | Attachment value types and ports |
+| `src/fleet_rlm/artifacts/models.py` | Artifact candidate/ref value types |
+| `src/fleet_rlm/files/volume_paths.py` | Safe logical volume layout |
+| `src/fleet_rlm/files/memory_models.py` | Workspace Memory record shapes and budgets |

@@ -1,27 +1,36 @@
-# TODOs and fixmes
-Active contributors: Zachary BENSALEM
+# TODOs and FIXMEs
 
+The application code is essentially free of TODO markers. A full scan
+(`rg -in '\btodo\b|\bfixme\b|\bhack\b|\bXXX\b'` across `src/`,
+`tools/fleet-tui/src/`, `scripts/`, and `migrations/` for `*.py` and `*.ts`)
+returns one hit, and it is a false positive: a `vitest` assertion in
+`tools/fleet-tui/src/tui/tests/commands.test.ts:136` that formats a volume
+path literally named `todo.md`.
 
-Command: `git grep -n -E "TODO|FIXME|HACK|XXX" -- src scripts tools/fleet-tui/src migrations` returns zero matches. The source tree, scripts, the TUI `src`, and `migrations` contain no in-code markers. That is a deliberate discipline: marker cleanup has already run, and pending work is tracked in `TODOS.md` rather than scattered comments.
+The entire real inventory is three TODO comments in one place: the
+`check-security` target of the root `Makefile`, lines 169-174. Each records
+why a `pip-audit` advisory ignore exists and when it can be lifted.
 
-The only markers in the repository (7 lines repo-wide) sit in build tooling, and three of them are duplicates of the same idea.
+## Inventory
 
-| File | Line | Marker |
-|------|------|--------|
-| `Makefile` | 169 | `# TODO: Remove this ignore once Pygments ships a patched release for GHSA-5239-wwwm-4pmq / CVE-2026-4539.` |
-| `Makefile` | 171 | `# TODO: Remove the pip ignore once the uvx pip-audit runtime no longer pulls pip 26.0.1 / CVE-2026-3219.` |
-| `Makefile` | 173 | `# TODO: Remove the DiskCache ignore once upstream ships a patched release or DSPy removes the transitive dependency.` |
-| `.github/workflows/release.yml` | 70 | Same Pygments ignore marker, duplicated |
-| `.github/workflows/release.yml` | 72 | Same pip ignore marker, duplicated |
-| `.github/workflows/release.yml` | 74 | Same DiskCache ignore marker, duplicated |
-| `TODOS.md` | 1 | `# Replacement-readiness TODOS (`dev-0.7`)` (a tracking doc, not a code marker) |
+| Location | Date (git blame) | Content | Exit condition |
+| --- | --- | --- | --- |
+| `Makefile:169-170` | 2026-03-25 (`06eddf52`) | Remove the ignore once Pygments ships a patched release | GHSA-5239-wwwm-4pmq / CVE-2026-4539 fixed upstream |
+| `Makefile:171-172` | 2026-04-24 (`6b66bd73`) | Remove the pip ignore once the `uvx pip-audit` runtime no longer pulls pip 26.0.1 | CVE-2026-3219 irrelevant to the audit toolchain |
+| `Makefile:173-174` | 2026-04-26 (`fb7d1bda`) | Remove the DiskCache ignore once upstream ships a patched release or DSPy drops the transitive dependency | CVE-2025-69872 fixed or dependency removed |
 
-These three `TODO` comments are the pip-audit ignores in `make check-security`. They are duplicated between `Makefile` (lines 169-173) and `.github/workflows/release.yml` (lines 70-74), so the two can drift out of sync. Because each documents the exact advisory and the removal condition, they are safe to delete only when the upstream fix lands. That cleanup is tracked in the dependency-freshness page.
+These are tracked-unpatched advisories rather than code debt; each has a
+documented owner condition. The oldest is roughly five months old at the time
+of writing, which is consistent with waiting on upstream Pygments rather
+than neglect.
 
-## Age
+## Interpretation
 
-`git log -S "TODO" --format="%ad" --date=short -- src/fleet_rlm | tail -1` reports the oldest `TODO` in the backend was introduced on 2026-02-08 (commit `896c2c1c1`). It no longer exists in the current tree, which confirms the backend markers were retired rather than accumulated. `FIXME` and `XXX` follow the same pattern: their oldest introductions are gone from today's source.
+The near-zero count matches the observation in [Fun facts](fun-facts):
+deferred work in this repo is expressed as shipped guardrails with comments
+(fail-closed checks, explicit overrides in `pyproject.toml`) instead of
+`TODO` strings. Cleanup here means monitoring the three upstream fixes and
+deleting the ignores, not hunting markers in the source tree.
 
-## Why this matters
-
-A codebase with zero in-code markers is low-noise but also easy to break: without markers, partially-completed refactors leave no trace. The intended safety net is the linter gate (`make check`) and the issue-tracker convention described in the workspace map, where planning issues live in local Markdown under `.scratch/<feature>/`. Keep that convention if new work is added, and do not reintroduce scattered markers in `src/`. See [By the numbers](by-the-numbers) for validation-lane detail.
+Related: [Dependency freshness](cleanup-opportunities--dependency-freshness) covers the same
+three advisories from the version-pin side.

@@ -1,4 +1,4 @@
-### [Fleet RLM overview](overview)
+### [Fleet RLM](overview)
   - [Architecture](overview--architecture)
   - [Getting started](overview--getting-started)
   - [Glossary](overview--glossary)
@@ -17,7 +17,7 @@
 
 ---
 
-### [How to contribute](how-to-contribute)
+### [Contributing overview](how-to-contribute)
   - [Development workflow](how-to-contribute--development-workflow)
   - [Testing](how-to-contribute--testing)
   - [Debugging](how-to-contribute--debugging)
@@ -36,13 +36,14 @@
 
 ---
 
-### [Fleet RLM systems](systems)
+### [Systems](systems)
   - [Turn pipeline](systems--turn-pipeline)
-    - [Turn coordination](systems--turn-pipeline--coordination)
+    - [Coordination](systems--turn-pipeline--coordination)
     - [Lifecycle and commit](systems--turn-pipeline--lifecycle-and-commit)
-    - [Turn preparation](systems--turn-pipeline--preparation)
+    - [Preparation](systems--turn-pipeline--preparation)
+    - [Run ownership](systems--turn-pipeline--ownership)
   - [RLM runtime](systems--rlm-runtime)
-    - [DSPy 3.3.x contract](systems--rlm-runtime--dspy-contract)
+    - [DSPy contract](systems--rlm-runtime--dspy-contract)
     - [Interpreter contract](systems--rlm-runtime--interpreter-contract)
     - [Events and tools](systems--rlm-runtime--events-and-tools)
     - [Recursive calls](systems--rlm-runtime--recursive-calls)
@@ -51,6 +52,7 @@
     - [Interpreter and broker](systems--daytona-runtime--interpreter-and-broker)
     - [Volumes and workspace](systems--daytona-runtime--volumes-and-workspace)
     - [Provisioning and snapshots](systems--daytona-runtime--provisioning-and-snapshots)
+    - [Workspace agent](systems--daytona-runtime--workspace-agent)
   - [Sessions and history](systems--sessions-history)
   - [Artifacts](systems--artifacts)
   - [Files and workspace](systems--files-workspace)
@@ -64,22 +66,23 @@
 
 ---
 
-### [Fleet RLM features](features)
+### [Features](features)
   - [Turn execution](features--turn-execution)
   - [Idempotency and cancellation](features--idempotency-cancellation)
   - [Attachments](features--attachments)
-  - [Artifacts publication](features--artifacts-publication)
+  - [Artifact publication](features--artifacts-publication)
   - [Workspace files](features--workspace-files)
   - [Workspace memory](features--workspace-memory)
   - [Memory candidates](features--memory-candidates)
-  - [Skills progressive disclosure](features--skills-progressive-disclosure)
+  - [Skill progressive disclosure](features--skills-progressive-disclosure)
   - [Profiles and policy](features--profiles-and-policy)
   - [MLflow tracing](features--mlflow-tracing)
   - [Live verification](features--live-verification)
   - [Native streaming](features--native-streaming)
+  - [Canonical events](features--canonical-events)
   - [Recursive turns](features--recursive-turns)
   - [Routing evaluation](features--routing-evaluation)
-  - [Bring your own key](features--byok)
+  - [BYOK](features--byok)
 
 ---
 
@@ -92,10 +95,10 @@
 
 ---
 
-### [Fleet-RLM API](api)
+### [HTTP API](api)
   - [REST endpoints](api--rest-endpoints)
   - [SSE stream](api--sse-stream)
-  - [Settings and policy](api--policy-and-settings)
+  - [Policy and settings API](api--policy-and-settings)
 
 ---
 
@@ -107,7 +110,7 @@
 
 ---
 
-[How to monitor](how-to-monitor)
+[Monitoring](how-to-monitor)
 
 ---
 
@@ -119,8 +122,8 @@
 ---
 
 ### [Cleanup opportunities](cleanup-opportunities)
-  - [Dead ends: empty source directories](cleanup-opportunities--dead-ends)
-  - [TODOs and fixmes](cleanup-opportunities--todos-and-fixmes)
+  - [Dead ends](cleanup-opportunities--dead-ends)
+  - [TODOs and FIXMEs](cleanup-opportunities--todos-and-fixmes)
   - [Complexity hotspots](cleanup-opportunities--complexity-hotspots)
   - [Dependency freshness](cleanup-opportunities--dependency-freshness)
 

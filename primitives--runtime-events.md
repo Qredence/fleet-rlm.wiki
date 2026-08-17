@@ -1,64 +1,117 @@
 # Runtime events
+
 Active contributors: Zachary BENSALEM
-
-
-Runtime Events are transport-neutral delivery records emitted during a Turn: reasoning, code, output, tool activity, Skill activation, lifecycle, and terminal outcomes. They carry an immutable envelope and are projected by `src/fleet_rlm/api/sse.py` into the public AI SDK UI v1 stream. They are separate from durable assistant content, which uses the `AssistantPart` vocabulary covered on [Sessions and Turns](primitives--sessions-and-turns).
 
 ## Purpose
 
-Events give the operator live visibility into a running Turn without coupling the runtime to a transport. The RLM runtime emits closed typed details; only the SSE layer projects them onto the wire. The TUI validates received frames against generated chunk tables. Terminal events are guarded so exactly one terminal is emitted per Run.
+Runtime events are the ordered, transport-neutral record of one Turn. Three
+layers matter as domain vocabulary: the canonical semantic event union in
+`src/fleet_rlm/events/canonical.py` (the target every projection adapts into),
+the delivery envelope in `src/fleet_rlm/rlm/events.py` (what the backend
+emits), and the live SSE chunk union in `src/fleet_rlm/api/ui_stream.py`
+(the wire format). The feature narrative is in
+[canonical events](features--canonical-events); this page catalogs the
+types.
 
-## Object model
+## The 20 canonical event kinds
 
-`src/fleet_rlm/rlm/events.py` defines the delivery records:
+`src/fleet_rlm/events/canonical.py` defines the closed discriminated union
+`CanonicalEvent` (`Field(discriminator="type")`) and the frozen tuple
+`CANONICAL_EVENT_KINDS`:
 
-- **RuntimeEvent**: the immutable envelope: `schema_version` 1, `event_id`, `run_id`, `session_id`, an increasing `sequence`, `timestamp`, and one `detail`. `kind` is derived from the detail.
-- **RuntimeEventDetail**: the closed union: `RunStarted`, `Status`, `StepStarted`, `StepFinished`, `RLMReasoning`, `RLMCode`, `RLMOutput`, `ToolStarted`, `ToolCompleted`, `ToolFailed`, `SkillActivated`, `SkillLoaded`, `AttachmentRead`, `WarningEvent`, `ArtifactCreated`, `Usage`, `StructuredResult`, `TextDelta`, `TextCompleted`, `RunCompleted`, `RunFailed`, `RunCancelled`, `RunTimedOut`.
-- **Terminal details**: `RunCompleted`, `RunFailed`, `RunCancelled`, `RunTimedOut`.
-- **EventRecorder**: assigns strictly increasing delivery metadata and guards one terminal; a duplicate or post-terminal detail raises `EventSequenceError`.
-- **ObservationDetail**: the subset of details (`StepStarted` through `ToolFailed`) observed at the interpreter and host-tool boundary.
+`turn_start`, `turn_context`, `turn_status`, `turn_finish`, `turn_cancelled`,
+`error`, `step_start`, `step_finish`, `reasoning`, `text`, `code`, `output`,
+`tool_call`, `tool_result`, `skill`, `attachment`, `warning`, `artifact`,
+`usage`, `structured_result`.
 
-Events are JSON-compatible by construction: `ToolStarted`/`ToolCompleted`/`Usage`/`StructuredResult` freeze their payloads, and `RunFailedMessage` is a closed public `Literal`. On the wire, `src/fleet_rlm/api/ui_stream.py` owns the typed live chunk union shared by SSE and OpenAPI, and `src/fleet_rlm/api/sse.py` (`AISDKUIProjector`) projects each `RuntimeEvent` into AI SDK UI v1 chunks.
+Notes on the vocabulary:
 
-## Where it appears
+- `turn_context` is adapter-provided run identity for message scoping; it is
+  explicitly not a lifecycle event.
+- Dual identity: each model declares a `ClassVar` `event` (its kind string)
+  and a `Literal` `type` field used as the Pydantic discriminator. The
+  base class `CanonicalEventModel` is strict (`extra="forbid"`), so unknown
+  fields fail validation.
+- `canonical_event_from_json(payload)` validates one JSON object against the
+  kind-specific model and raises on unknown `type`;
+  `canonical_event_to_json(event)` serializes with top-level `None` fields
+  omitted, giving a stable snake_case wire JSON used by cross-language
+  fixtures. An `assert` pins `_KIND_MODELS` to `CANONICAL_EVENT_KINDS`, so the
+  union and kind list cannot drift.
+- Streaming parts (`reasoning`, `text`, `code`, `output`) carry an
+  adapter-minted `stream_id`, a `step`, delta content with `is_delta` /
+  `final` flags, and an optional `message_id`.
+- `tool_call` / `tool_result` pair on `tool_call_id`; `artifact` carries the
+  public `checksum_sha256`; `usage` carries `iterations`, `duration_ms`, and
+  the validated usage record; `structured_result` carries `schema_id`,
+  `schema_version`, and any JSON `value`.
 
-| System | Appearance |
-| --- | --- |
-| Runtime | Events emitted by the RLM runner and host tools in `src/fleet_rlm/rlm/events.py`. |
-| SSE projection | `AISDKUIProjector` in `src/fleet_rlm/api/sse.py`. |
-| Transport union | Typed live chunk union in `src/fleet_rlm/api/ui_stream.py`. |
-| Turn route | The SSE generator in `src/fleet_rlm/api/routes/turns.py` projects events as chunks. |
-| TUI | `tools/fleet-tui/src/fleet-turn-stream.ts`, `tools/fleet-tui/src/sse.ts`, and `tools/fleet-tui/src/tui/live-projection.ts`. |
-| OpenAPI | Derives the root contract from the same chunk models. |
+## Delivery layer: `RuntimeEvent`
 
-## How events flow
+`src/fleet_rlm/rlm/events.py` is the closed transport-neutral delivery
+vocabulary the backend emits. Each `RuntimeEvent` is an immutable envelope:
+`schema_version = 1`, `event_id`, `run_id`, `session_id`, monotonically
+increasing `sequence`, `timestamp`, and one typed `detail`. The detail union
+`RuntimeEventDetail` has 23 frozen-dataclass kinds using dotted `kind`
+ClassVars: `run.started`, `status`, `step.started`, `step.finished`,
+`rlm.reasoning`, `rlm.code`, `rlm.output`, `tool.started`, `tool.completed`,
+`tool.failed`, `skill.activated`, `skill.loaded`, `attachment.read`,
+`warning`, `artifact.created`, `usage`, `structured.result`, `text.delta`,
+`text.completed`, and the four terminal kinds `run.completed`, `run.failed`,
+`run.cancelled`, `run.timed_out`. `EventRecorder` mints strictly increasing
+sequences and raises `EventSequenceError` on any post-terminal detail; public
+failure text is the closed `RunFailedMessage` literal set.
 
-```mermaid
-sequenceDiagram
-    participant R as RLMRunner
-    participant H as Host tools
-    participant E as EventRecorder
-    participant P as AISDKUIProjector
-    participant C as Client
+## Wire layer: SSE chunks
 
-    R->>E: RLMReasoning / RLMCode / RLMOutput
-    H->>E: ToolStarted / ToolCompleted / ToolFailed
-    R->>E: RunStarted, Status, StepStarted/Finished
-    E->>P: RuntimeEvent envelope (sequence, one terminal)
-    P->>C: AI SDK UI v1 chunks over SSE
-    E-->>P: exactly one terminal (completed/failed/cancelled/timed_out)
-```
+`src/fleet_rlm/api/ui_stream.py` defines the typed AI SDK UI v1 chunk union
+(`FleetUIMessageChunk`) that `api/sse.py` projects onto SSE. It is
+deliberately separate from the durable `AssistantPart` vocabulary: chunks
+describe ordered live/replay frames (`start`, `start-step`, `reasoning-start`,
+`text-delta`, `finish`, …), while durable parts describe one committed result.
 
-Invariants: `sequence` strictly increases per Run; at most one terminal event is emitted; reasoning and code use `is_delta`/`is_final` and optional `stream_id` for streaming deltas; and live transport chunks never reuse durable `AssistantPart` models. When policy enables MLflow tracing, an optional `traceId` may appear on existing `start`/`finish` chunk `messageMetadata`, never as a new event kind.
+## Adaptation into canonical events (P24)
+
+Both wire projections adapt into the canonical union rather than downstream
+code reading wire-shaped keys:
+
+- Backend: `src/fleet_rlm/api/canonical_wire.py` is the only place snake_case
+  aliases, camelCase aliases, wrapper shapes, and synthesized stream ids are
+  resolved; `canonical_from_live_chunk` maps each validated
+  `FleetUIMessageChunk` to canonical events.
+- TUI: `tools/fleet-tui/src/tui/canonical.ts` mirrors the union field-for-field
+  in TypeScript (camelCase interfaces, same 20 kinds) with a
+  `serializeCanonicalEvent` key map matching `canonical_event_to_json`. The
+  source-agnostic reducer in `tools/fleet-tui/src/tui/turn-reducer.ts` consumes
+  only this union; live SSE (`src/tui/live-projection.ts`) and durable reload
+  (`src/tui/durable-projection.ts`) adapt into it on both sides.
+
+## Integration points
+
+- Emission ordering and stream settlement: [turn pipeline](systems--turn-pipeline).
+- SSE framing and the public projection: [TUI SSE pipeline](applications--fleet-tui--sse-pipeline)
+  and [canonical events feature](features--canonical-events).
+- Durable restatement of finished turns reuses the `AssistantPart` vocabulary
+  in [sessions and turns](primitives--sessions-and-turns), adapted into the same union.
+
+## Entry points for modification
+
+- New semantic kind: add a model to `src/fleet_rlm/events/canonical.py`, extend
+  `CanonicalEvent` and `CANONICAL_EVENT_KINDS`, then mirror the interface and
+  serializer map in `tools/fleet-tui/src/tui/canonical.ts` and handle it in the
+  TUI reducer. Cross-language fixtures compare `canonical_event_to_json`
+  output with `serializeCanonicalEvent` output.
+- New delivery detail: extend `RuntimeEventDetail` in
+  `src/fleet_rlm/rlm/events.py`; terminal kinds must join
+  `TERMINAL_DETAIL_TYPES`.
+- Never add compat casing inside the canonical vocabulary; adapters own it.
 
 ## Key source files
 
 | File | Role |
-| --- | --- |
-| `src/fleet_rlm/rlm/events.py` | Closed Runtime Event delivery records and `EventRecorder`. |
-| `src/fleet_rlm/api/sse.py` | Public AI SDK UI v1 SSE projection. |
-| `src/fleet_rlm/api/ui_stream.py` | Typed live transport chunk union. |
-| `src/fleet_rlm/api/routes/turns.py` | SSE generator that streams projected events. |
-| `tools/fleet-tui/src/sse.ts` | TUI frame/chunk validation. |
-
-See also [Turn pipeline](systems--turn-pipeline) for implementation depth.
+|------|------|
+| `src/fleet_rlm/events/canonical.py` | Canonical 20-kind union + JSON codec |
+| `src/fleet_rlm/rlm/events.py` | Delivery envelope, detail union, recorder |
+| `src/fleet_rlm/api/ui_stream.py` | Live SSE chunk union |
+| `src/fleet_rlm/api/canonical_wire.py` | Sole wire-to-canonical adapter |
+| `tools/fleet-tui/src/tui/canonical.ts` | TUI mirror + serializer |

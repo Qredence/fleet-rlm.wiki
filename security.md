@@ -1,55 +1,133 @@
 # Security
-Active contributors: Zachary BENSALEM
 
+Fleet-RLM's security model is a single-operator, bring-your-own-key backend with no
+authentication surface of its own. The design keeps secrets out of every API response,
+binds the service to loopback by default, runs all model-generated code inside a Daytona
+sandbox, and bounds or validates everything that crosses the host boundary. The reporting
+process lives in `SECURITY.md` (email `contact@qredence.ai`, no public issues for
+vulnerabilities).
 
-fleet-rlm is a bring-your-own-key (BYOK) backend. There is no login and no API authentication: one deterministic process-local User and Workspace scope is assumed, and the local API accepts no Authorization header or synthetic identity header. The security model therefore rests on three boundaries: keeping server secrets out of client responses, bounding what public events expose, and keeping the dependency tree patched.
+## Threat model
 
-## Purpose
+The assumed attacker is whoever or whatever can reach an exposed Fleet process or feed
+content into it: a malicious URL fetched by a Tool, a crafted filename in an upload, or
+model-generated code that tries to touch the host. The assumed defender boundary is the
+host process plus the operator's own Daytona account. Multi-tenant isolation is out of
+scope by design: one process, one operator, one workspace namespace. If Fleet is exposed
+beyond loopback, an operator-owned auth layer must sit in front of it; see
+[BYOK](features--byok) for the isolation rationale.
 
-The backend runs provider code on behalf of an operator and streams evidence back to a client, so the trust boundaries are what matter. Server-level secrets (Gemini or OpenCode keys, Daytona keys, MLflow tokens) must never reach an authenticated user. Client-facing prepare and startup errors must be sanitized, not echoed raw. Public RuntimeEvents and tool events must expose only bounded allowlisted metadata. And the dependency graph must stay free of known vulnerabilities through pinned overrides and CI checks.
+## Secrets and error hygiene
 
-## How it works
+- `config/fleet.toml` profiles name environment variables; only variables explicitly
+  referenced by the selected profile are resolved. Unreferenced ambient variables never
+  reach provider clients, and ambient selectors (`FLEET_CONFIG_PROFILE`,
+  `FLEET_RUN_ENVIRONMENT`) are ignored.
+- Public API errors are sanitized: Run preparation, startup, and provider failures
+  return closed public messages and never raw `str(exc)` provider internals, stack
+  traces, or credentials. Typed validation errors (for example
+  `AttachmentValidationError` in `src/fleet_rlm/api/routes/attachments.py`) carry fixed
+  public strings; unknown failures collapse to generic 503s such as "Attachment storage
+  is unavailable".
+- Tool event views are fail-closed allowlists. `ToolEventView` in
+  `src/fleet_rlm/rlm/tool_observer.py` projects only declared bounded metadata
+  (`bound_event_text` caps structural values at 256 chars); tools without a view expose
+  no arguments or results to SSE, traces, or the TUI.
 
-```mermaid
-flowchart TD
-    REQ[client request, no Authorization header] --> BYOK[deterministic process-local User + Workspace scope]
-    BYOK --> TURN[Turn lifecycle]
-    TURN --> FAIL[provider / transport failure]
-    FAIL --> DIAG[normalize_turn_failure closed public message]
-    TURN --> EV[RuntimeEvent / tool event projection]
-    EV --> ALLOW[bounded allowlisted metadata only]
-    TURN --> ART[Artifact Candidate publication]
-    ART --> COMMIT[atomic Turn Commit only]
-    DEPS[uv override-dependencies pins] --> DEPSCAN[pip-audit + bandit in check-security]
-```
+## No-auth local API and bind safety
 
-Failure normalization in `src/fleet_rlm/observability/failure_diagnostics.py` walks the exception cause chain and returns a closed diagnostic: a cause type, a provider status category, and a sanitized message. Provider exceptions never cross the `daytona/` boundary into routes or public events. MLflow trace payloads are sanitized and bounded before export, so engineering traces never carry credentials, provider paths, or prompt dumps.
+The local API accepts no `Authorization` header and no synthetic identity headers.
+`src/fleet_rlm/api/local_scope.py` installs one deterministic process-local scope
+(fixed `user_id`/`workspace_id` via `uuid5`), and the settings API is loopback-only via
+`require_loopback_client`. Because there is no auth, binding matters:
+`src/fleet_rlm/cli/bind_safety.py` rejects any non-loopback bind host unless the
+operator passes `--allow-non-loopback-bind` deliberately. Raising `UnsafeBindError` at
+bind time prevents casually exposing sessions, workspace operations, and BYOK model
+execution on a network interface.
 
-## Key details
+## Filesystem and upload protections
 
-- BYOK local scope: the loopback-only settings API accepts no Authorization or synthetic identity headers and never displays `.env` values. It edits only non-secret TOML policy for the next restart.
-- Credential policy: never leak server-level secrets (Gemini/OpenCode keys, Daytona keys) to authenticated users. Client-facing prepare and startup errors are sanitized; the raw `str(exc)`, stack traces, credentials, and Daytona/provider internals are never exposed.
-- Closed messages: provider and transport failures produce closed public messages. Tool event views expose only bounded allowlisted metadata; a Tool with no declared view exposes no arguments or results.
-- Daytona SDK confinement: all Daytona SDK imports live in `src/fleet_rlm/daytona/`; no other module imports the SDK.
-- Artifact and memory safety: delete operations never recurse or follow symlinks, and support `expected_sha256` preconditions. Artifact Candidates remain private until byte promotion and atomic Turn Commit succeed. Orphan bytes may be GC-eligible but never become public rows or public success claims.
-- MLflow trace safety: span inputs, outputs, and attributes are sanitized before export, with readable content bounded to `trace_content_max_chars` (default 10000). Public `traceId` exposure is limited to optional `messageMetadata` on existing `start`/`finish` SSE chunks, never a new event kind or a credential-bearing payload.
-- Dependency security: `make check-security` runs `uvx pip-audit` with three documented ignores (`GHSA-5239-wwwm-4pmq` Pygments, `CVE-2026-3219` pip 26.0.1, `CVE-2025-69872` DiskCache) plus `uvx bandit -q -r src/fleet_rlm -x tests -lll`.
-- Pinned floors: `[tool.uv] override-dependencies` forces patched releases for aiohttp, idna, mako, gitpython, starlette, litellm (>=1.87.0, closing 7 CVEs), and urllib3. `tests/unit/test_litellm_invariant.py` enforces that litellm remains a transitive dependency only, never imported from `src/`.
-- Vulnerability reporting: `SECURITY.md` documents supported versions (0.4.x) and a responsible-disclosure contact (`contact@qredence.ai`) with acknowledgment and assessment targets. `.github/dependabot.yml` keeps dependencies up to date.
+- Attachment names pass through `sanitize_filename` in `src/fleet_rlm/files/safety.py`:
+  path-shaped input (`/`, `\`, `..`) is rejected before basename extraction, names must
+  match a 255-character allowlist regex, and hidden dotfiles are refused. Uploads are
+  size-capped at 10 MiB (`DEFAULT_MAX_BYTES`), and empty or negative sizes fail.
+- Session Workspace paths pass `normalize_workspace_path` in
+  `src/fleet_rlm/files/workspace_validation.py`: relative POSIX only, no `\`, NUL, or
+  relative components, a reserved `.fleet` segment is refused, and paths are bounded at
+  8 segments, 255 bytes per segment, 1 024 bytes total. Lexical validation happens
+  without filesystem normalization, so no symlink or canonicalization trick can widen a
+  path.
+- Mutating workspace tools (`delete_workspace_path`, `edit_workspace_text`, and the
+  `delete_project_path`/`edit_project_text` pairs) target regular files and empty
+  directories only, never follow symlinks, and fail closed on FIFOs and other
+  non-regular nodes. Optional `expected_sha256` checksum preconditions guard writes,
+  edits, and deletes against clobbering content that changed since the caller read it;
+  compare-and-mutate happens inside one mounted Workspace Agent operation with inode
+  revalidation, closing the cross-sandbox TOCTOU window.
+
+## URL tool SSRF defenses
+
+`src/fleet_rlm/files/url_tool.py` keeps public-text retrieval behind the host. Before
+any bytes move, `_public_address` resolves the host and requires every resolved address
+to be globally routable (`ipaddress.is_global`), rejecting loopback, private, and
+link-local targets. Redirects are capped at 3 and re-canonicalized, fetches are bounded
+by a 10-second timeout, 64 KiB read chunks, an allowlist of text media types, and
+per-response byte caps; the session source cache is bounded at 64 entries and 64 MiB
+total. The `urllib3` client is configured not to inherit ambient proxy settings.
+
+## Memory and skill injection guardrails
+
+Workspace Memory (`memory/MEMORIES.md`) rows get one addressable id; duplicates fail
+closed, and `remember` is idempotent for the same record, so a model cannot corrupt the
+log by replaying appends. Each Turn receives only a bounded 4 KiB memory digest.
+Bundled Skills can supply the model instructions and manifest-declared UTF-8 resources
+through `load_skill` and `read_skill_resource` only; they can never register executable
+tools, so a Skill document is not a code-execution vector. See
+[Skills](systems--skills).
+
+## Sandbox and dependency containment
+
+All `dspy.RLM`-generated code executes inside a Daytona sandbox interpreter, not on the
+host; the host only wraps bounded Tools and observes the interpreter boundary. Daytona
+SDK imports are confined to `src/fleet_rlm/daytona/`, checked by
+`scripts/check_codebase_tree.py`. On the dependency side, `pyproject.toml`
+`override-dependencies` pins `litellm>=1.87.0` (DSPy 3.3.x's transitive metadata pins
+older releases affected by 7 CVEs), floors `aiohttp` and `urllib3` at patched releases,
+and `make check-security` runs `pip-audit` plus `bandit -lll` with three explicitly
+tracked ignores (Pygments GHSA-5239-wwwm-4pmq, the uvx runtime pip CVE-2026-3219, and
+DiskCache CVE-2025-69872). Application code reaches LLMs only through `dspy.LM`, never
+through litellm directly. The daily `check-dspy-pin` workflow (see
+[Deployment](deployment)) guards the pinned DSPy line against yanked releases.
+
+## What the repo does not do
+
+- No user authentication or authorization model anywhere in the API; identity is the
+  single local scope, and remote access is explicitly not provided.
+- Secrets live in environment variables only. There is no secret store, no encrypted
+  config, and the settings API can edit non-secret policy but can never read back or
+  inject a referenced secret value.
+- No real PyPI rollback: the CircleCI rollback plan in `.circleci/rollback.yml` is a
+  stub, since published PyPI versions cannot be revoked.
+- No multi-tenant network defense: everything above assumes loopback plus an
+  operator-provided auth layer if the bind is widened.
 
 ## Key source files
 
-| File | Role |
-| --- | --- |
-| `src/fleet_rlm/observability/failure_diagnostics.py` | Sanitized closed failure diagnostics at transport boundaries. |
-| `src/fleet_rlm/observability/tracing.py` | MLflow span sanitization and trace content bounds. |
-| `src/fleet_rlm/daytona/errors.py` | Provider error classification and message sanitization. |
-| `src/fleet_rlm/artifacts/` | Candidate validation and atomic publication policy. |
-| `src/fleet_rlm/files/` | Workspace write/delete/edit with checksum preconditions. |
-| `Makefile` | `check-security` (pip-audit + bandit) target. |
-| `pyproject.toml` | `[tool.uv] override-dependencies` patched floors. |
-| `tests/unit/test_litellm_invariant.py` | Enforces litellm transitive-only. |
-| `SECURITY.md` | Supported versions and disclosure policy. |
-| `.github/dependabot.yml` | Dependency update automation. |
+| Path | Role |
+|------|------|
+| `src/fleet_rlm/api/local_scope.py` | Deterministic single-user/single-workspace scope |
+| `src/fleet_rlm/api/dependencies.py` | `require_loopback_client` for the settings API |
+| `src/fleet_rlm/cli/bind_safety.py` | Loopback-only bind enforcement with explicit opt-in |
+| `src/fleet_rlm/files/safety.py` | Attachment filename sanitization and 10 MiB size cap |
+| `src/fleet_rlm/files/workspace_validation.py` | Lexical workspace path policy (depth/byte bounds, reserved segments) |
+| `src/fleet_rlm/files/url_tool.py` | SSRF-safe bounded public URL fetching |
+| `src/fleet_rlm/rlm/tool_observer.py` | Fail-closed allowlisted Tool event views |
+| `pyproject.toml` | `override-dependencies` CVE floors (litellm, aiohttp, urllib3) |
+| `SECURITY.md` | Reporting policy and supported versions |
 
-The local authentication scope is described in [BYOK](features--byok), and the sanitized failure diagnostics and trace protection are covered in [Observability](systems--observability).
+## Related pages
+
+- [BYOK](features--byok)
+- [Deployment](deployment)
+- [Skills](systems--skills)
+- [Files and workspace](systems--files-workspace)
