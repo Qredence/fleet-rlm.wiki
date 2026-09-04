@@ -1,5 +1,5 @@
 # Memory candidates
-Active contributors: Zachary BENSALEM
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
@@ -15,14 +15,14 @@ promotion outbox.
 ### Policy gate and proposals
 
 Autonomous learning defaults to off: `rlm.autonomous_memory_categories` in `config/fleet.toml`
-defaults to `[]` (validated in `src/fleet_rlm/config.py`, editable via the loopback settings API).
+defaults to `[]` (validated in `src/fleet_rlm/config/loader.py`, editable via the loopback settings API).
 Only when the selected profile lists one or more canonical categories does Turn preparation build
 a `MemoryCandidateCollector` and bind `propose_memory` (via `MemoryCandidateToolHost` in
-`src/fleet_rlm/files/memory_candidate_tools.py`) onto the Root RLM. When the list is empty, the
+`src/fleet_rlm/workspace/memory.py`) onto the Root RLM. When the list is empty, the
 tool and its event view are absent entirely. Recursive child RLMs never see it; it is Root-only.
 
 A proposal writes nothing durable. `MemoryCandidateCollector.propose()` in
-`src/fleet_rlm/files/memory_candidates.py` validates the category against the allowlist,
+`src/fleet_rlm/workspace/memory.py` validates the category against the allowlist,
 normalizes the learning, enforces bounds (16 candidates per Run, 16 KiB aggregate, per-learning
 cap of the 4 KiB record budget minus a 192-byte envelope), and appends an immutable
 `MemoryCandidate` to Run state only. No Volume write, no database write, no memory mutation.
@@ -38,7 +38,7 @@ accepted candidate: the canonical v3 record text (`source:agent_candidate`) is m
 deterministic memory id, so that every later replay appends byte-identical text. Those intent rows
 are inserted inside the commit transaction itself (`MemoryPromotionIntentRow` in the SQL store),
 which is what makes the effect crash-recoverable instead of a hope. Right after commit,
-`OwnedPostCommitMemoryPromotion` (wired in `src/fleet_rlm/daytona/run_environment.py`) runs the
+`OwnedPostCommitMemoryPromotion` (wired in `src/fleet_rlm/runtime/daytona/run_environment.py`) runs the
 fast path: `promote_memory_candidates()` rechecks everything before touching the store:
 category still allowed by current policy, exact (category, learning) dedupe against one bounded
 snapshot of active memory (up to 64 pages of 256), and supersession targets still active. The
@@ -51,7 +51,7 @@ The pre-P23 design stopped at that best-effort post-commit task: if the process 
 committing the Turn and finishing promotion, the candidates were gone. P23 adds two pieces.
 
 `SqlAlchemyMemoryPromotionOutbox` in
-`src/fleet_rlm/persistence/repositories/memory_promotion_intents.py` owns the durable rows with a
+`src/fleet_rlm/persistence/repositories/outbox.py` owns the durable rows with a
 closed lifecycle: `pending -> completing -> completed` (or `failed` as a dead letter). Claims use
 a compare-and-swap update (status + claim owner + heartbeat must match) so two reconcilers can
 never deliver the same intent twice; a claim older than 60 seconds (`stale_claim_after_seconds`)
@@ -60,8 +60,8 @@ goes stale and `reclaim_stale()` requeues it. Retries back off exponentially fro
 `failed` row with the closed reason recorded. Nothing is ever deleted; `summary()` gives bounded
 status counts for diagnostics.
 
-`MemoryOutboxReconciler` in `src/fleet_rlm/daytona/memory_outbox_reconcile.py` is the delivery
-worker. Composition (`src/fleet_rlm/composition/daytona.py`) starts it as a deferred background
+`MemoryOutboxReconciler` in `src/fleet_rlm/workspace/memory.py` is the delivery
+worker. Composition (`src/fleet_rlm/composition/live.py`) starts it as a deferred background
 task (`run_deferred_memory_outbox_reconcile`, 60-second sweeps, never blocking startup readiness)
 plus a startup stale-claim reclaim. Each sweep:
 
@@ -99,17 +99,17 @@ graph TD
 - The durable memory content stays Volume-owned; SQLite tracks recovery state, not memory records.
 - Replay of a finished Turn does not re-run proposal or promotion.
 - Category validation reuses the memory model layer (`normalize_workspace_memory_category` in
-  `src/fleet_rlm/files/memory_models.py`), so candidate categories are exactly memory categories.
+  `src/fleet_rlm/workspace/models.py`), so candidate categories are exactly memory categories.
 
 ## Key source files
 
 | File | Role |
 |---|---|
-| `src/fleet_rlm/files/memory_candidates.py` | Collector, promotion rechecks, intent pinning, outcome vocabulary |
-| `src/fleet_rlm/files/memory_candidate_tools.py` | `propose_memory` tool host and event views |
-| `src/fleet_rlm/persistence/repositories/memory_promotion_intents.py` | Outbox rows: CAS claim, complete, requeue, dead-letter, summary |
-| `src/fleet_rlm/daytona/memory_outbox_reconcile.py` | Bounded reconciler replaying intents through ephemeral Sandboxes |
-| `src/fleet_rlm/daytona/run_environment.py` | Fast-path wiring (`OwnedPostCommitMemoryPromotion`, intent builder) |
+| `src/fleet_rlm/workspace/memory.py` | Collector, promotion rechecks, intent pinning, outcome vocabulary |
+| `src/fleet_rlm/workspace/memory.py` | `propose_memory` tool host and event views |
+| `src/fleet_rlm/persistence/repositories/outbox.py` | Outbox rows: CAS claim, complete, requeue, dead-letter, summary |
+| `src/fleet_rlm/workspace/memory.py` | Bounded reconciler replaying intents through ephemeral Sandboxes |
+| `src/fleet_rlm/runtime/daytona/run_environment.py` | Fast-path wiring (`OwnedPostCommitMemoryPromotion`, intent builder) |
 
 See [Workspace memory](features--workspace-memory) for the durable store these candidates promote into,
 [Workspace memory system page](systems--workspace-memory) for store internals, and

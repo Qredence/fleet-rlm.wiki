@@ -52,7 +52,7 @@ is safe to paste into an issue.
 ## Sanitized error surfaces
 
 Client-facing surfaces never expose raw errors. `normalize_turn_failure()` in
-`src/fleet_rlm/observability/failure_diagnostics.py` converts preparation failures into a
+`src/fleet_rlm/observability/diagnostics.py` converts preparation failures into a
 `FailureDiagnostic` with a classified `cause_type` (for example `auth`, `quota`,
 `adapter_parse_error`) and a sanitized message; exception text, stack traces, provider paths, and
 credentials are stripped. SSE error chunks and API error bodies carry only this closed vocabulary.
@@ -65,7 +65,7 @@ machinery when adding a new, safe category.
 ## MLflow tracing for DSPy
 
 When the selected TOML profile enables tracing, every live Turn opens a `fleet_turn` root span
-(`src/fleet_rlm/observability/turn_tracing.py`), with DSPy autolog spans beneath it. Tracing is
+(`src/fleet_rlm/observability/tracing.py`), with DSPy autolog spans beneath it. Tracing is
 fail-soft: it never changes Turn outcomes, and `trace_failure_category()` writes bounded failure
 categories like `unauthorized`, `cleanup_failed`, `timeout`, `cancelled` into span metadata.
 
@@ -89,14 +89,14 @@ for local DSPy traces; profiles can alternatively target a Databricks tracking b
 - **Interpreter stall / no progress.** The interpreter returns bounded corrective feedback for
   recoverable mistakes; a repeated identical action with no progress yields one bounded repair, and
   a second consecutive identical repeat raises `RunNoProgressError` and terminates the Turn
-  (contract in `src/fleet_rlm/AGENTS.md`).
+  (contract in `AGENTS.md`).
 - **Claim revocations and cleanup.** Claim/ownership transitions for interrupted Runs are owned by
   `src/fleet_rlm/chat/run_claim.py`, `run_ownership.py`, and `run_cleanup.py`; when changing
   lifecycle behavior, include the claim-heartbeat, claim-parity, and orphan-cleanup suites listed in
   `docs/how-to-guides/testing-strategy.md`.
 - **Memory store unavailable.** Workspace Memory (`memory/MEMORIES.md`) append/read failures are
   bounded per Turn; the 4 KiB digest in `session_context` must never exceed its cap, so check the
-  memory tools under `src/fleet_rlm/files/memory_tools.py` when memory output looks truncated.
+  memory tools under `src/fleet_rlm/workspace/memory.py` when memory output looks truncated.
 
 ## Reproducing failure modes in tests
 

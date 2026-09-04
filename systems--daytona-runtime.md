@@ -1,111 +1,130 @@
 # Daytona runtime
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
-`src/fleet_rlm/daytona/` is the only package in the backend allowed to import the Daytona SDK. Everything Fleet does with Daytona — creating Sandboxes, mounting the Workspace Volume, running generated code, mediating host tools, mutating workspace files, storing Workspace Memory, probing provider health — crosses this boundary. Other packages speak to abstract ports (`SandboxPlatform`, `VolumeClient`, interpreter contracts); only this package translates those ports into SDK calls.
+`src/fleet_rlm/daytona/` is the only backend package that imports the Daytona
+SDK. It owns provider clients, Snapshot and Volume contracts, Sandbox
+provisioning, interpreter execution, the HTTP tool broker, child runtimes,
+leases, and provider-safe error mapping. The live Run-environment composition
+is in `src/fleet_rlm/runtime/daytona/`.
 
-The package also owns the architectural rule that keeps the async SDK usable from DSPy's synchronous interpreter port: the composition owns exactly one process-scoped `AsyncDaytona` client on the uvicorn loop, and only the DSPy worker thread sees an explicit, injectable sync view of async sandbox objects.
+The Daytona SDK is asynchronous and loop-affine. The DSPy interpreter is
+synchronous. `src/fleet_rlm/daytona/broker.py` provides the explicit bridge
+between those ownership models.
 
 ## Directory layout
 
-```
+```text
 src/fleet_rlm/daytona/
-├── __init__.py                  # side-effect free; import adapters from owning modules
-├── admission.py                 # bounded concurrent lease capacity (permits)
-├── broker_source.py             # pure Python-source generation for the in-sandbox broker
-├── diagnostics.py               # `fleet doctor daytona` probe
-├── dspy_sync_bridge.py          # sync view over async sandbox objects
-├── errors.py                    # sanitized provider error mapping
-├── http_broker.py               # broker transport: poll/fulfill host tools
-├── interpreter.py               # DaytonaCodeInterpreter for dspy.RLM
-├── interpreter_output.py        # public stdout/output stream projection
-├── lifecycle.py                 # confirmed deletion lifecycle (absence probing)
-├── memory_outbox_reconcile.py   # P23 crash-recoverable Memory promotion delivery
-├── optimization_evaluator.py    # GEPA lanes' sandbox-evaluator adapter
-├── platform.py                  # LiveDaytonaPlatform / LiveDaytonaVolumeClient
-├── provisioning.py              # Sandbox/Volume spec, mount verification, image contract
-├── recursive_child_runtime.py   # child-RLM sandbox runtime factory
-├── run_environment.py           # Daytona Run-environment inventory + Run preparer wiring
-├── sandbox_lease.py             # typed lease seam for confirmed teardown (P20)
-├── session_manager.py           # DaytonaSessionManager: Session sandbox ownership
-├── snapshot-requirements.txt    # baked-in generated-code packages
-├── workspace_agent.py           # host adapter + P22 versioned install/handshake
-├── workspace_agent_runtime.py   # stdlib-only remote agent program source
-├── workspace_fs.py              # Session Workspace filesystem port implementation
-├── workspace_gateway.py         # ephemeral mounted I/O Sandbox gateway
-└── workspace_memory.py          # memory/MEMORIES.md store over the agent
+├── _cleanup.py                 # shared cleanup helper
+├── _lease.py                   # RootSessionLease state and close support
+├── admission.py                # bounded provider admission
+├── broker.py                   # HTTP broker, SUBMIT, sync bridge
+├── diagnostics.py              # fleet doctor daytona
+├── errors.py                   # sanitized Daytona failures
+├── interpreter.py              # CodeInterpreter and execution backends
+├── interpreter_output.py       # bounded stdout projection
+├── lifecycle.py                # deletion phases and absence confirmation
+├── platform.py                 # SDK-backed platform and Volume client
+├── provisioning.py             # Sandbox/Volume specs and layout
+├── recursive_child_runtime.py  # child Sandbox leases
+├── runtime.py                  # DaytonaRuntime and child environments
+├── sandbox_lease.py            # confirmed Sandbox close
+├── session_manager.py          # Session Sandbox acquisition and reuse
+├── snapshot-requirements.txt   # exact packages baked into the Snapshot
+└── workspace_agent/            # installed remote Workspace Agent
+
+src/fleet_rlm/runtime/daytona/
+├── run_environment.py          # live RunEnvironment and capability composition
+└── workspace_gateway.py        # ephemeral I/O Sandbox gateways
 ```
 
 ## Key abstractions
 
 | Type / function | File | Description |
-|---|---|---|
-| `DaytonaSessionManager` | `src/fleet_rlm/daytona/session_manager.py` | Owns per-Session Sandbox reuse, replacement, idle-stop, and release |
-| `SandboxLease` / `SandboxLeaseReceipt` | `src/fleet_rlm/daytona/sandbox_lease.py` | One handle's confirmed, idempotent close with typed outcomes |
-| `DaytonaAdmission` | `src/fleet_rlm/daytona/admission.py` | Process-local bound (max 8) on active Interpreter Leases |
-| `confirm_absence` | `src/fleet_rlm/daytona/lifecycle.py` | Polls the provider until a Sandbox is confirmed absent |
-| `SyncBridgeDispatcher` | `src/fleet_rlm/daytona/dspy_sync_bridge.py` | Composition-owned routing of worker-thread SDK coroutines |
-| `DaytonaCodeInterpreter` | `src/fleet_rlm/daytona/interpreter.py` | Caller-owned interpreter; bounded output, corrective feedback |
-| `DaytonaHttpToolBroker` | `src/fleet_rlm/daytona/http_broker.py` | HTTP-in-sandbox host-tool / SUBMIT mediation |
-| `DaytonaWorkspaceGateway` | `src/fleet_rlm/daytona/workspace_gateway.py` | One ephemeral mounted I/O Sandbox per operation group |
-| `AsyncDaytonaSessionWorkspaceFS` | `src/fleet_rlm/daytona/workspace_fs.py` | Session Workspace file port over the mounted agent |
-| `DaytonaWorkspaceMemoryStore` | `src/fleet_rlm/daytona/workspace_memory.py` | `memory/MEMORIES.md` record store |
-| `run_workspace_agent` | `src/fleet_rlm/daytona/workspace_agent.py` | Host adapter to the installed remote agent |
-| `LiveDaytonaPlatform` | `src/fleet_rlm/daytona/platform.py` | `SandboxPlatform` over the async SDK client |
-| `SandboxProvisioner` | `src/fleet_rlm/daytona/provisioning.py` | Create/verify Sandboxes against the expected mount |
+| --- | --- | --- |
+| `LiveDaytonaPlatform` | `src/fleet_rlm/daytona/platform.py` | Async SDK adapter for Sandbox and Volume operations. |
+| `DaytonaSandboxSpec` / `VolumeConfig` | `src/fleet_rlm/daytona/provisioning.py` | Immutable resource, Snapshot, Volume, and mount contracts. |
+| `SandboxProvisioner` | `src/fleet_rlm/daytona/provisioning.py` | Creates and verifies expected Sandbox state. |
+| `DaytonaSessionManager` | `src/fleet_rlm/daytona/session_manager.py` | Acquires, reuses, replaces, and releases Session Sandboxes. |
+| `InterpreterLease` | `src/fleet_rlm/daytona/session_manager.py` | Per-Run provider binding and release handle. |
+| `DaytonaRuntime` | `src/fleet_rlm/daytona/runtime.py` | Root Session runtime and child environment composition. |
+| `DaytonaCodeInterpreter` | `src/fleet_rlm/daytona/interpreter.py` | DSPy `CodeInterpreter` adapter. |
+| `DaytonaHttpToolBroker` | `src/fleet_rlm/daytona/broker.py` | Host-tool and `SUBMIT` transport through a Sandbox preview. |
+| `SyncBridgeDispatcher` | `src/fleet_rlm/daytona/broker.py` | Worker-thread to composition-loop bridge. |
+| `SandboxLease` | `src/fleet_rlm/daytona/sandbox_lease.py` | Confirmed teardown and typed close receipt. |
+| `run_daytona_doctor()` | `src/fleet_rlm/daytona/diagnostics.py` | Disposable provider proof without Fleet domain rows. |
 
 ## How it works
 
-One Turn touches the package top to bottom: the composition builds the platform and manager once; a Run acquisition claims a lease; the interpreter executes generated code through the broker; workspace tools route through the gateway and the installed agent; release schedules an idle stop rather than deleting the Sandbox.
-
 ```mermaid
 graph TD
-    APP["create_app / composition"] -->|one AsyncDaytona client| PLAT["platform.py LiveDaytonaPlatform"]
-    APP --> MGR["session_manager.py DaytonaSessionManager"]
-    MGR --> ADM["admission.py permit"]
-    MGR --> PROV["provisioning.py SandboxProvisioner"]
-    MGR --> LEASE["sandbox_lease.py SandboxLease"]
-    RUN["rlm/runner.py dspy.RLM"] --> INTP["interpreter.py DaytonaCodeInterpreter"]
-    INTP -->|worker thread| BRIDGE["dspy_sync_bridge.py sync view"]
-    INTP --> BROKER["http_broker.py + broker_source.py"]
-    BROKER -->|preview URL poll/fulfill| SBX["Daytona Sandbox"]
-    FILES["files/* workspace + memory tools"] --> AGENT["workspace_agent.py installed agent"]
-    AGENT --> SBX
-    GW["workspace_gateway.py ephemeral I/O Sandbox"] --> AGENT
-    MGR -->|release| IDLE["300 s idle stop policy"]
-    LEASE --> LIFE["lifecycle.py confirm_absence"]
-    LIFE --> SBX
+    App["composition/live.py"] --> Client["platform.py"]
+    App --> Manager["DaytonaSessionManager"]
+    Manager --> Provision["SandboxProvisioner"]
+    Manager --> Lease["InterpreterLease"]
+    Run["runtime/daytona/run_environment.py"] --> Manager
+    Lease --> Interpreter["DaytonaCodeInterpreter"]
+    Interpreter --> Broker["DaytonaHttpToolBroker"]
+    Interpreter --> Bridge["SyncBridgeDispatcher"]
+    Broker --> Sandbox["Daytona Sandbox"]
+    Bridge --> Sandbox
+    Workspace["workspace/storage.py"] --> Gateway["runtime/daytona/workspace_gateway.py"]
+    Gateway --> Sandbox
+    Child["rlm/recursion.py"] --> ChildRuntime["recursive_child_runtime.py"]
+    ChildRuntime --> Sandbox
 ```
 
-The sync/async bridge rule: Daytona SDK objects are loop-affine to the composition loop. `src/fleet_rlm/daytona/dspy_sync_bridge.py` posts SDK coroutines from the DSPy worker thread to the registered composition loop via `asyncio.run_coroutine_threadsafe` and blocks until they settle; a registered loop calling the bridge directly fails fast (`InterpreterThreadError`) so the circular wait cannot form. Per-composition `SyncBridgeDispatcher` instances keep overlapping app/test inventories from clobbering each other (P20).
+`composition/live.py` creates one provider client and the session manager.
+`run_environment.py` acquires a verified Session Sandbox, constructs the
+caller-owned interpreter and host capabilities, and returns the preparation
+ports consumed by the Turn pipeline.
 
-The one process-scoped `AsyncDaytona` is built in `src/fleet_rlm/daytona/platform.py` `build_daytona_client()` from TOML-profile settings, with explicit `api_url` so ambient SDK endpoint discovery cannot bypass policy.
+Session Sandboxes mount the policy-selected Volume subpath for one Workspace.
+The retained Session runtime can be reused across Turns, while child and
+volume-I/O Sandboxes use separate leases. Snapshot identity and mount shape
+are verified before reuse.
+
+Generated Python executes through `DaytonaCodeInterpreter`. On live Sandboxes,
+the broker uploads and starts a stdlib-only HTTP server, polls pending host
+tool calls, streams bounded stdout, and extracts the typed `SUBMIT` frame.
+The sync bridge posts async SDK work to the composition loop and rejects
+same-loop synchronous waits.
+
+`SandboxLease` makes provider teardown observable and confirmed: interpreter
+close, purge, provider stop/delete, absence confirmation, then admission
+release. Late acquisitions and child workers remain owned until settlement.
 
 ## Integration points
 
-- Turn execution: `src/fleet_rlm/rlm/runner.py` receives the prepared interpreter from `src/fleet_rlm/daytona/run_environment.py`; see [Turn pipeline](systems--turn-pipeline) and [Interpreter contract](systems--rlm-runtime--interpreter-contract).
-- Host tools: workspace and memory tools from `src/fleet_rlm/files/` execute against the mounted agent; see [Workspace file tools](systems--files-workspace) and [Workspace memory](systems--workspace-memory).
-- Child RLMs: `src/fleet_rlm/daytona/recursive_child_runtime.py` builds per-child runtimes with fresh Sandbox leases; see [Recursive calls](systems--rlm-runtime--recursive-calls).
-- Diagnostics: `fleet doctor daytona` drives `src/fleet_rlm/daytona/diagnostics.py`; see [Live Daytona proofs](features--live-verification).
+- [Turn preparation](systems--turn-pipeline--preparation) consumes the live
+  `RunEnvironment`.
+- [Interpreter and broker](systems--daytona-runtime--interpreter-and-broker) documents generated
+  code and host-tool mediation.
+- [Provisioning and snapshots](systems--daytona-runtime--provisioning-and-snapshots) documents the
+  immutable image and mount contract.
+- [Volumes and workspace](systems--daytona-runtime--volumes-and-workspace) covers durable file state.
+- [RLM recursion](systems--rlm-runtime--recursive-calls) supplies child requests.
 
 ## Entry points for modification
 
-- New provider operation: extend the `SandboxPlatform` protocol in `src/fleet_rlm/daytona/provisioning.py` and implement it in `src/fleet_rlm/daytona/platform.py`; never import the SDK elsewhere.
-- Lifecycle semantics (purge order, provider action, confirmation budgets): `src/fleet_rlm/daytona/sandbox_lease.py` `SandboxLeasePolicy`.
-- Interpreter behavior (output caps, no-progress repairs): `src/fleet_rlm/daytona/interpreter.py` and its constants.
-- Remote operation set: `src/fleet_rlm/daytona/workspace_agent.py` protocol constants plus `src/fleet_rlm/daytona/workspace_agent_runtime.py`; bump `WORKSPACE_AGENT_PROTOCOL_VERSION` together.
+- Keep SDK imports in this package.
+- Change provider creation in `platform.py`, contracts in `provisioning.py`,
+  and lifecycle confirmation in `sandbox_lease.py`/`lifecycle.py`.
+- Change sync execution or broker protocol in `broker.py` and
+  `interpreter.py` together.
+- Change live preparation wiring in
+  `src/fleet_rlm/runtime/daytona/run_environment.py`.
 
 ## Key source files
 
 | File | Role |
-|---|---|
-| `src/fleet_rlm/daytona/session_manager.py` | Session sandbox lifecycle authority |
-| `src/fleet_rlm/daytona/sandbox_lease.py` | Confirmed teardown seam |
-| `src/fleet_rlm/daytona/dspy_sync_bridge.py` | Sync/async transport bridge |
-| `src/fleet_rlm/daytona/interpreter.py` | DSPy-facing code interpreter |
-| `src/fleet_rlm/daytona/http_broker.py` | Host-tool broker transport |
-| `src/fleet_rlm/daytona/workspace_gateway.py` | Ephemeral I/O Sandbox gateway |
-| `src/fleet_rlm/daytona/workspace_agent.py` | Workspace Agent host adapter (P22) |
-| `src/fleet_rlm/daytona/run_environment.py` | Run-environment inventory and preparation wiring |
+| --- | --- |
+| `src/fleet_rlm/daytona/platform.py` | Daytona SDK client adapters |
+| `src/fleet_rlm/daytona/session_manager.py` | Session Sandbox ownership |
+| `src/fleet_rlm/daytona/provisioning.py` | Snapshot, Volume, mount, and layout rules |
+| `src/fleet_rlm/daytona/broker.py` | Host broker, `SUBMIT`, and sync bridge |
+| `src/fleet_rlm/daytona/sandbox_lease.py` | Confirmed close semantics |
+| `src/fleet_rlm/runtime/daytona/run_environment.py` | Turn environment composition |

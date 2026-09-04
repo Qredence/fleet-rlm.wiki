@@ -1,6 +1,6 @@
 # Fleet CLI
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM, Test User
 
 ## Purpose
 

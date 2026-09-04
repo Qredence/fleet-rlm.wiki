@@ -1,4 +1,5 @@
 # Features
+Active contributors: Zachary BENSALEM, Zochory
 
 Feature pages describe user-facing, cross-cutting capabilities of Fleet RLM.
 Each page traces one capability across the API, runtime, persistence, and TUI

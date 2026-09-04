@@ -1,6 +1,6 @@
 # Backend service
-
 Active contributors: Zachary BENSALEM, Zochory
+
 
 ## Purpose
 
@@ -8,33 +8,21 @@ The backend service is the only Fleet RLM HTTP application. `src/fleet_rlm/app.p
 
 ## Directory layout
 
-```
+```text
 src/fleet_rlm/
-├── app.py                    # FastAPI factory, lifespan, router + catalog wiring
-├── main.py                   # ASGI entrypoint: app = create_app()
-├── config.py                 # strict TOML-profile Settings, load_runtime_settings()
-├── config_policy.py          # loopback-only non-secret policy editing
-├── posthog_client.py         # policy-controlled product analytics init/shutdown
-├── api/
-│   ├── errors.py             # sanitized public error handlers
-│   ├── openapi.py            # generated-contract OpenAPI installation
-│   ├── dependencies.py       # route aliases into the runtime inventory
-│   └── routes/
-│       ├── turns.py          # POST /api/sessions/{id}/turns (Idempotency-Key, SSE)
-│       ├── sessions.py       # session catalog + history
-│       ├── attachments.py    # uploads and attachment metadata
-│       ├── artifacts.py      # published artifact reads
-│       ├── runs.py           # run state and cancellation
-│       ├── settings.py       # loopback-only policy view/edits
-│       ├── skills.py         # bundled skill catalog exposure
-│       ├── workspace_files.py# session workspace file operations
-│       └── volume.py         # bounded /api/volume/tree view
-└── composition/
-    ├── __init__.py           # Daytona composition entry points
-    ├── common.py             # shared wiring helpers (recovery fence)
-    ├── daytona.py            # install/dispose Daytona runtime inventory
-    ├── inventory.py          # RuntimeInventory publication + validation
-    └── testing.py            # private credential-free composition
+├── app.py              # FastAPI factory and lifespan dispatch
+├── main.py             # ASGI entrypoint
+├── api/                # routes, dependencies, errors, SSE, and OpenAPI
+├── chat/               # TurnRuntime, lifecycle, preparation, and claim policy
+├── composition/        # live/testing inventories and readiness validation
+├── config/             # TOML loader, typed settings, policy editor
+├── daytona/            # exclusive Daytona SDK boundary
+├── observability/      # MLflow, tracing, PostHog, diagnostics
+├── persistence/        # SQLAlchemy models, database, repositories
+├── rlm/                # native RLM program and execution
+├── sessions/           # Session and committed Turn domain models
+├── skills/             # bundled Skill catalog and resolution
+└── workspace/          # file, project, URL, and Memory domain ports
 ```
 
 ## Key abstractions
@@ -43,11 +31,11 @@ src/fleet_rlm/
 | --- | --- | --- |
 | `create_app()` | `src/fleet_rlm/app.py` | Builds the FastAPI shell, routers, catalog, and lifespan closure |
 | `_local_db_lifespan()` | `src/fleet_rlm/app.py` | DB-backed local/test lifespan used with an injected installer |
-| `_reject_retired_environment_variables()` | `src/fleet_rlm/app.py` | Fails startup on removed `FLEET_*` env vars, including `.env` files |
+| `_reject_retired_environment_variables()` | `src/fleet_rlm/app.py` | Fails startup on removed environment variables, including `.env` files |
 | `app` | `src/fleet_rlm/main.py` | Module-level ASGI application imported by uvicorn |
 | `RuntimeInventory` | `src/fleet_rlm/composition/inventory.py` | One complete dynamic service graph per lifespan |
 | `install_runtime_inventory()` | `src/fleet_rlm/composition/inventory.py` | Validates completeness, publishes, then marks composition ready |
-| `install_daytona_composition()` | `src/fleet_rlm/composition/daytona.py` | Builds the production Daytona service graph |
+| `install_daytona_composition()` | `src/fleet_rlm/composition/live.py` | Builds the production Daytona service graph |
 | `build_bundled_skill_catalog()` | `src/fleet_rlm/skills/catalog.py` | Immutable in-memory skill catalog stored on `app.state` |
 
 ## How it works
@@ -65,7 +53,7 @@ graph TD
     factory --> lifespan["FastAPI lifespan"]
     lifespan --> mlflow["MLflowRuntime + PostHog"]
     lifespan --> compose["composition/ install"]
-    compose --> inventory["RuntimeInventory (TurnCoordinator, RunLifecycle, stores, gateways)"]
+    compose --> inventory["RuntimeInventory (TurnRuntime, RunLifecycle, stores, gateways)"]
     routers --> deps["api/dependencies.py aliases"] --> inventory
 ```
 
@@ -80,7 +68,7 @@ graph TD
 
 - Add or change an HTTP surface in `src/fleet_rlm/api/routes/`, register the router in `create_app()`, then run `make api-check`.
 - Change composition wiring in `src/fleet_rlm/composition/`; inventory completeness is enforced by `RuntimeInventory.validate_complete()`.
-- Change policy or settings resolution in `src/fleet_rlm/config.py`; do not add ambient environment aliases or expose secret values.
+- Change policy or settings resolution in `src/fleet_rlm/config/loader.py`; do not add ambient environment aliases or expose secret values.
 
 ## Key source files
 
@@ -88,9 +76,9 @@ graph TD
 | --- | --- |
 | `src/fleet_rlm/app.py` | Application factory, lifespan, router and catalog wiring |
 | `src/fleet_rlm/main.py` | ASGI entrypoint |
-| `src/fleet_rlm/config.py` | TOML-profile Settings resolution |
+| `src/fleet_rlm/config/loader.py` | TOML-profile Settings resolution |
 | `src/fleet_rlm/api/dependencies.py` | Route-facing inventory aliases |
 | `src/fleet_rlm/api/errors.py` | Sanitized error handlers |
 | `src/fleet_rlm/composition/inventory.py` | Runtime inventory publish/clear/validate |
-| `src/fleet_rlm/composition/daytona.py` | Production Daytona composition |
+| `src/fleet_rlm/composition/live.py` | Production Daytona composition |
 | `src/fleet_rlm/skills/catalog.py` | Bundled Skill catalog construction |

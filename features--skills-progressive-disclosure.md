@@ -1,5 +1,5 @@
 # Skill progressive disclosure
-Active contributors: Zachary BENSALEM
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
@@ -80,7 +80,7 @@ graph TD
 | `src/fleet_rlm/skills/resolver.py` | Exact version-pinned selection, one-signature rule |
 | `src/fleet_rlm/skills/tools.py` | `SkillToolHost`: load, resource reads, workspace install, events |
 | `src/fleet_rlm/skills/signatures.py` | `DataAnalysisSignature` and signature validation |
-| `src/fleet_rlm/skills/bundled/*/SKILL.md` | The five bundled skill manifests and resources |
+| `src/fleet_rlm/skills/bundled/` | The five bundled skill manifests and resources |
 
 See [Skills](systems--skills) for the systems-level catalog design and
 [Skills and profiles](primitives--skills-and-profiles) for the shared domain types.

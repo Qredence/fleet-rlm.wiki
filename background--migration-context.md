@@ -12,23 +12,27 @@ The project began as `rlm-dspy-modal` on 2026-02-06 and renamed itself within 24
 
 ## MIPROv2 lived six days (2026-06-11 to 2026-06-17)
 
-MIPROv2 arrived in `v0.5.50` and was removed in `v0.6.0`, which made GEPA (`src/fleet_rlm/optimization/`, `scripts/optimize/`) the sole public optimizer. Residue: benchmark or eval docs claiming MIPROv2 results describe a deleted code path; do not "restore" it. GEPA's dataset and judge alignment flow through the Unity Catalog evaluation dataset in `scripts/benchmarks/rlm_eval_dataset.py`.
+MIPROv2 arrived in `v0.5.50` and was removed in `v0.6.0`, which made GEPA
+(`src/fleet_rlm/optimization/`) the sole public optimizer. Residue: benchmark
+or eval docs claiming MIPROv2 results describe a deleted code path; do not
+"restore" it. GEPA's dataset and judge alignment flow through the Unity
+Catalog evaluation dataset in `scripts/benchmarks/rlm_eval_dataset.py`.
 
 ## The RLM-native cutover (2026-07-13)
 
 `71e792710` restored the clean-backend exit-bar invariances and `a36b25605` swapped the parallel backend in on 2026-07-13; the same day deleted the React frontend (`754effdb6`, replaced by `tools/fleet-tui`), the legacy top-level chat, `/api/v1`, and WebSocket execution. Ten days later (`ffacff706`, 2026-07-22) the last compatibility shims were pruned. What this means today:
 
-- There is no legacy backend to keep compatible with. The reintroduction of `/api/v1`, WebSocket execution, or a dual-serve path is an affirmed anti-goal in `src/fleet_rlm/AGENTS.md`.
+- There is no legacy backend to keep compatible with. The reintroduction of `/api/v1`, WebSocket execution, or a dual-serve path is an affirmed anti-goal in `AGENTS.md`.
 - `src/fleet_rlm/app.py` in its current form dates to 2026-07-11 (`f61fd0454`), not to the original package; treat pre-cutover docs about server layout as folklore unless re-verified.
 - The TUI that replaced the web frontend is pi-tui only; a future graphical client is separate work that must consume the FastAPI HTTP/SSE contract, not resurrect the old surfaces.
 
 ## The DSPy 3.3.0 migration (June to August 2026)
 
-`v0.5.50` (2026-06-11) dropped Fleet's local DSPy monkeypatch modules in favor of pinned upstream `3.3.0b1`; `v0.7.0` (2026-08-15) finalized against the released `3.3.0` and adopted `max_iters` verbatim end-to-end with no adapter layer (`55c480c86`). Residue: every model must resolve a provider under the pinned DSPy line; rlms accept `max_iters`, not a Fleet budget ledger; CI pins the supported DSPy version (`.github/workflows/check-dspy-pin*`). Do not reintroduce patch modules or compatibility adapters.
+`v0.5.50` (2026-06-11) dropped Fleet's local DSPy monkeypatch modules in favor of pinned upstream `3.3.0b1`; `v0.7.0` (2026-08-15) finalized against the released `3.3.0` and adopted `max_iters` verbatim end-to-end with no adapter layer (`55c480c86`). Residue: every model must resolve a provider under the pinned DSPy line; rlms accept `max_iters`, not a Fleet budget ledger; CI pins the supported DSPy version (`.circleci/config.yml`). Do not reintroduce patch modules or compatibility adapters.
 
 ## Legacy memory root migration
 
-Workspace Memory used to live at the Volume root as `MEMORIES.md`; the canonical location is now `memory/MEMORIES.md` under the already workspace-scoped Volume mount. The migration happens on first open and never loses content: a pre-existing root file moves into `memory/` and remains readable under the v1/v2 tolerance rules. Reach for `src/fleet_rlm/daytona/workspace_memory.py`, not filename heuristics, when working near this surface.
+Workspace Memory used to live at the Volume root as `MEMORIES.md`; the canonical location is now `memory/MEMORIES.md` under the already workspace-scoped Volume mount. The migration happens on first open and never loses content: a pre-existing root file moves into `memory/` and remains readable under the v1/v2 tolerance rules. Reach for `src/fleet_rlm/workspace/memory.py`, not filename heuristics, when working near this surface.
 
 ## AssistantPart v1 replay
 

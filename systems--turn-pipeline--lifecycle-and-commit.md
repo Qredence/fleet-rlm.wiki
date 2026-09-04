@@ -1,6 +1,6 @@
 # Lifecycle and commit
-
 Active contributors: Zachary BENSALEM, Zochory
+
 
 ## Purpose
 
@@ -59,7 +59,7 @@ The commit is shielded by `_settle_owned`, which keeps awaiting the store operat
 Details worth knowing:
 
 - **Result snapshot** is a read cache, never part of committed state; its write starts before the commit to overlap the volume round trip and is reconciled after. Post-commit snapshot failure never rolls back the Turn.
-- **Memory promotion intents** (P23) ride the same durable transaction as the Turn commit, making promotion crash-recoverable through the outbox reconciler in `src/fleet_rlm/daytona/memory_outbox_reconcile.py`. Intent-build failure degrades softly: the Turn commits without intents.
+- **Memory promotion intents** (P23) ride the same durable transaction as the Turn commit, making promotion crash-recoverable through the outbox reconciler in `src/fleet_rlm/workspace/memory.py`. Intent-build failure degrades softly: the Turn commits without intents.
 - **Outbound promotion** runs after the durable commit with a 2 s bounded wait (`_POST_COMMIT_MEMORY_PROMOTION_TIMEOUT_S`). Deadline, interruption, or failure marks the outbox best-effort and never changes the committed receipt. `PreparedRun.aclose()` waits on `wait_owned()` so a still-running promotion settles before the Run lease releases.
 - **Durable failure settlement.** `settle()`, `revoke_claim()`, and `complete_settling()` map to `BeginSettlement`, `RevokeClaim`, and `CompleteSettlement` commands. A stale claim first keeps the Run in `settling` so owned cleanup can finish, then `complete_settling` records the terminal row; see the pure policy in [Run and claim domain types](primitives--runs-and-claims).
 - **Cancelled tombstone.** `commit_cancelled_tombstone` in `src/fleet_rlm/chat/turn_detail_policy.py` builds the closed three-part durable record for cancelled Runs (status, usage, constant text) with no evidence parts.
@@ -67,7 +67,7 @@ Details worth knowing:
 ## Integration points
 
 - Store protocol: `_RunStateStore` implemented by SQL in `src/fleet_rlm/persistence/repositories/turns.py` and the private in-memory store; see [SQL repositories and claim policy](systems--persistence).
-- Terminal projection of the receipt: `terminal()` in `src/fleet_rlm/chat/run_execution.py`; see [Coordination](systems--turn-pipeline--coordination).
+- Terminal projection of the receipt: `terminal()` in `src/fleet_rlm/chat/turn_runtime.py`; see [Coordination](systems--turn-pipeline--coordination).
 - Artifact promotion models: `src/fleet_rlm/artifacts/promotion.py`; public behavior in [Artifacts publication](features--artifacts-publication).
 - Memory candidates feature narrative: [Post-commit memory promotion](features--memory-candidates).
 

@@ -1,93 +1,90 @@
 # Architecture
 
-Fleet RLM is one FastAPI backend plus one terminal client. The backend owns LLM execution,
-sandbox lifecycle, streaming, and persistence; the terminal owns rendering only. Runtime policy
-comes from [`config/fleet.toml`](../../config/fleet.toml); secrets come from `FLEET_*` environment
-variables referenced by that policy. The only public run environment is `daytona`.
+Fleet RLM has a transport layer, application lifecycle, provider-neutral domain services, and provider/persistence adapters. [The contribution patterns](how-to-contribute--patterns-and-conventions) describe the rules that keep those layers separate.
+
+## System shape
+
+```mermaid
+graph LR
+    Client["pi-tui or HTTP client"] --> API["FastAPI routes + SSE"]
+    API --> Turn["TurnRuntime"]
+    Turn --> Prep["Run preparation"]
+    Turn --> RLM["native dspy.RLM"]
+    RLM --> Daytona["Daytona interpreter + Sandbox"]
+    Turn --> Events["Runtime Events"]
+    Events --> API
+    Turn --> Commit["RunLifecycle settlement"]
+    Commit --> DB["SQLAlchemy / repositories"]
+    Commit --> Volume["Workspace Volume"]
+    API --> TUI["TUI reducer and presenters"]
+```
+
+`src/fleet_rlm/app.py` creates the FastAPI application, installs error/OpenAPI handlers, registers routes, and owns the lifespan. `src/fleet_rlm/composition/live.py` assembles the Daytona runtime graph. `src/fleet_rlm/composition/testing.py` provides a deterministic composition for tests; it is not a public fallback.
+
+## Dependency direction
+
+```text
+API transport
+    ↓
+chat lifecycle and application orchestration
+    ↓
+provider-neutral domains and runtime contracts
+    ↓
+Daytona and persistence adapters
+```
+
+Routes in `src/fleet_rlm/api/routes/` obtain services through `src/fleet_rlm/api/dependencies.py` and the installed runtime inventory. They do not construct database stores, model clients, Sandboxes, or provider SDK objects. Daytona SDK imports remain inside `src/fleet_rlm/daytona/`.
 
 ## Turn lifecycle
 
 ```mermaid
-graph TD
-    Client["POST /api/sessions/{id}/turns + Idempotency-Key"] --> Validation["validate scope, attachments, skills"]
-    Validation --> Coordinator["TurnCoordinator.open()"]
-    Coordinator --> Begin["RunLifecycle.begin(): replay or atomic Run claim"]
-    Begin --> Prepare["DefaultRunPreparer.prepare(): context, tools, environment"]
-    Prepare --> Runner["RLMRunner: one fresh native dspy.RLM"]
-    Runner --> Interpreter["Daytona interpreter (REPL, host tools)"]
-    Interpreter --> Events["RuntimeEvent stream (transport-neutral)"]
-    Events --> Finish["RunLifecycle.finish()"]
-    Finish --> Commit["atomic Turn/Run/Checkpoint/Artifact commit"]
-    Commit --> Terminal["exactly one run.completed + cleanup"]
-    Events --> SSE["api/sse.py projection"] --> Client
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant T as TurnRuntime
+    participant P as RunPreparer
+    participant R as RLMRunner
+    participant L as RunLifecycle
+    participant D as Durable stores
+
+    C->>A: POST Turn + Idempotency-Key
+    A-->>C: stream start + preparation status
+    A->>T: open(session, input)
+    T->>P: claim and acquire resources
+    P-->>T: PreparedTurn
+    T->>R: execute native RLM
+    R-->>A: Runtime Events
+    T->>L: finish(result or failure)
+    L->>D: validate, promote, commit
+    L-->>T: terminal outcome
+    T-->>C: finish/abort + [DONE]
 ```
 
-Every turn constructs a fresh `dspy.RLM` (`src/fleet_rlm/rlm/dspy_contract.py`) and a fresh caller-owned
-interpreter. Within one Run the interpreter context is reused so Python state persists across RLM
-iterations; the next Run gets a fresh context. `RunLifecycle.finish()`
-(`src/fleet_rlm/chat/run_lifecycle.py`) owns result snapshots, Artifact promotion, and the atomic
-commit; `TurnCoordinator` (`src/fleet_rlm/chat/turn_coordinator.py`) owns stream settlement, terminal
-ordering, and cleanup. A failed commit advances no session history and publishes no Artifact identity.
+The stream can start before preparation finishes. Prelude `data-status` chunks keep clients informed but do not become durable history. Once a Run is open, terminal ordering and cleanup belong to `src/fleet_rlm/chat/turn_runtime.py`; the RLM runner does not commit state or emit terminal events.
 
-## Composition and ownership
+## State and tenancy
 
-```mermaid
-graph LR
-    Factory["app.create_app()"] --> Shell["FastAPI shell + routers + static Skill catalog"]
-    Shell --> Lifespan["lifespan"]
-    Lifespan --> Inventory["RuntimeInventory (composition/)"]
-    Inventory --> Daytona["Daytona inventory (composition/daytona.py)"]
-    Inventory --> Testing["private deterministic inventory (composition/testing.py)"]
-    Routes["api/routes/*"] --> Deps["api/dependencies.py aliases"] --> Inventory
-    Lifespan --> Dispose["detach inventory, dispose closeables"]
-```
+The deterministic User and Workspace scope flows through `TurnAccess` in `src/fleet_rlm/sessions/models.py`. A Session owns ordered committed Turns and a checkpoint version. A Run is an execution attempt with an idempotency key, input fingerprint, claim heartbeat, cancellation state, and terminal outcome. `src/fleet_rlm/persistence/models.py` maps these objects to `fleet_users`, `fleet_workspaces`, `fleet_sessions`, `fleet_turns`, and `fleet_runs`.
 
-`create_app()` (`src/fleet_rlm/app.py`) installs handlers, routers, and the immutable bundled Skill
-catalog, and nothing else. The FastAPI lifespan validates settings and installs exactly one complete
-inventory through `src/fleet_rlm/composition/`: Daytona for production, or an explicitly injected
-deterministic composition for private tests. Routes never construct stores, engines, LMs, or provider
-clients; they resolve modules through dependency aliases.
+State has four intentionally separate homes:
 
-## Daytona boundary
+| State | Owner | Durability |
+| --- | --- | --- |
+| Committed conversation | `src/fleet_rlm/sessions/` | Database and replay |
+| Native DSPy `REPLHistory` | `src/fleet_rlm/rlm/` | Fresh per Turn, never persisted by Fleet |
+| Resident Session RLM/interpreter state | `src/fleet_rlm/rlm/session_runtime.py` and Daytona | Process/provider lifetime, rotated when incompatible or tainted |
+| Workspace files and Memory | `src/fleet_rlm/workspace/` and mounted Volume | Volume-backed, independent from Turn Commit |
 
-All Daytona SDK imports are confined to `src/fleet_rlm/daytona/`. The composition owns one
-process-scoped `AsyncDaytona`; most operations stay native async, and only DSPy's synchronous
-`CodeInterpreter.execute()` seam receives an explicit, allowlisted async-to-sync view
-(`src/fleet_rlm/daytona/dspy_sync_bridge.py`) on the DSPy worker thread. Sandbox leases
-(`src/fleet_rlm/daytona/sandbox_lease.py`) own confirmed deletion; the versioned Workspace Agent
-(`src/fleet_rlm/daytona/workspace_agent.py`) provides fail-closed host-mediated filesystem and memory
-operations inside the sandbox.
+Attachments are durable inputs and Artifacts are committed outputs. Their metadata is database-backed while bytes stay behind private storage references and bounded readers.
 
-## Events, SSE, and the terminal
+## RLM and recursion
 
-```mermaid
-graph LR
-    Runner --> CanonicalEvents["canonical events (events/canonical.py)"]
-    CanonicalEvents --> Live["live-adapters → turn-reducer → store"]
-    Durable["CommittedTurn (AssistantPart union)"] --> DurableP["durable-adapters → turn-reducer → store"]
-    Live --> Render["pi-tui alternate-screen ScrollView"]
-    DurableP --> Render
-    CanonicalEvents --> SSE2["api/sse.py → browser/HTTP clients"]
-```
+`src/fleet_rlm/rlm/program.py` constructs the native DSPy program. `src/fleet_rlm/rlm/runtime.py` binds a fresh Turn execution context and event observer. `src/fleet_rlm/rlm/recursion.py` admits bounded child calls. Root execution starts at Fleet depth zero; one native child level runs at depth one. Deeper delegation falls back to the configured Sub LM rather than creating another Sandbox.
 
-Live SSE chunks and durable reload parts both adapt into one canonical event vocabulary
-(`src/fleet_rlm/events/canonical.py`, mirrored in `tools/fleet-tui/src/tui/canonical.ts`); the single
-source-agnostic reducer `tools/fleet-tui/src/tui/turn-reducer.ts` folds them into conversation state.
-The terminal renders through `@earendil-works/pi-tui` in an alternate-screen follow-end viewport.
+DSPy owns native `REPLHistory` and trajectory semantics. Fleet supplies a Turn-local history and bindings, then projects bounded reasoning, code, output, tool, status, and result evidence into `src/fleet_rlm/rlm/events.py`.
 
-## External dependencies
+## Runtime policy and safety
 
-- **Daytona** — sandbox platform (interpreters, volumes, snapshots); one `AsyncDaytona` client.
-- **Databricks MLflow** — optional DSPy tracing backend (`src/fleet_rlm/observability/`); fail-soft.
-- **Databricks AI Gateway / LLM providers** — reached only through `dspy.LM` per selected profile.
-- **PostgreSQL via asyncpg/psycopg** — durable store; SQLite supported for local/test helpers.
-- **PostHog** — policy-controlled product analytics (`src/fleet_rlm/posthog_client.py`).
+`config/fleet.toml` is the policy authority. `src/fleet_rlm/config/loader.py` deep-merges defaults with the selected profile and validates the complete result before composition. `src/fleet_rlm/cli/bind_safety.py` rejects non-loopback binds unless the operator explicitly opts in. The settings API exposes non-secret policy metadata only.
 
-## Deeper dives
-
-- [Turn pipeline](systems--turn-pipeline) — claim, preparation, execution, commit ownership
-- [RLM runtime](systems--rlm-runtime) — DSPy contract, recursion, events, tools
-- [Daytona runtime](systems--daytona-runtime) — leases, broker, volumes, Workspace Agent
-- [Persistence](systems--persistence) — repositories, claim policy, migrations
-- [Fleet TUI](applications--fleet-tui) — projection pipeline and rendering
-- Language breakdown and code statistics: [By the numbers](by-the-numbers)
+The [configuration reference](reference--configuration) covers policy fields. The [security page](security) covers trust boundaries and public-data filtering.

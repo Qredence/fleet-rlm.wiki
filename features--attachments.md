@@ -1,6 +1,6 @@
 # Attachments
-
 Active contributors: Zachary BENSALEM, Zochory
+
 
 ## Purpose
 
@@ -16,18 +16,18 @@ volume layout detail lives in
 
 `POST /api/attachments` accepts one multipart file
 (`src/fleet_rlm/api/routes/attachments.py`). `AttachmentLifecycleService`
-in `src/fleet_rlm/files/lifecycle.py` then:
+in `src/fleet_rlm/attachments/lifecycle.py` then:
 
 1. **Sanitizes the filename** with `sanitize_filename` in
-   `src/fleet_rlm/files/safety.py`: no path separators, no traversal, no
+   `src/fleet_rlm/attachments/safety.py`: no path separators, no traversal, no
    hidden names, a 255-character allowlist pattern.
 2. **Reads the body in 64 KiB chunks** and rejects the upload as soon as it
    exceeds the configured cap (default 10 MiB, `max_upload_bytes` in
-   `src/fleet_rlm/config.py`; `DEFAULT_MAX_BYTES` in
-   `src/fleet_rlm/files/safety.py`). Empty files are rejected.
+   `src/fleet_rlm/config/loader.py`; `DEFAULT_MAX_BYTES` in
+   `src/fleet_rlm/attachments/safety.py`). Empty files are rejected.
 3. **Computes metadata**: id, byte size, and a SHA-256 checksum.
 4. **Writes bytes before metadata.** The blob goes to the Workspace Volume
-   first via the blob gateway (`src/fleet_rlm/files/volume_storage.py`
+   first via the blob gateway (`src/fleet_rlm/workspace/storage.py`
    protocol), and only then does the catalog row get created. If catalog
    creation fails, the just-written blob is removed, so a failed upload
    leaves no orphaned bytes and no dangling metadata.
@@ -75,7 +75,7 @@ preparation with a closed public message, never mid-stream.
 | Path | Role |
 | --- | --- |
 | `src/fleet_rlm/api/routes/attachments.py` | Upload and metadata routes |
-| `src/fleet_rlm/files/lifecycle.py` | Upload ordering, authorization, integrity, Run staging |
-| `src/fleet_rlm/files/models.py` | `AttachmentRef`, `AttachmentAccess`, staging types |
-| `src/fleet_rlm/files/volume_storage.py` | Volume blob/tree storage protocols |
-| `src/fleet_rlm/files/safety.py` | Filename sanitization and the 10 MiB default cap |
+| `src/fleet_rlm/attachments/lifecycle.py` | Upload ordering, authorization, integrity, Run staging |
+| `src/fleet_rlm/workspace/models.py` | `AttachmentRef`, `AttachmentAccess`, staging types |
+| `src/fleet_rlm/workspace/storage.py` | Volume blob/tree storage protocols |
+| `src/fleet_rlm/attachments/safety.py` | Filename sanitization and the 10 MiB default cap |

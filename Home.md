@@ -1,50 +1,51 @@
 # Fleet RLM
 
-Fleet RLM is a backend-first workspace for running recursive language models. It runs one fresh DSPy
-`dspy.RLM` per turn inside an isolated Daytona sandbox, streams reasoning, code, and output over SSE,
-and persists sessions, turns, attachments, artifacts, and workspace memory durably. The maintained
-client is the [pi-tui terminal](applications--fleet-tui), which renders the live operator
-timeline as it happens.
+Fleet RLM is a backend-first recursive language-model workbench. It accepts durable Sessions and Turns through FastAPI, runs a native `dspy.RLM` in a Daytona Sandbox, and streams bounded execution evidence to the maintained pi-tui terminal client.
 
-## What it does
+The main path is [the architecture](overview--architecture), followed by [getting started](overview--getting-started) and the [glossary](overview--glossary). The [API reference](api) documents the public HTTP and SSE contracts.
 
-- Executes native [DSPy 3.3.x](https://dspy.ai/) RLMs (`src/fleet_rlm/rlm/`) with a Python REPL
-  interpreter per turn, native sub-LM queries, and bounded recursive child RLMs.
-- Sandboxes every turn in a [Daytona](https://www.daytona.io/) sandbox with a workspace-scoped volume
-  (`src/fleet_rlm/daytona/`), host-mediated tools, and durable workspace memory.
-- Streams a typed event vocabulary over SSE (`src/fleet_rlm/api/sse.py`) consumed by the terminal
-  client (`tools/fleet-tui/`).
-- Persists everything through SQLAlchemy + Alembic (`src/fleet_rlm/persistence/`, `migrations/`).
-- Drives runtime behavior from TOML profiles in [`config/fleet.toml`](reference--configuration);
-  secrets stay in `FLEET_*` environment variables.
+## What the repository contains
 
-## Quick links
+- **FastAPI backend:** `src/fleet_rlm/app.py` builds the application and installs the route groups under `src/fleet_rlm/api/routes/`.
+- **Turn orchestration:** `src/fleet_rlm/chat/` claims Runs, prepares resources, streams Runtime Events, settles outcomes, and commits durable Turns.
+- **Native RLM runtime:** `src/fleet_rlm/rlm/` adapts the pinned DSPy release, manages Session-scoped RLM state, and implements bounded recursive child calls.
+- **Daytona integration:** `src/fleet_rlm/daytona/` is the only package that imports the Daytona SDK. It owns Sandboxes, Interpreters, Volume mounts, leases, broker transport, and cleanup.
+- **Durable domains:** `src/fleet_rlm/sessions/`, `src/fleet_rlm/workspace/`, `src/fleet_rlm/attachments/`, `src/fleet_rlm/artifacts/`, and `src/fleet_rlm/persistence/` separate conversation state, files, memory, uploaded inputs, published outputs, and database adapters.
+- **Terminal client:** `tools/fleet-tui/` is a TypeScript pi-tui application. It consumes generated API types and the backend stream; it does not own model or provider state.
 
-- [Architecture](overview--architecture) — system components and the turn lifecycle
-- [Getting started](overview--getting-started) — install, configure, run
-- [Glossary](overview--glossary) — project vocabulary
-- [Turn pipeline](systems--turn-pipeline) — how a turn is claimed, prepared, executed, and committed
-- [RLM runtime](systems--rlm-runtime) — the DSPy contract and interpreter seam
-- [Daytona runtime](systems--daytona-runtime) — sandboxes, leases, volumes, and memory
-- [HTTP + SSE API](api) — REST endpoints and the live stream
-- [Terminal client](applications--fleet-tui) — pi-tui, projection, and commands
-- [How to contribute](how-to-contribute) — workflow, testing, debugging, tooling
+## A Turn in one view
 
-## Project layout
+```text
+Client
+  -> POST /api/sessions/{session_id}/turns
+  -> claim and prepare a Run
+  -> execute one native DSPy RLM
+  -> emit Runtime Events over SSE
+  -> validate and settle the result
+  -> promote Artifact Candidates and commit Session History
+```
 
-| Path | Role |
+`RunLifecycleService` in `src/fleet_rlm/chat/run_lifecycle.py` owns successful settlement and Turn Commit. A failed, cancelled, timed-out, or uncommitted attempt does not become committed conversation history. Workspace Memory is a separate host-mediated state channel owned by `src/fleet_rlm/workspace/memory.py`.
+
+## Operating boundaries
+
+Fleet uses a deterministic local User and Workspace scope. The repository does not provide caller authentication, a public provider-key API, or a general-purpose Sandbox filesystem browser. Runtime policy comes from `config/fleet.toml`; secret values are read only through the environment-variable names selected by that policy.
+
+`src/fleet_rlm/api/sse.py` projects transport-neutral Runtime Events into the public client stream. The TUI applies the stream through its reducer in `tools/fleet-tui/src/tui/turn-reducer.ts`, so the backend remains the source of execution semantics and the TUI remains the source of presentation.
+
+## Repository map
+
+| Area | Start here |
 | --- | --- |
-| `src/fleet_rlm/` | Canonical Python backend (FastAPI, RLM, Daytona, persistence) |
-| `tools/fleet-tui/` | Maintained pi-tui terminal client (TypeScript, Node 22+) |
-| `config/fleet.toml` | Runtime policy: profiles, limits, tracing, analytics |
-| `migrations/` | Alembic schema migrations |
-| `docs/` | Architecture, guides, and reference material |
-| `scripts/` | Maintenance, validation, benchmark, and release scripts |
-| `openapi.yaml` | Generated OpenAPI contract (owned by `make api-sync`) |
-
-The module-level ownership map lives in
-[`docs/reference/codebase-map.md`](../../docs/reference/codebase-map.md) and is mirrored on the
-[Systems](systems) pages.
+| Architecture and ownership | `ARCHITECTURE.md`, `src/fleet_rlm/composition/` |
+| Configuration | `config/fleet.toml`, `src/fleet_rlm/config/` |
+| Public API | `src/fleet_rlm/api/`, `openapi.yaml` |
+| Turn execution | `src/fleet_rlm/chat/`, `src/fleet_rlm/rlm/` |
+| Daytona resources | `src/fleet_rlm/daytona/`, `src/fleet_rlm/runtime/daytona/` |
+| Sessions and persistence | `src/fleet_rlm/sessions/`, `src/fleet_rlm/persistence/`, `migrations/` |
+| Workspace data | `src/fleet_rlm/workspace/`, `src/fleet_rlm/attachments/`, `src/fleet_rlm/artifacts/` |
+| Terminal UI | `tools/fleet-tui/README.md`, `tools/fleet-tui/src/` |
+| Validation and operations | `Makefile`, `scripts/`, `tests/`, `.circleci/`, `.github/workflows/` |
 
 ---
 

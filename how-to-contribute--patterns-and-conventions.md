@@ -1,84 +1,64 @@
 # Patterns and conventions
 
-The conventions every contribution in this codebase follows. Domain-specific ownership rules live in
-the root [`AGENTS.md`](../../AGENTS.md), the backend guide
-[`src/fleet_rlm/AGENTS.md`](../../src/fleet_rlm/AGENTS.md), and the deeper tool guides.
+Fleet treats executable contracts, ownership boundaries, and generated artifacts as authoritative. Read [the architecture](overview--architecture) before changing lifecycle, provider, persistence, or public stream code.
 
-## Ownership boundaries
+## Keep ownership explicit
 
-Architecture is organized around explicit ownership. A few rules show up everywhere:
+- Keep FastAPI routes in `src/fleet_rlm/api/routes/` as transport adapters. Resolve services through `src/fleet_rlm/api/dependencies.py`; do not construct providers or repositories in a route.
+- Keep Turn claim, preparation, settlement, and cleanup in `src/fleet_rlm/chat/`. `src/fleet_rlm/chat/run_lifecycle.py` is the only successful durable settlement owner.
+- Keep Daytona SDK calls inside `src/fleet_rlm/daytona/`. Provider-neutral code depends on typed ports and runtime resource contracts.
+- Keep Alembic migrations in `migrations/`; do not replace live schema evolution with application startup `create_all`.
+- Keep TUI state changes in the reducer/dispatch path in `tools/fleet-tui/src/tui/store.ts` and `tools/fleet-tui/src/tui/turn-reducer.ts`.
 
-- `create_app()` installs the FastAPI shell, routers, and the static Skill catalog; the lifespan
-  installs and disposes the complete runtime inventory. Routes construct nothing.
-- `RLMRunner` owns execution; `RunLifecycle.finish()` owns commit and Artifact publication;
-  `TurnCoordinator` owns stream settlement and cleanup. No component grabs a neighbor's job.
-- In-memory and SQL repositories apply one pure claim policy (`src/fleet_rlm/chat/run_claim.py`)
-  inside their own lock/transaction boundaries through a single `transition_claim()` seam.
-- The Daytona SDK is imported only inside `src/fleet_rlm/daytona/`; everything else is
-  provider-neutral.
+## Preserve lifecycle invariants
 
-The enforced import map is `docs/reference/codebase-map.md` +
-[`scripts/check_codebase_tree.py`](../../scripts/check_codebase_tree.py) (`make check-codebase-tree`).
+Every Run is claimed before useful work begins. Its claim heartbeat, absolute Turn deadline, cancellation state, and cleanup ownership fence provider, interpreter, Tool, and recursive work. Do not create detached tasks that can mutate Fleet state after settlement.
 
-## Fail-closed behavior
+`TurnRuntime` in `src/fleet_rlm/chat/turn_runtime.py` owns terminal ordering and final cleanup. The RLM runner returns an outcome; it does not emit `finish`, commit Session History, or publish Artifact identity.
 
-Profiles, the interpreter factory, and the Workspace Agent handshake all abort when prerequisites are
-missing rather than degrading to weaker behavior. Startup claims eligible nonterminal run rows through
-an explicit provider-fence policy; a failed fence restores retryable ownership. When in doubt, add a
-failure, not a fallback.
+## Treat DSPy state as a contract
 
-## Bounded budgets
+Use `dspy.LM` and the pinned DSPy release. `src/fleet_rlm/rlm/_dspy_compat.py` is the narrow compatibility seam. DSPy owns native `REPLHistory` and trajectory semantics; Fleet must not compact, truncate, reset, or reconstruct it independently.
 
-Every unbounded surface gets a cap: a 256 KiB aggregate byte budget for `read_session_history`, a 4 KiB
-workspace-memory digest per Turn, 10 MiB upload/artifact/URL caps, bounded deltas for streamed code and
-output, and a bounded turn-output budget for `SUBMIT`. Prefer explicit budgets over implicit growth.
+Process-scoped LMs are immutable templates. Bind Turn-specific deadlines, callbacks, adapters, Tools, and retry state to the Turn or child invocation. Recursive depth is distinct from native iteration count.
 
-## Sanitized public errors
+## Keep public data bounded
 
-Client-facing surfaces (prepare/startup errors, tool results, tool event views) return closed public
-messages. Never expose `str(exc)`, stack traces, provider paths, or credentials through the API or SSE.
-Tool events without a declared view expose identity, name, status, and a fixed failure message only.
+Public Runtime Events, API errors, SSE chunks, trace payloads, Artifact reads, Workspace file reads, and interpreter output are bounded and sanitized. Never include credentials, connection strings, private storage paths, provider exception bodies, hidden provider reasoning, or raw infrastructure diagnostics in public responses.
 
-## Transport-neutral events
+`src/fleet_rlm/api/errors.py`, `src/fleet_rlm/observability/diagnostics.py`, `src/fleet_rlm/rlm/result.py`, and `src/fleet_rlm/daytona/errors.py` are the main normalization points.
 
-Runtime events carry no transport knowledge. `src/fleet_rlm/api/sse.py` alone owns the public AI SDK
-UI v1 SSE projection, `src/fleet_rlm/api/ui_stream.py` owns the typed live chunk union, and
-`src/fleet_rlm/api/openapi.py` derives the contract from the same models. Product evidence flows
-`RuntimeEvents → SSE → TUI`; engineering traces stay in MLflow.
+## Use immutable and canonical values
 
-## LLM access
+Domain values in `src/fleet_rlm/sessions/models.py`, `src/fleet_rlm/rlm/events.py`, and `src/fleet_rlm/runtime/bindings.py` favor frozen dataclasses and explicit codecs. Persist canonical JSON before hashing or claiming. Use the SHA-256 fingerprint on `TurnInput` for idempotency and conflict detection.
 
-All LLM calls go through `dspy.LM` — never `litellm` directly in application code (the
-`[tool.uv].override-dependencies` pin `litellm>=1.87.0` is a security policy mechanism, enforced by
-`tests/unit/test_litellm_invariant.py`). Provider enums use wire-protocol spellings
-(`openai_responses`, `openai_chat_completion`, `anthropic_messages`), and LLM profiles stay flat
-(profile name, provider type, base endpoint, API key).
+Workspace and Artifact paths go through their path policies. Do not concatenate caller-provided paths directly into storage roots. Byte validation happens before metadata publication.
 
-## Generated contracts
+## Generated surfaces
 
-`make api-sync` owns `openapi.yaml`, `tools/fleet-tui/src/generated/openapi.ts`, and
-`tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`. Never hand-edit them; run
-`make api-check` after touching the HTTP contract. `make stream-sync` owns the TUI turn-stream fixture.
+Do not hand-edit:
 
-## Testing conventions
+- `openapi.yaml`
+- `tools/fleet-tui/src/generated/openapi.ts`
+- `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`
+- the stream fixture generated by `scripts/generate_stream_fixture.py`
 
-- Lane selection by marker: unit/contracts/e2e run in the default pytest lane (xdist capped at 2
-  workers via `PYTEST_XDIST_MAX_WORKERS`); `db`, `live_llm`, `live_daytona` are opt-in.
-- Private tests install the credential-free deterministic composition from
-  `src/fleet_rlm/composition/testing.py` explicitly; it is not a public runtime profile.
-- The default lanes mask local live credentials (`PYTEST_ISOLATED` in the `Makefile`).
-- TUI tests use vitest (`cd tools/fleet-tui && pnpm test`).
+After public model or stream changes, run:
 
-See [Testing](how-to-contribute--testing) for the full lane map.
+```bash
+make api-sync
+make api-check
+make stream-check
+```
 
-## Documentation discipline
+## Configuration
 
-Docs, generated contracts, and `.codex/` config move with implementation changes. `make check-docs`
-validates docs quality, the profile matrix, and agent-harness freshness. AGENTS.md files describe the
-current checkout only and are edited deliberately, not as a side effect.
+`config/fleet.toml` is the policy source. `src/fleet_rlm/config/loader.py` validates the selected profile and reads only named environment references. Do not hard-code current model IDs, provider choices, or secret values in application code.
 
-## Git and PR conventions
+The settings API edits non-secret policy for a later restart. It must not mutate active composition or an in-flight Turn.
 
-`main` is protected; changes land through pull requests against `origin/main`, never direct pushes.
-Commit messages follow the scope-based conventional style already in history
-(`feat(daytona):`, `fix(rlm):`, `chore(release):`, ...). See [Development workflow](how-to-contribute--development-workflow).
+## Testing style
+
+Use the smallest lane that proves the change, then escalate for cross-cutting contracts. Unit tests cover domain behavior, contract tests cover HTTP/SSE and composition seams, freeze tests protect closed public behavior, and TUI tests use an injected deterministic terminal. Live Daytona, provider, database, and benchmark lanes require explicit operator opt-in.
+
+Relevant commands are collected in [testing](how-to-contribute--testing). For structural changes, run `make check-codebase-tree` and `make check-dependency-boundaries`; for broad changes, run `make check`.

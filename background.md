@@ -4,7 +4,7 @@ This section holds the technical rationale behind Fleet RLM's design rather than
 
 The pages:
 
-- [Design decisions](background--design-decisions), the durable architecture choices (DSPy-only LLM access, transport-neutral events, ownership splits, the exclusive Daytona boundary) with the reasoning from `docs/architecture.md`, `src/fleet_rlm/AGENTS.md`, and `src/fleet_rlm/CONTEXT.md`.
+- [Design decisions](background--design-decisions), the durable architecture choices (DSPy-only LLM access, transport-neutral events, ownership splits, the exclusive Daytona boundary) with the reasoning from `ARCHITECTURE.md` and `AGENTS.md`.
 - [Pitfalls](background--pitfalls), the danger zones where a plausible-looking change breaks an invariant, and the guard that enforces each one.
 - [Migration context](background--migration-context), what remains relevant today from the project's renames, resets, and cutovers when you touch migrated surfaces.
 

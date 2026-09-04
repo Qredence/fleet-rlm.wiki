@@ -21,14 +21,14 @@ to be live is listed at the end with the verdict flipped.
 
 ## `utility_lm` model role
 
-- Where: `src/fleet_rlm/rlm/model_bundle.py` lines 18 and 31 (`utility_lm`
+- Where: `src/fleet_rlm/rlm/program.py` lines 18 and 31 (`utility_lm`
   field on `RLMModelBundle`, default `None`).
 - What: a third model slot alongside `root_lm` and `sub_lm`.
 - Why it appears dead: nothing in `src/` ever passes a non-`None` value.
-  `src/fleet_rlm/daytona/run_environment.py` and
-  `src/fleet_rlm/rlm/routing_eval.py` construct the bundle with root and sub
+  `src/fleet_rlm/runtime/daytona/run_environment.py` and
+  `src/fleet_rlm/optimization/routing.py` construct the bundle with root and sub
   models only, and the only test mention
-  (`tests/unit/backend/test_rlm_factory.py:42`) asserts that
+  (`tests/unit/backend/rlm/test_program_factory.py:42`) asserts that
   `bundle.utility_lm is None`.
 - Caveat: removing the field touches the bundle's public shape; it is cheap
   to keep and plausible the role was reserved for a planned utility-model

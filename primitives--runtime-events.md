@@ -1,12 +1,12 @@
 # Runtime events
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
 Runtime events are the ordered, transport-neutral record of one Turn. Three
 layers matter as domain vocabulary: the canonical semantic event union in
-`src/fleet_rlm/events/canonical.py` (the target every projection adapts into),
+`src/fleet_rlm/rlm/events.py` (the target every projection adapts into),
 the delivery envelope in `src/fleet_rlm/rlm/events.py` (what the backend
 emits), and the live SSE chunk union in `src/fleet_rlm/api/ui_stream.py`
 (the wire format). The feature narrative is in
@@ -15,7 +15,7 @@ types.
 
 ## The 20 canonical event kinds
 
-`src/fleet_rlm/events/canonical.py` defines the closed discriminated union
+`src/fleet_rlm/rlm/events.py` defines the closed discriminated union
 `CanonicalEvent` (`Field(discriminator="type")`) and the frozen tuple
 `CANONICAL_EVENT_KINDS`:
 
@@ -75,7 +75,7 @@ describe ordered live/replay frames (`start`, `start-step`, `reasoning-start`,
 Both wire projections adapt into the canonical union rather than downstream
 code reading wire-shaped keys:
 
-- Backend: `src/fleet_rlm/api/canonical_wire.py` is the only place snake_case
+- Backend: `src/fleet_rlm/api/ui_stream.py` is the only place snake_case
   aliases, camelCase aliases, wrapper shapes, and synthesized stream ids are
   resolved; `canonical_from_live_chunk` maps each validated
   `FleetUIMessageChunk` to canonical events.
@@ -83,8 +83,8 @@ code reading wire-shaped keys:
   in TypeScript (camelCase interfaces, same 20 kinds) with a
   `serializeCanonicalEvent` key map matching `canonical_event_to_json`. The
   source-agnostic reducer in `tools/fleet-tui/src/tui/turn-reducer.ts` consumes
-  only this union; live SSE (`src/tui/live-projection.ts`) and durable reload
-  (`src/tui/durable-projection.ts`) adapt into it on both sides.
+  only this union; live SSE (`tools/fleet-tui/src/tui/live-projection.ts`) and durable reload
+  (`tools/fleet-tui/src/tui/durable-projection.ts`) adapt into it on both sides.
 
 ## Integration points
 
@@ -96,7 +96,7 @@ code reading wire-shaped keys:
 
 ## Entry points for modification
 
-- New semantic kind: add a model to `src/fleet_rlm/events/canonical.py`, extend
+- New semantic kind: add a model to `src/fleet_rlm/rlm/events.py`, extend
   `CanonicalEvent` and `CANONICAL_EVENT_KINDS`, then mirror the interface and
   serializer map in `tools/fleet-tui/src/tui/canonical.ts` and handle it in the
   TUI reducer. Cross-language fixtures compare `canonical_event_to_json`
@@ -110,8 +110,8 @@ code reading wire-shaped keys:
 
 | File | Role |
 |------|------|
-| `src/fleet_rlm/events/canonical.py` | Canonical 20-kind union + JSON codec |
+| `src/fleet_rlm/rlm/events.py` | Canonical 20-kind union + JSON codec |
 | `src/fleet_rlm/rlm/events.py` | Delivery envelope, detail union, recorder |
 | `src/fleet_rlm/api/ui_stream.py` | Live SSE chunk union |
-| `src/fleet_rlm/api/canonical_wire.py` | Sole wire-to-canonical adapter |
+| `src/fleet_rlm/api/ui_stream.py` | Sole wire-to-canonical adapter |
 | `tools/fleet-tui/src/tui/canonical.ts` | TUI mirror + serializer |

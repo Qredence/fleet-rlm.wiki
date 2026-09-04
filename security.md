@@ -30,7 +30,7 @@ beyond loopback, an operator-owned auth layer must sit in front of it; see
   public strings; unknown failures collapse to generic 503s such as "Attachment storage
   is unavailable".
 - Tool event views are fail-closed allowlists. `ToolEventView` in
-  `src/fleet_rlm/rlm/tool_observer.py` projects only declared bounded metadata
+  `src/fleet_rlm/rlm/events.py` projects only declared bounded metadata
   (`bound_event_text` caps structural values at 256 chars); tools without a view expose
   no arguments or results to SSE, traces, or the TUI.
 
@@ -47,12 +47,12 @@ execution on a network interface.
 
 ## Filesystem and upload protections
 
-- Attachment names pass through `sanitize_filename` in `src/fleet_rlm/files/safety.py`:
+- Attachment names pass through `sanitize_filename` in `src/fleet_rlm/attachments/safety.py`:
   path-shaped input (`/`, `\`, `..`) is rejected before basename extraction, names must
   match a 255-character allowlist regex, and hidden dotfiles are refused. Uploads are
   size-capped at 10 MiB (`DEFAULT_MAX_BYTES`), and empty or negative sizes fail.
 - Session Workspace paths pass `normalize_workspace_path` in
-  `src/fleet_rlm/files/workspace_validation.py`: relative POSIX only, no `\`, NUL, or
+  `src/fleet_rlm/workspace/paths.py`: relative POSIX only, no `\`, NUL, or
   relative components, a reserved `.fleet` segment is refused, and paths are bounded at
   8 segments, 255 bytes per segment, 1 024 bytes total. Lexical validation happens
   without filesystem normalization, so no symlink or canonicalization trick can widen a
@@ -67,7 +67,7 @@ execution on a network interface.
 
 ## URL tool SSRF defenses
 
-`src/fleet_rlm/files/url_tool.py` keeps public-text retrieval behind the host. Before
+`src/fleet_rlm/workspace/url.py` keeps public-text retrieval behind the host. Before
 any bytes move, `_public_address` resolves the host and requires every resolved address
 to be globally routable (`ipaddress.is_global`), rejecting loopback, private, and
 link-local targets. Redirects are capped at 3 and re-canonicalized, fetches are bounded
@@ -91,7 +91,7 @@ All `dspy.RLM`-generated code executes inside a Daytona sandbox interpreter, not
 host; the host only wraps bounded Tools and observes the interpreter boundary. Daytona
 SDK imports are confined to `src/fleet_rlm/daytona/`, checked by
 `scripts/check_codebase_tree.py`. On the dependency side, `pyproject.toml`
-`override-dependencies` pins `litellm>=1.87.0` (DSPy 3.3.x's transitive metadata pins
+`override-dependencies` pins `litellm>=1.87.0` (DSPy 3.3.1's transitive metadata pins
 older releases affected by 7 CVEs), floors `aiohttp` and `urllib3` at patched releases,
 and `make check-security` runs `pip-audit` plus `bandit -lll` with three explicitly
 tracked ignores (Pygments GHSA-5239-wwwm-4pmq, the uvx runtime pip CVE-2026-3219, and
@@ -118,10 +118,10 @@ through litellm directly. The daily `check-dspy-pin` workflow (see
 | `src/fleet_rlm/api/local_scope.py` | Deterministic single-user/single-workspace scope |
 | `src/fleet_rlm/api/dependencies.py` | `require_loopback_client` for the settings API |
 | `src/fleet_rlm/cli/bind_safety.py` | Loopback-only bind enforcement with explicit opt-in |
-| `src/fleet_rlm/files/safety.py` | Attachment filename sanitization and 10 MiB size cap |
-| `src/fleet_rlm/files/workspace_validation.py` | Lexical workspace path policy (depth/byte bounds, reserved segments) |
-| `src/fleet_rlm/files/url_tool.py` | SSRF-safe bounded public URL fetching |
-| `src/fleet_rlm/rlm/tool_observer.py` | Fail-closed allowlisted Tool event views |
+| `src/fleet_rlm/attachments/safety.py` | Attachment filename sanitization and 10 MiB size cap |
+| `src/fleet_rlm/workspace/paths.py` | Lexical workspace path policy (depth/byte bounds, reserved segments) |
+| `src/fleet_rlm/workspace/url.py` | SSRF-safe bounded public URL fetching |
+| `src/fleet_rlm/rlm/events.py` | Fail-closed allowlisted Tool event views |
 | `pyproject.toml` | `override-dependencies` CVE floors (litellm, aiohttp, urllib3) |
 | `SECURITY.md` | Reporting policy and supported versions |
 

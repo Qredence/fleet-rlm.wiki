@@ -55,4 +55,4 @@ The `Idempotency-Key` header (1–128 chars) fingerprints the request together w
 
 ## Wire compatibility
 
-`src/fleet_rlm/api/canonical_wire.py` is the only place wire-format compatibility (snake_case and camelCase aliases, wrapper shapes, synthesized stream ids) is resolved, adapting validated live chunks into the canonical vocabulary in `src/fleet_rlm/events/canonical.py`. The TUI consumes the same contract through generated validators in `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts` (`make api-sync`); see [SSE pipeline](applications--fleet-tui--sse-pipeline) and [Canonical events](features--canonical-events).
+`src/fleet_rlm/api/ui_stream.py` is the only place wire-format compatibility (snake_case and camelCase aliases, wrapper shapes, synthesized stream ids) is resolved, adapting validated live chunks into the canonical vocabulary in `src/fleet_rlm/rlm/events.py`. The TUI consumes the same contract through generated validators in `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts` (`make api-sync`); see [SSE pipeline](applications--fleet-tui--sse-pipeline) and [Canonical events](features--canonical-events).

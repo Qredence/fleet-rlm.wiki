@@ -45,8 +45,8 @@ pushed to a shared remote; use narrow follow-up commits instead.
 Start with the smallest relevant lane, from `CONTRIBUTING.md`:
 
 ```bash
-uv run pytest tests/unit/backend/path_to_test.py -q
-uv run ruff check path/to/changed.py
+uv run pytest tests/unit/backend/test_config.py -q
+uv run ruff check src/fleet_rlm/chat/turn_runtime.py
 uv run ty check src
 ```
 
@@ -61,8 +61,8 @@ pnpm --dir tools/fleet-tui run test
 
 Keep separation-of-concerns changes close to their production seam: composition inventory tests in
 `tests/unit/backend/test_live_composition.py`, Turn execution tests in
-`tests/unit/backend/chat/test_run_execution.py`, broker source tests in
-`tests/unit/backend/daytona/test_broker_source.py`.
+`tests/unit/backend/chat/test_turn_runtime.py`, broker source tests in
+`tests/unit/backend/daytona/test_broker.py`.
 
 ## Pre-review gate
 
@@ -95,7 +95,7 @@ Three artifacts are generated and must never be hand-edited:
 Docs, generated contracts, and `.codex/` config move with implementation changes:
 
 - `docs/index.md` is the documentation reachability root; new current pages must be linked there.
-- `docs/architecture.md` and `docs/reference/codebase-map.md` describe current ownership; update
+- `ARCHITECTURE.md` and `docs/reference/source-layout.md` describe current ownership; update
   them when ownership moves.
 - `scripts/README.md` inventories supported helper scripts; new scripts must be registered.
 - Run `make check-docs` when docs, commands, Codex config, or generated contracts change.

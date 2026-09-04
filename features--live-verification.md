@@ -1,6 +1,6 @@
 # Live verification
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
@@ -12,7 +12,7 @@ Most of Fleet RLM's test suite never touches a credential: `make check` masks lo
 
 The non-live gate runs unit, contract, e2e, db, TUI, and generated-artifact checks with provider credentials masked. Anything live requires both sides of a switch:
 
-1. The selected profile's `runtime.live_enabled` in `config/fleet.toml` (true by default; setting it `false` fails closed without constructing provider or Daytona clients, enforced through `require_live_execution` in `src/fleet_rlm/config.py`).
+1. The selected profile's `runtime.live_enabled` in `config/fleet.toml` (true by default; setting it `false` fails closed without constructing provider or Daytona clients, enforced through `require_live_execution` in `src/fleet_rlm/config/loader.py`).
 2. An explicit operator gesture: `FLEET_LIVE=1` for the pytest lanes, or running one of the verifier scripts directly.
 
 All live lanes load the repo `.env` via `python-dotenv` with `override=False`, so values already exported in the process environment win over file contents.
@@ -24,7 +24,7 @@ All live lanes load the repo `.env` via `python-dotenv` with `override=False`, s
 | Daytona MVP proof | `scripts/live_daytona_verify.py` → `tests/live/backend/test_fleet_rlm_daytona_mvp.py` | Complete real FastAPI/DSPy/Daytona flow, including Session Workspace durability across Sandbox replacement |
 | Phase 1 stream canary | `scripts/live_phase1_stream_verify.py` → `tests/live/backend/test_phase1_daytona_stream.py` | Live SSE streaming behavior through FastAPI |
 | Phase 2 recursive canary | `scripts/live_phase2_recursive_verify.py` → `tests/live/backend/test_phase2_daytona_recursive.py` | Bounded recursive child RLM execution on real sandboxes |
-| Tunnel probe | `scripts/live_daytona_tunnel_probe.py` | Synthetic probe controller behind two temporary Cloudflare tunnels; loopback-only, token never exposed to a sandbox |
+| Tunnel probe | `scripts/live_daytona_verify.py` | Synthetic probe controller behind two temporary Cloudflare tunnels; loopback-only, token never exposed to a sandbox |
 | Supporting live suites | `tests/live/backend/` (attachment/artifact durability, cancel, deadline cleanup, deletion lifecycle, recursive batch, memory semantics, workspace memory shared volume, URL cache, GEPA policy) | Targeted live guarantees |
 
 ### What the MVP proof certifies
@@ -71,6 +71,6 @@ graph LR
 | `scripts/live_daytona_verify.py` | Release-oriented MVP verifier and receipt validator |
 | `scripts/live_phase1_stream_verify.py` | Phase 1 SSE stream canary runner |
 | `scripts/live_phase2_recursive_verify.py` | Phase 2 recursive-child canary runner |
-| `scripts/live_daytona_tunnel_probe.py` | Loopback synthetic probe behind temporary Cloudflare tunnels |
+| `scripts/live_daytona_verify.py` | Loopback synthetic probe behind temporary Cloudflare tunnels |
 | `tests/live/backend/test_fleet_rlm_daytona_mvp.py` | The complete live flow under test |
 | `docs/how-to-guides/testing-strategy.md` | Lane inventory and invocation contract |

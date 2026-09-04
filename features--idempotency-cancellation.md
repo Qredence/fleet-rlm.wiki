@@ -1,90 +1,76 @@
 # Idempotency and cancellation
-
 Active contributors: Zachary BENSALEM, Zochory
+
 
 ## Purpose
 
-Turns are long-running and streamed, so clients must be able to retry safely
-and stop work durably. Fleet RLM gives every turn creation an idempotency
-contract and every run a durable cancellation resource. The state-machine
-detail lives in [systems/turn-pipeline](../systems/turn-pipeline/) and
-[primitives/runs-and-claims](primitives--runs-and-claims).
+Fleet makes streamed Turn creation retryable and Run cancellation durable.
+`RunLifecycle` and the persistence stores share a pure claim-transition
+policy, while `TurnRuntime` owns heartbeat, claim-loss fencing, and cleanup.
 
-## How it works
+## Idempotent Turn creation
 
-### Idempotent turn creation
+`POST /api/sessions/{session_id}/turns` requires an `Idempotency-Key` in
+`src/fleet_rlm/api/routes/turns.py`. `RunLifecycle.begin()` passes the key to
+the selected state store:
 
-`POST /api/sessions/{session_id}/turns` requires an `Idempotency-Key` header
-(1–128 characters; missing keys are rejected with 422) in
-`src/fleet_rlm/api/routes/turns.py`. The key travels on the
-`OpenTurnCommand` into `RunLifecycle.begin()`, where the Run store decides:
+- a matching committed request returns `CommittedRunReplay`;
+- the same key with different input raises
+  `RunIdempotencyMismatchError`;
+- a new key creates one claimed Run;
+- a concurrent live claim for the Session is rejected by the store.
 
-- **Replay.** A run claimed with the same key on the same session returns
-  the existing claim instead of starting a second run.
-- **Mismatch.** Same key but different input fails closed with
-  `RunIdempotencyMismatchError`, projected as the closed message
-  "Idempotency key input mismatch".
-- **Atomic claim.** A new key claims exactly one Run row. The in-memory and
-  SQL stores share one pure transition policy, `transition_claim` /
-  `decide_claim_transition` in `src/fleet_rlm/chat/run_claim.py`, covering
-  fail, settle, revoke, complete, and heartbeat decisions. Both stores
-  therefore agree on legal transitions such as "a committed Run cannot be
-  failed".
+`src/fleet_rlm/chat/run_claim.py` owns the pure `ClaimCommand` transition
+policy. The SQL and in-memory stores apply the same decisions, so neither can
+fail a committed Run or skip required settlement states.
 
-### Heartbeats and stale detection
+## Heartbeats and claim loss
 
-A claimed run is rented, not owned forever. While a run is `running` or
-`settling`, the owner heartbeats the claim (`HeartbeatClaim`); the runtime
-heartbeat cadence comes from `run_heartbeat_seconds` (default 10) in
-`src/fleet_rlm/config.py`. If a host dies holding a claim, startup ownership
-recovery in `src/fleet_rlm/persistence/repositories/run_liveness.py` loads
-bounded batches of nonterminal claims with a live owner and revokes them.
-Revocation maps to the `stale_claim` failure code through `RevokeClaim` in
-`src/fleet_rlm/chat/run_claim.py`, settling the run as failed with the
-public message "Turn failed" rather than leaving it stuck.
+`ClaimHeartbeat` in `src/fleet_rlm/chat/run_ownership.py` refreshes a claimed
+Run on the runtime policy's ten-second interval. `stale_after_seconds` is
+sixty. If the heartbeat loses the durable claim, `TurnRuntime` revokes the
+Run-local `RunAuthority`. Later commit and host-mediated tools fail closed.
+Startup recovery in `src/fleet_rlm/persistence/repositories/run_liveness.py`
+fences and settles non-terminal claims left by a previous process.
 
-### Durable cancellation
+## Durable cancellation
 
-Clients cancel with `PUT /api/runs/{run_id}/cancellation`
-(`src/fleet_rlm/api/routes/runs.py`). The call is durable, recorded as a
-`cancel_requested_at` timestamp on the Run row under a `FOR UPDATE` lock in
-`_mark_cancel_requested` (`run_liveness.py`), and scoped to the caller's
-user and workspace. The response is one of three states:
+Clients call `PUT /api/runs/{run_id}/cancellation` through
+`src/fleet_rlm/api/routes/runs.py`. The store records a cancellation request
+under the caller's access scope. Repeating the request returns an idempotent
+state:
 
 | State | Meaning |
 | --- | --- |
-| `requested` | The run was `running`; the cancel mark is now persisted. |
-| `already_requested` | Cancellation was already marked; the call is idempotent. |
-| `already_terminal` | The run finished, failed, or timed out; nothing to cancel. |
+| `requested` | Cancellation was persisted for a live Run. |
+| `already_requested` | The cancellation mark already existed. |
+| `already_terminal` | The Run already settled. |
 
-Unknown run ids return 404 (`run_not_found`) without revealing whether the
-run exists in another workspace.
+Unknown Runs return a scoped not-found result.
 
-### Settlement semantics
+## Settlement
 
-Side effects are shielded through repeated caller cancellation:
-`_settle_owned` in `src/fleet_rlm/chat/run_lifecycle.py` waits for owned
-tasks (snapshot writes, artifact byte writes, commit) even when the HTTP
-connection is cancelled. A commit cancelled after it landed leaves the turn
-committed and logs a warning; writes interrupted mid-flight roll back in
-reverse order. Client disconnects never strand a claim because the
-`RunOwnership` handle in `src/fleet_rlm/chat/run_runtime_owner.py` adopts
-and settles the pending open task.
+`shield_cleanup()` and `OwnedEffect` keep commit, provider release, snapshot
+writes, and retained cleanup owned when the caller disconnects or is
+cancelled. A successful commit wins even if the waiting request is cancelled.
+An interrupted pre-commit path rolls back staged artifacts and settles the
+claim. `OpenedTurnStream` keeps pending open and close work owned; there is no
+separate ownership handle or second execution protocol.
 
 ## Integration points
 
-- [Turn execution](features--turn-execution) for the full turn narrative and the
-  SSE prelude/abort frames.
-- [systems/persistence](systems--persistence) for the Run, claim, and
-  liveness repositories.
-- `docs/reference/http-api.md` and `openapi.yaml` for the wire contract.
+- [Turn execution](features--turn-execution) shows the full request flow.
+- [Persistence](systems--persistence) documents stores and recovery.
+- [Run ownership and cleanup](systems--turn-pipeline--ownership) documents
+  local effects and detached work.
 
 ## Key source files
 
-| Path | Role |
+| File | Role |
 | --- | --- |
-| `src/fleet_rlm/api/routes/turns.py` | `Idempotency-Key` requirement and closed error projection |
-| `src/fleet_rlm/api/routes/runs.py` | `PUT /api/runs/{run_id}/cancellation` |
-| `src/fleet_rlm/chat/run_claim.py` | Pure claim transition policy shared by both Run stores |
-| `src/fleet_rlm/chat/run_lifecycle.py` | Begin, shielded settlement, rollback on interruption |
-| `src/fleet_rlm/persistence/repositories/run_liveness.py` | Cancel marking, fencing, startup stale-claim recovery |
+| `src/fleet_rlm/api/routes/turns.py` | Idempotency-key validation |
+| `src/fleet_rlm/api/routes/runs.py` | Durable cancellation route |
+| `src/fleet_rlm/chat/run_claim.py` | Shared pure transition policy |
+| `src/fleet_rlm/chat/run_lifecycle.py` | Begin, finish, and settlement |
+| `src/fleet_rlm/chat/turn_runtime.py` | Heartbeat, claim-loss, and stream cleanup |
+| `src/fleet_rlm/persistence/repositories/run_liveness.py` | Cancel and startup recovery operations |

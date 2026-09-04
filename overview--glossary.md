@@ -1,39 +1,29 @@
 # Glossary
 
-Project-specific terms and domain vocabulary. Where a term maps to code, the owning file is linked.
+These terms describe the state and execution contracts used across Fleet. For the data relationships behind them, see [data models](reference--data-models) and [sessions and Turns](primitives--sessions-and-turns).
 
 | Term | Meaning |
 | --- | --- |
-| **RLM (Recursive LM)** | A DSPy recursive REPL agent (`dspy.RLM`) that alternates LM calls with Python execution in an interpreter. Never RAG or `dspy.Retrieve`. See `src/fleet_rlm/rlm/`. |
-| **Turn** | One user request and its assistant response, executed as a single API call over SSE. See [Sessions and turns](primitives--sessions-and-turns). |
-| **Run** | The concrete execution backing a Turn, including claim, preparation, RLM execution, and commit. See [Runs and claims](primitives--runs-and-claims). |
-| **Claim** | The atomic fencing decision that binds a client (idempotency key) to at most one active Run. Applied through one `transition_claim()` seam in `src/fleet_rlm/chat/run_claim.py`. |
-| **Run ownership** | Centralized holder for a claimed Run's lifetime state, receipts, and settlement (P21; `src/fleet_rlm/chat/run_ownership.py`, `run_runtime_owner.py`). |
-| **Interpreter Lease** | Borrowed interpreter execution context used by the RLM; Daytona admission bounds acquiring or active leases (`src/fleet_rlm/daytona/admission.py`). |
-| **Sandbox Lease** | Object owning one Daytona sandbox's confirmed creation and deletion with typed cleanup receipts (`src/fleet_rlm/daytona/sandbox_lease.py`). |
-| **Workspace Volume Scope** | The `workspaces/<workspace_id>` subpath mounted for all durable user files, memory, attachments, and artifacts. |
-| **Session Workspace** | Immediate private files under `sessions/{session_id}/workspace/`, independent of Turn Commit; edited through host-mediated workspace tools. |
-| **Workspace Memory** | Workspace-wide `memory/MEMORIES.md` log with v1/v3 records, edited through `remember`/edit/forget tools; every Turn gets a bounded 4 KiB digest. See `src/fleet_rlm/daytona/workspace_memory.py`. |
-| **Attachment** | User-uploaded bytes staged into the volume before metadata commits; referenced by runs. |
-| **Artifact** | Committed deliverable content published at Turn Commit from private Artifact Candidates. |
-| **Artifact Candidate** | Private run output staged for promotion; only Turn Commit publishes it (`src/fleet_rlm/artifacts/`). |
-| **Memory Candidate** | Autonomous learning proposal recorded in host run state; promoted post-commit via the crash-recoverable outbox (P23). |
-| **Committed Turn** | The only replay source: versioned durable record of a Turn's parts (`src/fleet_rlm/sessions/committed_turn.py`). |
-| **AssistantPart** | Closed Pydantic discriminated union for durable assistant content (`src/fleet_rlm/sessions/assistant_parts.py`). |
-| **RuntimeEvent** | Transport-neutral event emitted during a turn; projected to SSE by `src/fleet_rlm/api/sse.py`. |
-| **Canonical event** | Closed semantic event vocabulary (`src/fleet_rlm/events/canonical.py`) that both live and durable wire shapes adapt into (P24). |
-| **Idempotency-Key** | Required request header for `POST /api/sessions/{id}/turns`; binds retries to the same Run. |
-| **SyncBridgeDispatcher** | The explicit, allowlisted async-to-sync seam exposed only to DSPy's synchronous `CodeInterpreter.execute()` path (`src/fleet_rlm/daytona/dspy_sync_bridge.py`). |
-| **Workspace Agent** | Versioned program installed into the sandbox with a fail-closed handshake; runs constrained filesystem/memory operations locally (P22; `src/fleet_rlm/daytona/workspace_agent.py`). |
-| **Broker** | HTTP-in-sandbox tool transport: pure source generation (`broker_source.py`) plus poller/fulfiller (`http_broker.py`). |
-| **Profile** | Named runtime policy in `config/fleet.toml` selecting environment, LLM roles, limits, tracing. See [Profiles and policy](features--profiles-and-policy). |
-| **Fail-closed** | Design rule: missing prerequisites (provider, handshake, profile) abort startup/execution instead of degrading. |
-| **GEPA** | DSPy signature optimizer; used only in the offline optimization lane (`src/fleet_rlm/optimization/`, `scripts/optimize/`). |
-| **Prime Oolong** | The long-context benchmark lane (`make benchmark-oolong`). |
-| **BYOK** | Bring-your-own-key: deployments never leak server-level secrets to authenticated users; see [BYOK](features--byok). |
-| **Fail settlement** | Lifecycle path that records a failed run durably without committing a Turn. |
-| **Result snapshot** | Private commit-gated `result.json` derivative of a successful Run; not an Artifact or API resource (`src/fleet_rlm/result_snapshot.py`). |
-| **Progressive disclosure** | Skill loading model: bounded cards at startup, full `SKILL.md` on invocation, resources after the body. See `src/fleet_rlm/skills/`. |
-| **`session_context`** | Bounded per-Turn context payload injected into every Signature request. |
-| **Trajectory reconciliation** | Post-completion use of the native RLM trajectory to fill live-observation gaps for the stream and durable record. |
-| **Freshness guard / drift checks** | Repo hygiene lanes (`make check-docs`, `make check-codebase-tree`) that keep docs, contracts, and ownership maps aligned. |
+| **User** | The deterministic local actor namespace represented by `TurnAccess` in `src/fleet_rlm/sessions/models.py`. |
+| **Workspace** | The tenant boundary that owns Sessions, Attachments, Artifacts, Skills, files, Projects, and Memory. |
+| **Session** | A durable conversation container with ordered committed Turns and a checkpoint version. |
+| **Turn** | One user input and its eventual assistant result. A Turn advances history only after durable commit. |
+| **Run** | One execution attempt for a Turn. It carries the idempotency key, claim, heartbeat, cancellation state, and outcome. |
+| **Claim** | A lease-like ownership record that prevents two workers from executing the same live Run. |
+| **Checkpoint** | The Session history version used to bind a Run. Commit increments it atomically. |
+| **PreparedTurn** | The `src/fleet_rlm/chat/preparation.py` value containing validated inputs, capabilities, history, and acquired resources for one Run. |
+| **Runtime Event** | A typed, transport-neutral event such as `run.started`, `rlm.reasoning`, `tool.completed`, or `status`, defined in `src/fleet_rlm/rlm/events.py`. |
+| **Prelude chunk** | A transient `data-status` SSE chunk emitted while a Turn is being claimed and prepared. It is not durable history. |
+| **RLM** | DSPy's Recursive Language Model program. Fleet invokes native `dspy.RLM` through `src/fleet_rlm/rlm/program.py`. |
+| **Native iteration** | One DSPy RLM action/REPL step. It is separate from Fleet recursive delegation depth. |
+| **Semantic LM call** | A native RLM `llm_query` or `llm_query_batched` operation counted against the native LM-call budget. |
+| **Recursive child** | A fresh iterative RLM invoked through `rlm_query` or Root-only `rlm_query_batched`. Direct children run at native depth one. |
+| **Sub-LM fallback** | A bounded semantic query used when a child cannot create another native recursive Sandbox. |
+| **Interpreter Lease** | The ownership handle that keeps a Daytona Interpreter available through execution and finalization. |
+| **Workspace Volume** | The mounted Daytona storage boundary for Attachments, Artifacts, files, Projects, and Memory. |
+| **Skill Card** | Bounded discoverable metadata for a Skill. Full instructions and resources load progressively through host-mediated Tools. |
+| **Attachment** | A durable user-provided input with metadata and private bytes. |
+| **Artifact Candidate** | A private output created during a Run. It becomes a public Artifact only after validation and successful Turn Commit. |
+| **Workspace Memory** | Explicit user-directed state stored in `memory/MEMORIES.md`, separate from Session History. |
+| **Taint** | A runtime condition that prevents safe reuse, causing the resident Session runtime or provider resources to rotate. |
+| **Canonical stream** | The closed public SSE vocabulary and terminal ordering consumed by the TUI. |

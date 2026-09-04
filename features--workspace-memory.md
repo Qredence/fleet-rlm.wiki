@@ -1,5 +1,5 @@
 # Workspace memory
-Active contributors: Zachary BENSALEM
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
@@ -16,7 +16,7 @@ learning.
 
 The canonical store is a markdown log. Each record is one line of the form
 `- [ISO-UTC] **Category** <!-- id:8hex source:... updated:... [supersedes:...] -->: learning`,
-with three accepted shapes defined in `src/fleet_rlm/files/memory_models.py`:
+with three accepted shapes defined in `src/fleet_rlm/workspace/models.py`:
 
 - v1 rows have no metadata comment. They derive a stable id from their canonical text (plus an
   occurrence suffix for exact duplicates, so repeated legacy rows stay separately pageable).
@@ -27,7 +27,7 @@ with three accepted shapes defined in `src/fleet_rlm/files/memory_models.py`:
   A supersession edge must target one existing active record and cannot self-reference; a
   superseded row stays in the log but leaves the active view.
 
-`WorkspaceMemoryToolHost` in `src/fleet_rlm/files/memory_tools.py` exposes the user-facing tool
+`WorkspaceMemoryToolHost` in `src/fleet_rlm/workspace/memory.py` exposes the user-facing tool
 surface: `read_workspace_memory` (bounded tail read), `remember` and its back-compat alias
 `update_workspace_memory`, `list_memories` (chronological pages, limit up to 256, cursor is a
 memory id), `search_memories` (deterministic lexical ranking over the active view, capped at 32
@@ -46,7 +46,7 @@ results with a 256-byte query bound), `edit_memory` (replace one learning in pla
   (`validate_workspace_memory_record`).
 
 On top of the tools, every Turn receives an automatic digest:
-`read_workspace_memory_injection_digest` in `src/fleet_rlm/daytona/workspace_memory.py` composes
+`read_workspace_memory_injection_digest` in `src/fleet_rlm/workspace/memory.py` composes
 up to 4 KiB (`WORKSPACE_MEMORY_INJECTION_TAIL_BYTES`) of whole canonical records into the Turn's
 `session_context` as the `workspace_memory tail`. It takes up to four lexically relevant matches
 against the request text first, then the newest active records, deduplicated by id, degrading to a
@@ -56,7 +56,7 @@ malformed lines.
 
 All durable mutations run through the mounted Workspace Agent (`memory_append`, `memory_edit`,
 `memory_delete`, `memory_migrate` operations in
-`src/fleet_rlm/daytona/workspace_agent_runtime.py`) with the same capability-ordered publication
+`src/fleet_rlm/daytona/workspace_agent/runtime.py`) with the same capability-ordered publication
 fallbacks as workspace files: atomic `os.replace`, direct `O_TRUNC` overwrite, then
 unlink-and-recreate with best-effort restoration of prior bytes on failure.
 
@@ -85,10 +85,10 @@ graph TD
 
 | File | Role |
 |---|---|
-| `src/fleet_rlm/files/memory_models.py` | Record shapes v1/v2/v3, validation, parsing, digest, store protocol |
-| `src/fleet_rlm/files/memory_tools.py` | Tool host: read, remember, list, search, edit, forget, event views |
-| `src/fleet_rlm/daytona/workspace_memory.py` | Daytona store, per-Turn injection digest, legacy migration |
-| `src/fleet_rlm/daytona/workspace_agent_runtime.py` | In-Sandbox memory operations with lock and inode fencing |
+| `src/fleet_rlm/workspace/models.py` | Record shapes v1/v2/v3, validation, parsing, digest, store protocol |
+| `src/fleet_rlm/workspace/memory.py` | Tool host: read, remember, list, search, edit, forget, event views |
+| `src/fleet_rlm/workspace/memory.py` | Daytona store, per-Turn injection digest, legacy migration |
+| `src/fleet_rlm/daytona/workspace_agent/runtime.py` | In-Sandbox memory operations with lock and inode fencing |
 
 See [Workspace memory](systems--workspace-memory) for the systems-level store design, and
 [Workspace files](features--workspace-files) for the shared mounted-agent machinery.

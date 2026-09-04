@@ -1,5 +1,5 @@
 # Workspace files
-Active contributors: Zachary BENSALEM
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
@@ -15,25 +15,25 @@ candidate.
 ## How it works
 
 Every Turn binds two hosts into `dspy.Tool` wrappers. `WorkspaceToolHost` in
-`src/fleet_rlm/files/workspace_tools.py` exposes seven tools over one authorized
+`src/fleet_rlm/workspace/workspace.py` exposes seven tools over one authorized
 `SessionWorkspaceFS`: `list_workspace_files` and `read_workspace_text` are paged (limit 1-100 with
 an opaque `after` cursor for lists; `max_chars` 1-10000 with a base64 JSON `next_cursor` for
 reads), `stat_workspace_file` returns bounded metadata, `write_workspace_text` (with an
 `overwrite` flag, refusing existing files otherwise), `append_workspace_text`,
 `delete_workspace_path`, and `edit_workspace_text`. `ProjectToolHost` in
-`src/fleet_rlm/files/project_tools.py` mirrors the same surface minus append, bound to one
+`src/fleet_rlm/workspace/projects.py` mirrors the same surface minus append, bound to one
 `SessionWorkspaceFS` rooted at `projects/`: `list_project_files`, `stat_project_file`,
 `read_project_text`, `write_project_text`, `delete_project_path`, `edit_project_text`. Project
 paths must name `projects/<slug>/<path>` (a redundant leading `projects/` is tolerated); the first
-segment passes through `validate_project_slug` in `src/fleet_rlm/files/volume_paths.py`. Scratch
+segment passes through `validate_project_slug` in `src/fleet_rlm/workspace/paths.py`. Scratch
 belongs in the Session Workspace; durable cross-Session deliverables belong in a Project.
 
 Mutation preconditions are the interesting part. `edit_workspace_text`,
 `delete_workspace_path`, and their Project variants accept an optional `expected_sha256`, and the
 write/append adapters accept one too. The compare-and-mutate sequence does not happen on the
-host: `src/fleet_rlm/daytona/workspace_fs.py` forwards each operation to
+host: `src/fleet_rlm/workspace/storage.py` forwards each operation to
 `run_workspace_agent_async`, which executes the stdlib-only program in
-`src/fleet_rlm/daytona/workspace_agent_runtime.py` inside the mounted I/O Sandbox. That agent
+`src/fleet_rlm/daytona/workspace_agent/runtime.py` inside the mounted I/O Sandbox. That agent
 opens the target with `O_NOFOLLOW`, takes an exclusive `flock` on the file inode, revalidates
 device/inode/size identity after locking, and only then compares the checksum and mutates. There
 is no host-side read-then-write gap, so no cross-Sandbox TOCTOU window.
@@ -67,7 +67,7 @@ graph LR
   WA -->|atomic replace / O_TRUNC / recreate| VOL
 ```
 
-Separately, `FileToolHost.publish_workspace_artifact` in `src/fleet_rlm/files/tools.py` stages an
+Separately, `ArtifactToolHost` in `src/fleet_rlm/artifacts/tools.py` stages an
 existing Workspace file as a private Artifact Candidate: it re-reads the bytes, verifies an
 optional `expected_sha256` with `hmac.compare_digest`, and appends to the Run's candidate ledger.
 Turn Commit remains the only publication boundary; see
@@ -89,11 +89,12 @@ Turn Commit remains the only publication boundary; see
 
 | File | Role |
 |---|---|
-| `src/fleet_rlm/files/workspace_tools.py` | Session Workspace tool host, error mapping, event views |
-| `src/fleet_rlm/files/project_tools.py` | Projects-root tool host with slug-validated paths |
-| `src/fleet_rlm/files/tools.py` | Attachment reads and workspace Artifact Candidate staging |
-| `src/fleet_rlm/daytona/workspace_fs.py` | Async + sync `SessionWorkspaceFS` adapters over the mounted Volume |
-| `src/fleet_rlm/daytona/workspace_agent_runtime.py` | In-Sandbox stdlib agent: locking, compare+mutate, fallback publication |
+| `src/fleet_rlm/workspace/workspace.py` | Session Workspace tool host, error mapping, event views |
+| `src/fleet_rlm/workspace/projects.py` | Projects-root tool host with slug-validated paths |
+| `src/fleet_rlm/artifacts/tools.py` | Workspace Artifact Candidate staging |
+| `src/fleet_rlm/attachments/tools.py` | Attachment read tools |
+| `src/fleet_rlm/workspace/storage.py` | Async + sync `SessionWorkspaceFS` adapters over the mounted Volume |
+| `src/fleet_rlm/daytona/workspace_agent/runtime.py` | In-Sandbox stdlib agent: locking, compare+mutate, fallback publication |
 
 See [Files and workspace](systems--files-workspace) for the systems-level model and volume
 layout, and [Attachments](features--attachments) for the upload side.

@@ -1,5 +1,5 @@
 # Sessions and history
-Active contributors: Zachary BENSALEM
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
@@ -55,7 +55,7 @@ Older committed messages stay behind the `read_session_history` tool for Runs th
 ## Integration points
 
 - [Turn pipeline](turn-pipeline/index.md) — `RunLifecycle.finish()` commits the `CommittedTurn` through the claim store in one atomic transaction.
-- [Canonical events](features--canonical-events) — the part types mirror the closed 20-kind RuntimeEvent vocabulary from `src/fleet_rlm/events/canonical.py`.
+- [Canonical events](features--canonical-events) — the part types mirror the closed 20-kind RuntimeEvent vocabulary from `src/fleet_rlm/rlm/events.py`.
 - [Artifacts](systems--artifacts) — committed `ArtifactPart` values reference promoted artifacts by id and checksum.
 - Persistence — the SQL catalog implementing `SessionCatalog` lives in `src/fleet_rlm/persistence/repositories/`; see [Persistence](systems--persistence).
 - The TUI hydrates durable turns from the same committed parts; see [Fleet TUI](applications--fleet-tui).

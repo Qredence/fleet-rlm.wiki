@@ -1,6 +1,6 @@
 # Artifact publication
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
@@ -30,7 +30,7 @@ commit window it validates the whole candidate batch through
 which rejects candidates with wrong ownership, duplicate ids or locations,
 identical staging and durable paths, traversal-shaped paths, sizes outside
 1 byte to the configured cap (`max_artifact_bytes`, default 10 MiB in
-`src/fleet_rlm/config.py`), or malformed checksums. Only after the full
+`src/fleet_rlm/config/loader.py`), or malformed checksums. Only after the full
 batch validates does the lifecycle:
 
 1. read each staged candidate through a bounded `RunArtifactSink`;

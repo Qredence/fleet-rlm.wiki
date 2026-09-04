@@ -1,8 +1,8 @@
 # Rendering
-
 Active contributors: Zachary BENSALEM, Zochory
 
-The rendering layer turns the `ConversationStore` state into terminal frames via `@earendil-works/pi-tui@0.84.0`. It is deliberately thin: no state lives here, only layout, per-message string rendering, caching, theming, and summarizers. The visual result is a monochrome operator timeline in an alternate-screen follow-end viewport.
+
+The rendering layer turns the `ConversationStore` state into terminal frames via `@earendil-works/pi-tui@0.84.2`. It is deliberately thin: no state lives here, only layout, per-message string rendering, caching, theming, and summarizers. The visual result is a monochrome operator timeline in an alternate-screen follow-end viewport.
 
 ## Purpose
 

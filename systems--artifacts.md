@@ -1,5 +1,5 @@
 # Artifacts
-Active contributors: Zachary BENSALEM
+Active contributors: Zachary BENSALEM, Zochory
 
 ## Purpose
 
@@ -31,11 +31,11 @@ The HTTP surface is `src/fleet_rlm/api/routes/artifacts.py` (metadata and conten
 | `RunArtifactSink` (Protocol) | `src/fleet_rlm/artifacts/promotion.py` | Bounded byte read/write/remove scoped to one acquired Run environment. |
 | `LocalArtifactCatalog` | `src/fleet_rlm/artifacts/local_catalog.py` | Atomic local blob store; blob plus `.meta.json` written through tempfile + `os.replace` under a lock. |
 | `ArtifactReader` | `src/fleet_rlm/artifacts/reader.py` | Authorized, checksum-verified reads of committed metadata and content. |
-| `WorkspaceArtifactBlobGateway` | `src/fleet_rlm/artifacts/workspace_storage.py` | Reads artifact bytes from mounted Workspace Volume storage. |
+| `WorkspaceArtifactBlobGateway` | `src/fleet_rlm/workspace/storage.py` | Reads artifact bytes from mounted Workspace Volume storage. |
 
 ## How it works
 
-During a Run, the host `FileToolHost` in `src/fleet_rlm/files/tools.py` stages candidate bytes privately inside the Run scope and records an `ArtifactCandidate` per publication. `RunLifecycle.finish()` in `src/fleet_rlm/chat/run_lifecycle.py` owns promotion: `ArtifactPromotion.validate` checks the whole batch (ownership ids match the access/session/run, unique ids, unique and distinct staging/durable paths, size within the 10 MiB default cap, valid 64-hex checksum, paths free of `..`, backslashes, and NUL), then the lifecycle reads staged bytes back through the `RunArtifactSink`, verifies length and SHA-256, writes them to the durable path, and passes `PromotedArtifact` values into the atomic Turn commit. The commit writes the artifact metadata row and the committed `ArtifactPart` together, so publication and history advance in one transaction.
+During a Run, the host `ArtifactToolHost` in `src/fleet_rlm/artifacts/tools.py` stages candidate bytes privately inside the Run scope and records an `ArtifactCandidate` per publication. `RunLifecycleService.finish()` in `src/fleet_rlm/chat/run_lifecycle.py` owns promotion: the promotion service checks ownership ids, unique identifiers and paths, byte limits, checksums, and path safety, then reads staged bytes back through the artifact sink, verifies length and SHA-256, writes them to the durable path, and passes `ArtifactRef` values into the atomic Turn commit. The commit writes artifact metadata and the committed Artifact part together, so publication and history advance in one transaction.
 
 ```mermaid
 graph TD
@@ -55,7 +55,7 @@ graph TD
 
 Reads are integrity-checked twice. `ArtifactReader.content()` reauthorizes the requester, reads the blob through the `ArtifactBlobGateway`, and rejects the result if the byte length or SHA-256 does not match the committed metadata; a mismatch surfaces as `ArtifactNotFoundError`, so corrupted bytes are never a successful download. The routes set `ETag` to the quoted checksum and `X-Content-Type-Options: nosniff`.
 
-Orphan-byte GC eligibility follows from the two-phase design. Durable bytes are written before the metadata commit; a crash between the byte write and the commit can leave orphan bytes, but never a public row, because an artifact row only exists with a committed Turn and only a committed Turn references durable paths. Such orphans are GC-eligible, swept best-effort by `cleanup_orphan_bytes` in `src/fleet_rlm/daytona/workspace_gateway.py`, launched as a deferred post-readiness task in `src/fleet_rlm/composition/daytona.py` so it never blocks startup.
+Orphan-byte GC eligibility follows from the two-phase design. Durable bytes are written before the metadata commit; a crash between the byte write and the commit can leave orphan bytes, but never a public row, because an artifact row only exists with a committed Turn and only a committed Turn references durable paths. Such orphans are GC-eligible, swept best-effort by `cleanup_orphan_bytes` in `src/fleet_rlm/workspace/storage.py`, launched as a deferred post-readiness task in `src/fleet_rlm/composition/live.py` so it never blocks startup.
 
 ## Integration points
 
@@ -68,9 +68,9 @@ Orphan-byte GC eligibility follows from the two-phase design. Durable bytes are 
 ## Entry points for modification
 
 - Candidate validation or size policy: `src/fleet_rlm/artifacts/promotion.py` and `src/fleet_rlm/artifacts/safety.py`.
-- Blob/catalog storage or Volume mirroring: `src/fleet_rlm/artifacts/local_catalog.py` and `src/fleet_rlm/artifacts/workspace_storage.py`.
+- Blob/catalog storage or Volume mirroring: `src/fleet_rlm/artifacts/local_catalog.py` and `src/fleet_rlm/workspace/storage.py`.
 - Read integrity or error mapping: `src/fleet_rlm/artifacts/reader.py` (a storage failure must stay `ArtifactStorageError`; never leak raw exceptions to clients).
-- Staging during the Run: `src/fleet_rlm/files/tools.py` (`FileToolHost`).
+- Staging during the Run: `src/fleet_rlm/artifacts/tools.py` (`ArtifactToolHost`).
 
 ## Key source files
 
@@ -81,4 +81,4 @@ Orphan-byte GC eligibility follows from the two-phase design. Durable bytes are 
 | `src/fleet_rlm/artifacts/local_catalog.py` | Atomic local blob store plus reader/blob adapters. |
 | `src/fleet_rlm/artifacts/reader.py` | Authorized, integrity-checked artifact reads. |
 | `src/fleet_rlm/artifacts/safety.py` | Kind, title, size, and content validation (10 MiB default cap). |
-| `src/fleet_rlm/artifacts/workspace_storage.py` | Volume-backed artifact blob reads. |
+| `src/fleet_rlm/workspace/storage.py` | Volume-backed artifact blob reads. |

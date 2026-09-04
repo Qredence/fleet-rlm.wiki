@@ -28,13 +28,13 @@ make test
 ```
 
 `make test` runs `tests/unit/backend`, `tests/unit/scripts`, `tests/contracts/backend`,
-`tests/unit/test_litellm_invariant.py`, and `tests/e2e` with the marker expression
+`tests/freeze`, `tests/unit/test_litellm_invariant.py`, and `tests/e2e` with the marker expression
 `not live_llm and not live_daytona and not benchmark and not db`. Two things make this lane safe to
 run anywhere:
 
-- `PYTEST_ISOLATED` masks local live credentials by exporting empty `FLEET_DAYTONA_API_KEY`,
-  `FLEET_OPENAI_API_KEY`, `FLEET_LLM_BASE_URL`, and `FLEET_DATABASE_URL`, so a local `.env` cannot
-  silently select provider composition.
+- `PYTEST_ISOLATED` clears the legacy Daytona/OpenAI references, the configured LLM base URL, and
+  database URL for the default lane. Tests still install the explicit credential-free composition
+  from `src/fleet_rlm/composition/testing.py`; the fast lane does not infer a live provider.
 - Parallelism is capped at two xdist workers: `-n auto --maxprocesses=2`, overridable only on a
   runner with verified capacity via `make test PYTEST_XDIST_MAX_WORKERS=<count>`.
 
@@ -109,6 +109,5 @@ exact candidate SHA, verifies provider cleanup and secret isolation, and must be
 same-SHA CI, local release, and human attestations before promotion. Select the intended profile
 through `[config] default_profile` first (shipped default is `daytona-recursive`); see
 `docs/reference/profile-matrix.md` for required provider values. Historical receipts do not prove a
-later tip. A live lifecycle benchmark via `make benchmark-oolong` or
-`scripts/benchmark_daytona_lifecycle.py` selects per-Turn lifecycle only when create-through-first-
-execution p95 is at or below ten seconds across twenty measured sandboxes with full cleanup.
+later tip. The live lifecycle benchmark is `make benchmark-daytona-lifecycle`; the native
+whole-value context benchmark is `make benchmark-native-long-context`.

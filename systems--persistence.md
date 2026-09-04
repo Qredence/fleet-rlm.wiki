@@ -1,6 +1,6 @@
 # Persistence
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
@@ -95,7 +95,7 @@ Delivery itself is Volume-owned; SQLite tracks recovery state only.
 
 ```mermaid
 graph LR
-  Coord[TurnCoordinator / lifecycle] -->|begin/commit/cancel| Store[SqlAlchemyRunStateStore]
+  Coord[TurnRuntime / lifecycle] -->|begin/commit/cancel| Store[SqlAlchemyRunStateStore]
   Store -->|pure policy| Policy[decide_claim_transition]
   Policy --> Store
   Store --> ORM[RunRow / TurnRow / ArtifactRow]
@@ -112,7 +112,7 @@ graph LR
 - [Composition](systems--composition) builds engines through `create_async_engine_from_url`,
   requires `ensure_database_compatible` before installing the inventory, and
   wires `SqlAlchemyRunStateStore` / `InMemoryRunStateStore` into
-  `RunLifecycleService` and `TurnCoordinator`.
+  `RunLifecycleService` and `TurnRuntime`.
 - [Turn pipeline](turn-pipeline/index.md) calls `begin`, `transition_claim`,
   `commit`, and `request_cancel` through `RunLifecycle`.
 - [Composition](systems--composition) `install_daytona_composition` feeds the outbox
@@ -134,7 +134,7 @@ graph LR
 - Recovery behavior: `repositories/run_liveness.py` (fencing, recovery owner
   CAS) and `turns.py.reconcile_settling`.
 - Outbox policy: `repositories/memory_promotion_intents.py` (backoff, caps);
-  delivery logic lives in `src/fleet_rlm/daytona/memory_outbox_reconcile.py`
+  delivery logic lives in `src/fleet_rlm/workspace/memory.py`
   (see [Daytona runtime](daytona-runtime/index.md)).
 - Engine settings (pooling, timeouts): `database.py`.
 
@@ -145,7 +145,7 @@ graph LR
 | `src/fleet_rlm/persistence/models.py` | Full SQLAlchemy schema and invariants |
 | `src/fleet_rlm/persistence/database.py` | Async engine/session helpers and head-compat gate |
 | `src/fleet_rlm/persistence/repositories/turns.py` | In-memory and SQL Run state facades |
-| `src/fleet_rlm/persistence/repositories/memory_promotion_intents.py` | P23 outbox with CAS claim fencing |
+| `src/fleet_rlm/persistence/repositories/outbox.py` | Memory-promotion outbox with CAS claim fencing |
 | `src/fleet_rlm/persistence/repositories/run_final_state.py` | Commit/settlement transitions for both stores |
 | `src/fleet_rlm/persistence/repositories/run_liveness.py` | Fencing, heartbeat, recovery ownership |
 | `src/fleet_rlm/persistence/repositories/session_catalog.py` | Session read projections |

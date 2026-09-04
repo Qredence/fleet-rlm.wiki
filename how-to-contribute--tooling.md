@@ -1,92 +1,70 @@
 # Tooling
 
-Build and development tooling: package management, linters, code generators, check scripts, and CI. Usage details for the test lanes are in [Testing](how-to-contribute--testing) and the branch/PR mechanics in
-[Development workflow](how-to-contribute--development-workflow).
+
+The repository uses uv for Python, pnpm for the terminal client, Ruff and ty
+for static checks, Make targets for repeatable validation, and CI workflows
+for release and live-provider lanes.
 
 ## Python toolchain
 
-The backend is a uv-managed workspace, package `fleet-rlm` 0.7.1, Python 3.11–3.13, with
-`src/fleet_rlm/` as the sole package root (`pyproject.toml`). Dev tooling comes from
-`uv sync --all-extras --dev`. Console entry points are `fleet` and `fleet-rlm`
-(`fleet_rlm.cli.main`).
+The backend package is `fleet-rlm` `0.7.6`, supports Python 3.11 through 3.13,
+and uses `src/fleet_rlm/` as its package root. Install development tools with
+`uv sync --all-extras --dev`. Console entry points are `fleet` and
+`fleet-rlm`.
 
-- **Ruff** (lint + format, `uv run ruff check`): line length 120, target `py311`. Selected rule
-  families: `F` (pyflakes), `E`/`W` (pycodestyle), `I` (isort, `fleet_rlm` first-party with
-  `dspy`/`daytona` as known third-party), `N` (pep8-naming), `B` (bugbear), `UP` (pyupgrade),
-  `A` (builtins), `Q` (quotes, double), `T20` (print; allowed in `scripts/**` and bundled Skill
-  scripts), `ARG`, `RUF`, `SIM`, `LOG`. pydocstyle (`D`) is configured with the Google convention
-  but deliberately not selected.
-- **ty** (`uv run ty check src`): typechecks `src` only; `tests/` and `scripts/` are excluded, as
-  is `src/fleet_rlm/daytona/workspace_agent_runtime.py`, which is remote-loaded source rather than
-  host-styled code.
-- **pre-commit**: `make precommit-install` installs pre-commit and pre-push hooks;
-  `make precommit-run` runs against all files.
-- **deptry** (`make check-deps`) and **pip-audit + bandit** (`make check-security`) cover
-  dependency and security hygiene.
+- Ruff runs lint and format checks.
+- `uv run ty check src` type-checks application code.
+- `make check-deps` runs deptry.
+- `make check-security` runs pip-audit and bandit.
+- `make precommit-run` runs repository hooks.
 
 ## Makefile inventory
 
-The `Makefile` groups targets under `make help`:
+The main targets are:
 
-- Setup: `install`, `install-dev`, `install-all` (uv sync variants).
-- Development: `dev` (`fleet web`), `format`, `format-check`, `lint`, `typecheck`.
-- Testing: `test`, `test-unit`, `test-contract`, `test-daytona-cov`, `test-db`,
-  `benchmark-oolong`, `benchmark-native-long-context`.
-- Quality: `check`, `check-release`, `check-docs`, `check-security`, `check-deps`,
-  `check-codebase-tree`, `api-check`, `api-sync`, `stream-check`, `stream-sync`, `tui-check`.
-- Build and release: `build`, `build-release`, `release`.
-- Cloud: `cloud-preflight` (verifies the FastAPI entrypoint boots).
-- Utility: `daytona-snapshot-create`, `daytona-snapshot-check`, `profile-matrix`, `clean`,
-  `precommit-install`, `precommit-run`, `cli`.
+- setup: `install`, `install-dev`, `install-all`;
+- development: `dev`, `format`, `format-check`, `lint`, `typecheck`;
+- tests: `test`, `test-unit`, `test-contract`, `test-packaging`, `test-db`,
+  `test-daytona-cov`;
+- live benchmarks: `benchmark-daytona-lifecycle`,
+  `benchmark-native-long-context`;
+- quality: `check`, `check-release`, `check-docs`, `check-security`,
+  `check-deps`, `check-codebase-tree`, `check-dependency-boundaries`,
+  `api-check`, `stream-check`, and `tui-check`;
+- generation: `api-sync`, `stream-sync`, `profile-matrix`;
+- provider/release: `daytona-snapshot-create`, `daytona-snapshot-check`,
+  `build`, `build-release`, and `release`.
 
-## Generators in scripts/
+`make check` is the broad local gate. It runs lint, format, type checks,
+non-live coverage, API/TUI checks, dependency-boundary checks, and docs checks.
 
-All generators are invoked through Make; `scripts/README.md` inventories them.
+## Generators
 
-- `scripts/openapi_tools.py` (`generate` / `check`): produces `openapi.yaml` and the TUI HTTP types
-  `tools/fleet-tui/src/generated/openapi.ts`; `make api-sync` regenerates, `make api-check` verifies.
-- `scripts/generate_tui_chunk_validation.py`: produces
-  `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`, also under `make api-sync`.
-- `scripts/generate_stream_fixture.py`: owns the TUI turn-stream fixture
-  (`make stream-sync` / `make stream-check`).
-- `scripts/generate_profile_matrix.py` (`generate` / `check`): derives
-  `docs/reference/profile-matrix.md` from the TOML profiles; `make profile-matrix` regenerates and
-  `make check-docs` verifies drift.
-- Benchmarks and live proofs: `scripts/benchmarks/run_prime_oolong.py`,
-  `scripts/benchmark_daytona_lifecycle.py`, `scripts/live_daytona_verify.py`, plus the live phase
-  verifiers and `scripts/daytona_snapshot.py` for the immutable Snapshot contract.
+- `scripts/openapi_tools.py` owns `openapi.yaml` and generated TUI HTTP types.
+- `scripts/generate_tui_chunk_validation.py` owns generated stream validation.
+- `scripts/generate_stream_fixture.py` owns the TUI turn-stream fixture.
+- `scripts/generate_profile_matrix.py` derives the policy matrix from
+  `config/fleet.toml`.
+- `scripts/validate_release.py` checks release hygiene, metadata, and wheel
+  contents.
 
-## Check scripts
-
-Enforcement scripts under `scripts/`, wired into `make check`:
-
-- `scripts/check_codebase_tree.py` (`make check-codebase-tree`): enforces the import boundaries
-  declared in `docs/reference/codebase-map.md`.
-- `scripts/check_docs_quality.py` and `scripts/check_harness_engineering.py`
-  (`make check-docs`): documentation quality and agent-harness engineering invariants.
-- `scripts/check_agents_md_freshness.py` (`make check-release`): AGENTS.md files stay fresh and
-  describe the current checkout.
-- `scripts/validate_release.py` (`hygiene`, `metadata`, `wheel` subcommands): release metadata and
-  wheel-content validation behind `make check-release` and `make build-release`.
+Do not hand-edit generated contracts under
+`tools/fleet-tui/src/generated/`; use the root generation targets.
 
 ## CI
 
-Two systems share enforcement:
-
-- **GitHub Actions** (`.github/workflows/`): `check-dspy-pin.yml` (daily cron plus PR guard
-  verifying the locked `dspy` version is still installable from PyPI), `live-benchmark.yml`
-  (manual live backend tests with `FLEET_LIVE=1` and secret-provided credentials),
-  `release.yml` (PyPI release with version preflight and trusted publishing).
-- **CircleCI** (`.circleci/`): `config.yml` plus `deploy.yml`, `rollback.yml`, `test-suites.yml`.
-  The `ci` workflow runs `quality` (release, docs, security, dependency, `api-check`, and
-  `stream-check` on a Node-bearing image), `lint-typecheck`, `test-unit`, `test-e2e`,
-  `daytona-coverage`, lightweight Python 3.11/3.12 compatibility jobs, and the `tui` job. Opt-in
-  PyPI deploy uses Smart Deployments with rollback support.
+GitHub Actions contains the manual live benchmark and release workflows.
+CircleCI runs the main quality, lint/type, backend test, coverage, compatibility,
+TUI, deployment, and rollback configuration. PyPI publishing is opt-in.
 
 ## TUI toolchain
 
-`tools/fleet-tui/package.json` pins pnpm 10.33.2 as package manager and requires Node 22.19+.
-Scripts: `pnpm test` (vitest 4.1.10), `pnpm typecheck` (`tsc --noEmit`, TypeScript 5.9.3),
-`pnpm lint` and `pnpm format:check` (biome 2.5.8), `pnpm start` (tsx launcher), and
-`pnpm bench:tui` (`src/tui/transcript.bench.ts`) for large-transcript render cost. Generated client
-types come from openapi-typescript 7.13.0 via `scripts/openapi_tools.py`, never by hand.
+`tools/fleet-tui/package.json` requires Node `>=22.19.0` and pins pnpm
+`11.15.1`. Runtime packages include `@earendil-works/pi-tui` `0.84.2` and
+`highlight.js` `10.7.3`. Development tools include Biome `2.5.8`,
+TypeScript `5.9.3`, tsx `4.23.1`, openapi-typescript `7.13.0`, and Vitest
+`4.1.10`.
+
+Use `make tui-check` for the complete client lane. It runs API and stream
+checks, format/lint/type checks, and the Vitest suite from
+`tools/fleet-tui/`.

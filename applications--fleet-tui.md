@@ -1,8 +1,8 @@
 # Fleet TUI
-
 Active contributors: Zachary BENSALEM, Zochory
 
-The Fleet TUI (`tools/fleet-tui/`) is the only maintained user interface for Fleet RLM. The previous web frontend was removed; there is no browser runtime, no React, and no alternative client protocol. The TUI is a TypeScript application (Node ≥ 22.19, pnpm 10.33.2) built on `@earendil-works/pi-tui@0.84.0` as its only renderer.
+
+The Fleet TUI (`tools/fleet-tui/`) is the only maintained user interface for Fleet RLM. The previous web frontend was removed; there is no browser runtime, no React, and no alternative client protocol. The TUI is a TypeScript application (Node ≥ 22.19, pnpm 11.15.1) built on `@earendil-works/pi-tui@0.84.2` as its only renderer.
 
 ## Purpose
 
@@ -12,7 +12,7 @@ Operators drive Fleet through this client: create or resume a Session, submit a 
 
 ```text
 tools/fleet-tui/
-├── package.json                  # pi-tui 0.84.0, highlight.js 10.7.3, vitest 4, biome 2.5.8
+├── package.json                  # pi-tui 0.84.2, highlight.js 10.7.3, vitest 4, biome 2.5.8
 ├── AGENTS.md                     # ownership table and constraints
 └── src/
     ├── cli.ts                    # node entry point: parse args, open TTY, hydrate, start
@@ -61,7 +61,7 @@ tools/fleet-tui/
 
 ```mermaid
 graph LR
-    CLI[src/cli.ts] --> APP[application.ts]
+    CLI[tools/fleet-tui/src/cli.ts] --> APP[tools/fleet-tui/src/tui/application.ts]
     APP --> STORE[store.ts ConversationStore]
     APP --> RC[runner.ts RunController]
     RC --> API[fleet-api-client.ts]
@@ -83,7 +83,7 @@ graph LR
 ## Integration points
 
 - Backend SSE contract: `src/fleet_rlm/api/sse.py` is the single owner of the public AI SDK UI v1 stream projection; the TUI's `tools/fleet-tui/src/sse.ts` is the strictest consumer and throws mid-stream on any shape violation. See [SSE transport contract](api--sse-stream).
-- Canonical vocabulary: `tools/fleet-tui/src/tui/canonical.ts` mirrors `src/fleet_rlm/events/canonical.py` event for event. See [Canonical semantic events and unified reducer (P24)](features--canonical-events).
+- Canonical vocabulary: `tools/fleet-tui/src/tui/canonical.ts` mirrors `src/fleet_rlm/rlm/events.py` event for event. See [Canonical semantic events and unified reducer (P24)](features--canonical-events).
 - Turn submission: `POST /api/sessions/{id}/turns` with an `Idempotency-Key` header generated per submission (`crypto.randomUUID()`), asserted against the `x-vercel-ai-ui-message-stream: v1` header.
 - Cancellation: `PUT /api/runs/{runId}/cancellation`, driven by `RunController.cancelAndWait()`; a pre-stream cancel restores the draft to the editor.
 - Artifact download: `GET /api/artifacts/{id}/content` with content-length + ETag integrity verification and temp-file/fsync/rename atomicity in `tools/fleet-tui/src/cli-core.ts`.
@@ -93,7 +93,7 @@ graph LR
 
 - New slash command: `registerCommand()` in `tools/fleet-tui/src/tui/commands.ts`; help text and autocomplete pick it up automatically.
 - New message kind or render behavior: extend `Message` in `tools/fleet-tui/src/tui/store.ts`, the reducer in `tools/fleet-tui/src/tui/turn-reducer.ts`, and `renderMessage` in `tools/fleet-tui/src/tui/message-renderer.ts`.
-- New SSE chunk type: change must land in `src/fleet_rlm/api/ui_stream.py` and `src/fleet_rlm/api/sse.py` first, then `make api-sync` regenerates `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`; both `src/generated/` files are generated and must never be hand-edited.
+- New SSE chunk type: change must land in `src/fleet_rlm/api/ui_stream.py` and `src/fleet_rlm/api/sse.py` first, then `make api-sync` regenerates `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`; both `tools/fleet-tui/src/generated/` files are generated and must never be hand-edited.
 - Validation lane: `make tui-check` (api-check + biome format:check + lint + tsc + vitest).
 
 ## Key source files

@@ -1,6 +1,6 @@
 # Runs and claims
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
@@ -8,7 +8,7 @@ A Run is one execution attempt for a Turn; a Claim is the durable, fenced
 ownership of that Run. This page catalogs the claim vocabulary: the pure
 transition policy in `src/fleet_rlm/chat/run_claim.py`, the in-process
 authority and cleanup primitives in `src/fleet_rlm/chat/run_authority.py`,
-`src/fleet_rlm/chat/run_ownership.py`, and `src/fleet_rlm/chat/run_cleanup.py`,
+`src/fleet_rlm/chat/run_ownership.py`, and `src/fleet_rlm/runtime/cleanup.py`,
 and the persistence-side claim/liveness/final-state helpers under
 `src/fleet_rlm/persistence/repositories/`. Runtime flows are documented in
 [turn pipeline ownership](systems--turn-pipeline--ownership) and
@@ -26,7 +26,7 @@ and the persistence-side claim/liveness/final-state helpers under
 | `RunAuthority` | `src/fleet_rlm/chat/run_authority.py` | Run-local gate with a single `revoke()` flip. Commit and host-mediated tool effects check it; losing the durable claim revokes authority. |
 | `ClaimHeartbeat` | `src/fleet_rlm/chat/run_ownership.py` | Owned `asyncio.Task` plus a `lost` event signalling claim loss. |
 | `shield_cleanup` / `stop_heartbeat` / `consume_task_exception` | `src/fleet_rlm/chat/run_ownership.py` | Complete owned cleanup even under repeated cancellation; cancel and drain heartbeats; swallow stray task exceptions. |
-| `RunCleanupSupervisor` | `src/fleet_rlm/chat/run_cleanup.py` | Bounded detached-cleanup inventory (`max_jobs = 8` default) that holds strong task ownership until cleanup really finishes; `RunCleanupUnavailableError` fails closed when full. |
+| `RunCleanupSupervisor` | `src/fleet_rlm/runtime/cleanup.py` | Bounded detached-cleanup inventory (`max_jobs = 8` default) that holds strong task ownership until cleanup really finishes; `RunCleanupUnavailableError` fails closed when full. |
 
 ## Vocabulary of the claim protocol
 
@@ -89,7 +89,7 @@ Both the in-memory and SQL facades share exactly one pure policy through
 | `src/fleet_rlm/chat/run_claim.py` | Pure claim transition policy |
 | `src/fleet_rlm/chat/run_authority.py` | Run-local revocable authority |
 | `src/fleet_rlm/chat/run_ownership.py` | Heartbeat ownership + shielded cleanup |
-| `src/fleet_rlm/chat/run_cleanup.py` | Bounded detached cleanup supervisor |
+| `src/fleet_rlm/runtime/cleanup.py` | Bounded detached cleanup supervisor |
 | `src/fleet_rlm/persistence/repositories/run_claim_decisions.py` | Replay/conflict/fencing decisions |
 | `src/fleet_rlm/persistence/repositories/run_liveness.py` | Heartbeat, cancel-mark, recovery ownership |
 | `src/fleet_rlm/persistence/repositories/run_final_state.py` | Commit/settlement transitions |

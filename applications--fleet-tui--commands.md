@@ -1,6 +1,6 @@
 # Commands
-
 Active contributors: Zachary BENSALEM, Zochory
+
 
 The command surface covers three things: slash commands registered in `tools/fleet-tui/src/tui/commands.ts`, the keybinding layer, and the non-interactive CLI paths (artifact download) in `tools/fleet-tui/src/cli-core.ts`. Submission, cancellation, and the active Run belong to `RunController` in `tools/fleet-tui/src/tui/runner.ts`.
 

@@ -1,83 +1,104 @@
 # Interpreter contract
-
 Active contributors: Zachary BENSALEM, Zochory
+
 
 ## Purpose
 
-`src/fleet_rlm/rlm/dspy_interpreter_contract.py` is a small module that holds Fleet's explicit knowledge of DSPy 3.3.x's custom-interpreter injection and `FinalOutput` protocol. It exists so the rules of that protocol are written down once, in code owned by Fleet, instead of being scattered through the Daytona adapter. The concrete interpreter implementation lives behind the Daytona boundary; this page covers the contract side, and [Daytona interpreter and broker](systems--daytona-runtime--interpreter-and-broker) covers the sandbox side.
+Fleet's certified DSPy seam is split between
+`src/fleet_rlm/rlm/_dspy_compat.py` and the Daytona implementation. The
+compatibility module records the exact injection, `CodeInterpreter`, and
+`FinalOutput` behavior. `src/fleet_rlm/daytona/interpreter.py` and
+`src/fleet_rlm/daytona/broker.py` implement it without letting DSPy own the
+interpreter lifecycle.
 
 ## Directory layout
 
-```
+```text
 src/fleet_rlm/rlm/
-└── dspy_interpreter_contract.py   # inject/FinalOutput protocol constants and helpers
+└── _dspy_compat.py       # DSPy probes, bindings, FinalOutput, corrective adapter
 
-Cross-cutting counterpart:
 src/fleet_rlm/daytona/
-├── dspy_sync_bridge.py            # sync view over async Daytona SDK objects
-├── interpreter.py                 # Daytona CodeInterpreter adapter (implements this contract)
-└── broker_source.py / http_broker.py  # host tool transport into the sandbox
+├── broker.py             # sync bridge, HTTP broker, SUBMIT mediation
+├── interpreter.py        # DaytonaCodeInterpreter and execution backends
+├── interpreter_output.py # bounded stdout and repair projection
+└── errors.py             # sanitized provider failure mapping
 ```
 
 ## Key abstractions
 
-| Type / function | File | One-line description |
-|---|---|---|
-| `CodeInterpreter` (re-export) | `src/fleet_rlm/rlm/dspy_interpreter_contract.py` | DSPy's public interpreter surface: `tools`, `start`, `execute`, `shutdown` |
-| `FinalOutput` (re-export) | `src/fleet_rlm/rlm/dspy_interpreter_contract.py` | DSPy's pinned terminate signal for a successful `SUBMIT` |
-| `initial_tools_registered()` / `mark_tools_registered()` | `src/fleet_rlm/rlm/dspy_interpreter_contract.py` | The two legal values of the `_tools_registered` flag across inject cycles |
-| `needs_tool_reinjection()` | `src/fleet_rlm/rlm/dspy_interpreter_contract.py` | True when the adapter must re-register host tools and SUBMIT this cycle |
-| `copy_output_fields()` | `src/fleet_rlm/rlm/dspy_interpreter_contract.py` | Deep-copies signature output metadata so interpreter state never aliases Fleet data |
-| `wrap_final_output()` / `is_final_output()` | `src/fleet_rlm/rlm/dspy_interpreter_contract.py` | Wrap a SUBMIT payload as `FinalOutput`, and detect one coming out of `execute()` |
-| `PUBLIC_FINAL_OUTPUT_LABEL` | `src/fleet_rlm/rlm/dspy_interpreter_contract.py` | Bounded public stand-in (`"FINAL submitted"`) for raw final output text |
+| Type / function | File | Description |
+| --- | --- | --- |
+| `CodeInterpreter` / `FinalOutput` | `src/fleet_rlm/rlm/_dspy_compat.py` | Re-exported DSPy public protocol types used by Fleet's adapter. |
+| `copy_output_fields()` | `src/fleet_rlm/rlm/_dspy_compat.py` | Copies output metadata before it enters interpreter state. |
+| `needs_binding_refresh()` | `src/fleet_rlm/rlm/_dspy_compat.py` | Detects a new execution-tool generation or an unready broker. |
+| `wrap_final_output()` / `is_final_output()` | `src/fleet_rlm/rlm/_dspy_compat.py` | Create and recognize the typed final-output sentinel. |
+| `DaytonaCodeInterpreter` | `src/fleet_rlm/daytona/interpreter.py` | Caller-owned `CodeInterpreter` implementation with bounded execution. |
+| `SyncBridgeDispatcher` | `src/fleet_rlm/daytona/broker.py` | Posts SDK coroutines from the DSPy worker to the composition loop. |
+| `DaytonaHttpToolBroker` | `src/fleet_rlm/daytona/broker.py` | Mediates host tools and typed `SUBMIT` through the Sandbox preview. |
 
 ## How it works
 
-### The inject seam
+### Injection
 
-Stock `dspy.RLM` in the 3.3 line probes custom interpreters during `_inject_execution_context` with exactly three touches:
+The certified DSPy release probes a custom interpreter when execution begins:
 
-1. `interpreter.tools.update(execution_tools)` — the interpreter must accept tool re-registration at any time, not just at startup.
-2. If `hasattr(interpreter, "output_fields")`, DSPy assigns signature output metadata; Fleet adapters store an independent copy (`copy_output_fields()`).
-3. If `hasattr(interpreter, "_tools_registered")`, DSPy sets `_tools_registered = False`, forcing a reinjection cycle.
+1. `interpreter.tools.update(execution_tools)` re-registers the current host
+   tools.
+2. `output_fields` receives a copy of signature output metadata when the
+   interpreter exposes that attribute.
+3. `_tools_registered` is reset when present so the next action rebinds tools.
 
-`needs_tool_reinjection(tools_registered=..., http_broker_ready=...)` encodes when the adapter must re-register host tools and SUBMIT: whenever the flag is false, or the HTTP broker has not yet been started for this reinjection cycle. This is why the version pin in `assert_dspy_version()` (see [DSPy contract](systems--rlm-runtime--dspy-contract)) exists: these attribute names and probe order are verified against DSPy 3.3 sources and could change silently in another minor line.
+`needs_binding_refresh()` tracks the generation and broker readiness without
+duplicating DSPy's native history. The release guard in
+`_dspy_compat.py` protects these exact names and ordering.
 
 ### Caller-owned lifecycle
 
-Native RLM construction never accepts an interpreter. Fleet invokes `await rlm.acall(interpreter, **named_inputs)` with the interpreter as the first positional argument, and Fleet or the child lease owns `shutdown()`; DSPy must not shut the interpreter down. The runner enforces this by refusing to pass positional arguments for anything that is not exactly `dspy.RLM` (`_native_call_args` in `src/fleet_rlm/rlm/runner.py`), and `build_native_rlm()` installs a fail-closed `interpreter_factory` so a missing interpreter surfaces as `RLMConfigError` rather than a silently created DSPy default interpreter.
+`build_native_rlm()` installs `daytona_provider_contract` as a fail-closed
+factory. Fleet invokes `await rlm.acall(interpreter, **named_inputs)` and the
+Turn or child runtime closes the interpreter. DSPy never shuts down the
+provider runtime.
 
-Deterministic test doubles stay keyword-only substitutes: they never receive the positional interpreter, which keeps private tests credential-free while exercising the same keyword input validation.
-
-### Sync bridge
-
-DSPy's interpreter port is synchronous, while Fleet's Daytona composition owns async `AsyncSandbox` objects on the uvicorn loop. `SyncBridgeDispatcher` in `src/fleet_rlm/daytona/dspy_sync_bridge.py` is the explicit transport bridge: each composition owns exactly one dispatcher, worker threads post SDK coroutines to the registered service loop and block until they settle. The dispatcher's identity-checked `clear_loop()` prevents one composition from tombstoning another's loop, and the registered loop never performs nested synchronous waits, so posted coroutines are always serviced. This is a sync view, not a Daytona synchronous client stack; provider authority stays async.
+The Daytona SDK is async and loop-affine while the DSPy interpreter port is
+synchronous. `SyncBridgeDispatcher` posts SDK work to the composition loop
+with `asyncio.run_coroutine_threadsafe`. Calls made from the owning loop fail
+fast instead of deadlocking. The dispatcher is composition-owned and its
+identity-checked teardown prevents one composition from invalidating another.
 
 ### Corrective feedback
 
-The interpreter returns bounded corrective feedback instead of stopping on recoverable mistakes (policy stated in `src/fleet_rlm/AGENTS.md` and `docs/how-to-guides/dspy-integration.md`, implemented in the Daytona interpreter):
-
-- Empty or oversized intermediate code returns a direct repair message with no backend execution.
-- A repeated identical action producing the same result returns one bounded repair ("Repeated interpreter action produced no progress. Choose a different action, use the existing output, or call SUBMIT"). A second consecutive identical repeat raises `RunNoProgressError` from `src/fleet_rlm/rlm/errors.py`, which terminates the Turn with the public message "Turn stopped after repeated tool calls made no progress". Any different action resets the counter, so the model always keeps at least one bounded recovery step.
+`DaytonaCodeInterpreter` returns bounded repair feedback for empty or oversized
+code and repeated no-progress actions. A second consecutive identical
+no-progress action raises `RunNoProgressError`. Intermediate output is
+head-tail truncated, and the private `SUBMIT` frame is omitted from public
+stdout. Provider errors are mapped through
+`src/fleet_rlm/daytona/errors.py`.
 
 ## Integration points
 
-- Consumed by the runner's invocation path; see [RLM runtime](systems--rlm-runtime).
-- Implemented on the provider side by the Daytona interpreter and broker; see [Daytona interpreter and broker](systems--daytona-runtime--interpreter-and-broker).
-- Final-output text is masked to `PUBLIC_FINAL_OUTPUT_LABEL` during trajectory projection in `src/fleet_rlm/rlm/trajectory_projection.py`; see [Events and tools](systems--rlm-runtime--events-and-tools).
+- `RLMRunner` drives `acall` and supplies the interpreter; see
+  [RLM runtime](systems--rlm-runtime).
+- Daytona provisioning supplies the Sandbox and broker; see
+  [Daytona runtime](systems--daytona-runtime).
+- Public projection is reconciled in
+  [Events and tools](systems--rlm-runtime--events-and-tools).
 
 ## Entry points for modification
 
-- Protocol change in a future DSPy version: update the attribute probes documented at the top of `src/fleet_rlm/rlm/dspy_interpreter_contract.py` together with `assert_dspy_version()` and the Daytona adapter.
-- Corrective-feedback policy: the repair/no-progress thresholds sit in the Daytona interpreter (`src/fleet_rlm/daytona/interpreter.py`); the terminal error type is `RunNoProgressError` in `src/fleet_rlm/rlm/errors.py`.
-- Bridge behavior: `SyncBridgeDispatcher` in `src/fleet_rlm/daytona/dspy_sync_bridge.py`.
+- Update `_dspy_compat.py` and the exact version guard for a DSPy change.
+- Update interpreter limits and repair behavior in
+  `src/fleet_rlm/daytona/interpreter.py`.
+- Update broker wire or bridge behavior in
+  `src/fleet_rlm/daytona/broker.py`.
+- Keep public output projection in `interpreter_output.py` and the Runtime
+  Event contract synchronized.
 
 ## Key source files
 
-| File | Why it matters |
-|---|---|
-| `src/fleet_rlm/rlm/dspy_interpreter_contract.py` | Single home for the inject/FinalOutput protocol |
-| `src/fleet_rlm/daytona/dspy_sync_bridge.py` | Sync-to-async transport bridge for the interpreter port |
-| `src/fleet_rlm/daytona/interpreter.py` | Concrete interpreter implementing the contract |
-| `src/fleet_rlm/rlm/dspy_contract.py` | `build_native_rlm` fail-closed factory and observer binding |
-| `docs/how-to-guides/dspy-integration.md` | Narrative description of the same contract |
+| File | Role |
+| --- | --- |
+| `src/fleet_rlm/rlm/_dspy_compat.py` | Certified DSPy injection and final-output contract |
+| `src/fleet_rlm/daytona/broker.py` | Sync/async bridge and host-tool broker |
+| `src/fleet_rlm/daytona/interpreter.py` | DSPy-facing code interpreter |
+| `src/fleet_rlm/daytona/interpreter_output.py` | Bounded stdout and repair projection |
+| `src/fleet_rlm/daytona/errors.py` | Sanitized provider failures |

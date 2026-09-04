@@ -1,4 +1,5 @@
 # Primitives
+Active contributors: Zachary BENSALEM, Zochory
 
 Primitives are the shared domain objects of fleet-rlm: the closed, validated
 value types that the FastAPI backend, the persistence layer, and the TUI all humor
@@ -10,9 +11,9 @@ adapts into them instead of defining its own vocabulary.
 |--------|-------------------|------------------|------|
 | Sessions and turns | `SessionRecord`, `TurnInput`, `CommittedTurn`, the 13-member `AssistantPart` union | `src/fleet_rlm/sessions/` | [Sessions and turns](primitives--sessions-and-turns) |
 | Runs and claims | `ClaimState`, `ClaimCommand`, `decide_claim_transition`, `RunAuthority`, idempotency-key/heartbeat/fence vocabulary | `src/fleet_rlm/chat/run_claim.py` | [Runs and claims](primitives--runs-and-claims) |
-| Artifacts and attachments | `AttachmentRef`, `ArtifactCandidate`, `ArtifactRef`, `VolumePaths`, Workspace Memory records | `src/fleet_rlm/files/`, `src/fleet_rlm/artifacts/` | [Artifacts and attachments](primitives--artifacts-and-attachments) |
+| Artifacts and attachments | `AttachmentRef`, `ArtifactCandidate`, `ArtifactRef`, `VolumePaths`, Workspace Memory records | `src/fleet_rlm/workspace/`, `src/fleet_rlm/artifacts/` | [Artifacts and attachments](primitives--artifacts-and-attachments) |
 | Skills and profiles | `SkillCard`, `SkillManifest`, `SkillSelectionRef`, `config/fleet.toml` profile blocks | `src/fleet_rlm/skills/`, `config/fleet.toml` | [Skills and profiles](primitives--skills-and-profiles) |
-| Runtime events | The 20-kind canonical event union (`turn_start` … `structured_result`) | `src/fleet_rlm/events/canonical.py` | [Runtime events](primitives--runtime-events) |
+| Runtime events | The 20-kind canonical event union (`turn_start` … `structured_result`) | `src/fleet_rlm/rlm/events.py` | [Runtime events](primitives--runtime-events) |
 | Sandbox bindings | `SandboxBinding`, provider-neutral volume subpaths | `src/fleet_rlm/runtime/bindings.py` | [Sessions and turns](primitives--sessions-and-turns#runtime-bindings) |
 
 ## Reading order

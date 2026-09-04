@@ -1,13 +1,13 @@
 # Canonical events
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
 Before P24 (`feat(events)`, PR #463), the live SSE stream and the durable-reload
 path each shipped their own wire shapes, and casing or wrapper compatibility
 leaked into downstream rendering code. P24 introduced one closed canonical
-semantic event vocabulary, defined in `src/fleet_rlm/events/canonical.py`, that
+semantic event vocabulary, defined in `src/fleet_rlm/rlm/events.py`, that
 every Turn-flow consumer shares. Both wire projections (live SSE chunks and
 durable reload parts) adapt INTO that vocabulary, and the adaptation, with all
 of its snake_case/camelCase aliases and envelope shapes, exists only in the
@@ -16,7 +16,7 @@ adapters.
 ## How it works
 
 The vocabulary is a closed, discriminated set of 20 event kinds, enumerated in
-`CANONICAL_EVENT_KINDS` in `src/fleet_rlm/events/canonical.py`:
+`CANONICAL_EVENT_KINDS` in `src/fleet_rlm/rlm/events.py`:
 
 - Run and Turn lifecycle: `turn_start`, `turn_status`, `turn_finish`,
   `turn_cancelled`, `error`, plus the adapter-provided `turn_context`
@@ -30,7 +30,7 @@ The vocabulary is a closed, discriminated set of 20 event kinds, enumerated in
 Every kind is a strict Pydantic model built on `CanonicalEventModel`
 (`extra="forbid"`), so unknown fields are rejected at the adapter boundary
 rather than silently ignored downstream.
-`src/fleet_rlm/events/canonical.py` also provides
+`src/fleet_rlm/rlm/events.py` also provides
 `canonical_event_from_json` and `canonical_event_to_json` for strict
 round-tripping with top-level `None` values omitted.
 
@@ -50,7 +50,7 @@ graph LR
 
 ## Integration points
 
-- Backend: `src/fleet_rlm/api/canonical_wire.py` is the only module allowed to
+- Backend: `src/fleet_rlm/api/ui_stream.py` is the only module allowed to
   resolve wire-format compatibility (snake_case aliases, camelCase keys like
   `traceId`, wrapper shapes, synthesized stream ids). Downstream code never
   re-reads a wire-shaped key.
@@ -70,8 +70,8 @@ graph LR
 
 | Path | Role |
 |------|------|
-| `src/fleet_rlm/events/canonical.py` | Closed 20-kind canonical event schema, strict validation, JSON round-trip |
-| `src/fleet_rlm/api/canonical_wire.py` | Sole backend adapter from each stable wire format into canonical events |
+| `src/fleet_rlm/rlm/events.py` | Closed 20-kind canonical event schema, strict validation, JSON round-trip |
+| `src/fleet_rlm/api/ui_stream.py` | Sole backend adapter from each stable wire format into canonical events |
 | `tools/fleet-tui/src/tui/canonical.ts` | TUI TypeScript mirror of the vocabulary |
 | `tools/fleet-tui/src/tui/live-adapter.ts` | Live SSE chunk → canonical adapter |
 | `tools/fleet-tui/src/tui/durable-adapter.ts` | Durable reload parts → canonical adapter |

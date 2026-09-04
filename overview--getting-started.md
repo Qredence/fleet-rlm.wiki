@@ -1,16 +1,8 @@
 # Getting started
 
-Prerequisites, installation, configuration, and first-run verification for Fleet RLM.
+Fleet RLM needs Python 3.11, 3.12, or 3.13, `uv`, Node 22.19 or newer, and `pnpm` for the terminal client. The shipped runtime is Daytona-backed and uses an OpenAI-compatible Chat Completions endpoint. See [configuration](reference--configuration) before starting the service.
 
-## Prerequisites
-
-- **Python 3.11–3.13** with [`uv`](https://docs.astral.sh/uv/) for dependency management
-- **Node 22.19+** with **pnpm** (for the terminal client)
-- **Daytona credentials** and an LLM provider endpoint for the selected profile
-  (the shipped default profile expects a Databricks AI Gateway)
-- A database: PostgreSQL for real use, or SQLite for local smoke runs
-
-## 1. Install
+## Install
 
 ```bash
 git clone https://github.com/Qredence/fleet-rlm.git
@@ -19,39 +11,38 @@ uv sync --all-extras --dev
 pnpm --dir tools/fleet-tui install --frozen-lockfile
 ```
 
-The TUI has its own pnpm workspace; `uv sync` does not install it.
+The Python package pins `dspy==3.3.1` and `daytona==0.207.0` in `pyproject.toml`. `src/fleet_rlm/rlm/_dspy_compat.py` fails closed if the installed DSPy version is not the certified release.
 
-## 2. Configure
+## Configure a local run
 
-Pick a runtime profile in [`config/fleet.toml`](../../config/fleet.toml) (`[config] default_profile`;
-shipped default is `daytona-recursive`), then export the provider and Daytona variables the policy names.
-The generated profile matrix in
-[`docs/reference/profile-matrix.md`](../../docs/reference/profile-matrix.md) lists the exact `FLEET_*`
-and provider variable names per profile.
+Choose `default_profile` in `config/fleet.toml`. The committed profile is `daytona-recursive`. Set the environment values named by that profile:
 
 ```bash
 export FLEET_DATABASE_URL='postgresql+asyncpg://...'
 export FLEET_DAYTONA_API_KEY='...'
-# Provider variables named by the profile, e.g.:
 export DATABRICKS_TOKEN='...'
-export FLEET_DATABRICKS_AI_GATEWAY_BASE_URL='https://<gateway>/v1'
+export FLEET_LLM_BASE_URL='https://<workspace-host>/ai-gateway/mlflow/v1'
+```
 
+The file declares names, not secret values. `src/fleet_rlm/config/loader.py` reads only the environment references in the selected policy. A custom OpenAI-compatible provider requires a local profile that changes the Root/Sub model, API-key environment name, and base URL environment name.
+
+Initialize the database explicitly:
+
+```bash
 uv run python scripts/db_init.py
 ```
 
-Startup never applies migrations automatically; initialize the database explicitly with
-`scripts/db_init.py` before serving. Only environment variables explicitly referenced by the selected
-policy supply secrets or endpoints — ambient variables are ignored.
+Startup does not run migrations automatically. Alembic owns the live schema; see [data models](reference--data-models).
 
-## 3. Run
+## Start Fleet
 
-Supervised backend + terminal (recommended for local development):
+The supervised command starts the backend and pi-tui:
 
 ```bash
 uv run fleet cli
 ```
 
-Backend only:
+To run only the backend:
 
 ```bash
 uv run fleet web
@@ -59,44 +50,46 @@ uv run fleet web
 uv run fleet-rlm serve-api --port 8000
 ```
 
-Resume a durable session:
+The default bind is loopback. `src/fleet_rlm/cli/main.py` requires `--allow-non-loopback-bind` before exposing the unauthenticated local API to a network interface.
 
-```bash
-uv run fleet cli -- --session <session-uuid>
-```
-
-Supervised backend logs live under `.fleet_rlm/logs/`; the API listens on port 8000 by default.
-
-## 4. Verify
-
-Before your first turn, probe Daytona connectivity with the opt-in disposable probe:
+Check Daytona before a first Turn:
 
 ```bash
 uv run fleet doctor daytona
 ```
 
-A profile mismatch fails fast: `fleet cli` requires a Daytona profile matching your credentials.
-Select profiles with `/profiles` in the TUI or edit `default_profile`, then restart.
+The doctor uses a labelled disposable Sandbox and emits sanitized diagnostic categories. It does not create Fleet domain rows.
 
-## 5. Validate changes
+## Resume a Session
+
+The TUI prints a durable Session UUID after creating one. Resume it with:
 
 ```bash
-make check            # lint, format, typecheck, tests, api-check, tui-check, docs checks
-make test             # fast pytest lane only (backend)
-cd tools/fleet-tui && pnpm test   # terminal client tests
+uv run fleet cli -- --session <session-uuid>
 ```
 
-Credentials-bearing live proofs live under `tests/live/backend/` and require explicit
-`FLEET_LIVE=1`; the default lanes mask local live credentials and use the private deterministic
-composition. See [Testing](how-to-contribute--testing).
+The standalone client can target an already running backend:
 
-## Troubleshooting
+```bash
+pnpm --dir tools/fleet-tui start -- --api-url http://127.0.0.1:8000
+```
 
-- **`fleet cli` refuses to start** — the selected profile does not match exported credentials;
-  run `uv run fleet doctor daytona` and check `default_profile`.
-- **Turn errors about API keys** — the runtime resolves only variables named by the policy; re-export
-  the names from the profile matrix, not generic provider variables.
-- **Terminal looks broken** — check your terminal's truecolor support; the TUI requires
-  `COLORTERM=truecolor` for its theme pipeline.
+## Validate changes
 
-See [Debugging](how-to-contribute--debugging) for log locations and common failures.
+The main non-live quality gate is:
+
+```bash
+make check
+```
+
+Focused commands are listed in `Makefile` and include `make api-check`, `make tui-check`, `make check-codebase-tree`, and `make check-dependency-boundaries`. Credentialed Daytona and database tests are explicit operator actions; they are not implied by the normal local gate. Read [testing](how-to-contribute--testing) for the test lanes.
+
+## Common setup failures
+
+| Symptom | Check |
+| --- | --- |
+| Missing provider or Daytona settings | Confirm the selected profile and its referenced environment names |
+| Database readiness failure | Run `uv run python scripts/db_init.py`, then inspect `/health/ready` |
+| Profile mismatch in the TUI | Use `/profiles`, save the desired profile, and restart Fleet |
+| Unsupported DSPy version | Re-run `uv sync --all-extras --dev` and inspect the lockfile |
+| Unsafe bind error | Keep the default loopback bind or explicitly pass `--allow-non-loopback-bind` |

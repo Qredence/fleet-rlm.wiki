@@ -1,6 +1,6 @@
 # BYOK
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
@@ -51,9 +51,9 @@ separate operator-owned auth layer.
 - Profile contract: [Profiles and policy](features--profiles-and-policy) covers profile
   shape and the `fleet.toml` schema.
 - Secret hygiene rules in code: `src/fleet_rlm/api/dependencies.py`
-  (`require_loopback_client`), `src/fleet_rlm/config.py` (env-var resolution
+  (`require_loopback_client`), `src/fleet_rlm/config/loader.py` (env-var resolution
   through profile references only), and the sanitized error paths under
-  `src/fleet_rlm/rlm/sanitize.py` and `src/fleet_rlm/observability/`.
+  `src/fleet_rlm/rlm/result.py` and `src/fleet_rlm/observability/`.
 - Organization-level threat model and reporting: [Security](security).
 
 ## Key source files
@@ -61,7 +61,7 @@ separate operator-owned auth layer.
 | Path | Role |
 |------|------|
 | `src/fleet_rlm/api/local_scope.py` | Deterministic single-user/single-workspace scope for the local BYOK API |
-| `src/fleet_rlm/config.py` | Strict TOML-profile settings; only policy-referenced env vars supply secrets |
+| `src/fleet_rlm/config/loader.py` | Strict TOML-profile settings; only policy-referenced env vars supply secrets |
 | `src/fleet_rlm/api/routes/settings.py` | Loopback-only non-secret policy read and patch |
 | `src/fleet_rlm/api/dependencies.py` | `require_loopback_client` dependency; route-level scope hand-off |
 | `README.md` | BYOK operator-facing guidance |

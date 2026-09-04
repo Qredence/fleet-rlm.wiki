@@ -1,107 +1,85 @@
 # Turn execution
-
 Active contributors: Zachary BENSALEM, Zochory
+
 
 ## Purpose
 
-A Turn is Fleet RLM's unit of conversation work: one user message answered by
-one fresh recursive language model run inside an isolated Daytona sandbox.
-This page describes what happens from the moment a client POSTs a turn until
-the stream closes. Implementation detail for each stage lives in
-[systems/turn-pipeline](../systems/turn-pipeline/); the transport contract
-lives in [api/sse-stream](api--sse-stream).
+A Turn is one user request processed by one claimed Run and one fresh native
+DSPy `3.3.1` RLM invocation. The backend streams typed evidence over SSE,
+commits only after successful settlement, and releases provider resources
+through the same ownership path.
 
 ## How it works
 
-A client requests a Turn with `POST /api/sessions/{session_id}/turns` and a
-required `Idempotency-Key` header
-(`src/fleet_rlm/api/routes/turns.py`). The route returns an SSE response
-immediately and opens the Run inside the stream generator, so claim and
-preparation failures project as closed `error` + `finish` chunks instead of
-changed HTTP statuses. The stages are:
+The client sends `POST /api/sessions/{session_id}/turns` with an
+`Idempotency-Key`. `src/fleet_rlm/api/routes/turns.py` validates the request
+and projects the asynchronous `OpenedTurnStream`. `TurnRuntime` in
+`src/fleet_rlm/chat/turn_runtime.py` then:
 
-1. **Validation.** FastAPI validates `CreateTurnRequest` (text, attachment
-   ids, skill selections) and the route builds an `OpenTurnCommand` with the
-   deterministic local user/workspace scope
-   (`src/fleet_rlm/api/dependencies.py`).
-2. **Claim.** `TurnCoordinator.open_owned` hands the command to
-   `RunLifecycle.begin()`, which either replays a matching prior request or
-   atomically claims a new Run; a second concurrent Turn on the same session
-   fails with "A Turn is already running". See
-   [Idempotency and cancellation](features--idempotency-cancellation).
-3. **Preparation.** `DefaultRunPreparer`
-   (`src/fleet_rlm/chat/run_preparation.py`) assembles bounded context,
-   tools, skills, staged attachments, and the Daytona sandbox environment.
-   While preparation runs, the route emits repeating transient
-   `data-status` (phase=preparation) prelude chunks as heartbeats.
-4. **Execution.** `RLMRunner` (`src/fleet_rlm/rlm/runner.py`) builds one
-   fresh native DSPy 3.3.x `dspy.RLM` per Turn through
-   `src/fleet_rlm/rlm/dspy_contract.py` and drives it against a
-   caller-owned Daytona interpreter. Root turns may use native
-   `llm_query`/`llm_query_batched` and bounded child RLMs
-   ([Recursive turns](features--recursive-turns)).
-5. **Streaming.** Reasoning, tool calls, interpreter code and output, text,
-   and status arrive as transport-neutral RuntimeEvents and are projected
-   onto the AI SDK UI v1 stream solely by `src/fleet_rlm/api/sse.py`.
-6. **Commit.** `RunLifecycle.finish()` writes the result snapshot, promotes
-   [Artifact candidates](features--artifacts-publication), and performs the atomic
-   Turn Commit. `TurnCoordinator` then settles the stream with exactly one
-   `run.completed` terminal, orders cleanup, and releases the sandbox lease.
+1. calls `RunLifecycle.begin()` to replay a committed request or claim a new
+   Run;
+2. starts the claim heartbeat and runs `DefaultRunPreparer` before stream
+   headers;
+3. sends the prepared `RLMExecutionContext` to the RLM runner;
+4. drains Runtime Events while watching claim loss;
+5. passes the `RLMOutcome` to `RunLifecycle.finish()` for Artifact promotion,
+   result-snapshot handling, and atomic Turn commit or failure settlement;
+6. emits the committed suffix and one terminal event, then closes the stream
+   and prepared resources.
 
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant API as API route (turns.py)
-    participant TC as TurnCoordinator
-    participant RP as RunPreparer
-    participant RR as RLMRunner / Daytona interpreter
-    participant RL as RunLifecycle
-    C->>API: POST turn + Idempotency-Key
-    API-->>C: SSE open, transient preparation prelude
-    API->>TC: open_owned(OpenTurnCommand)
-    TC->>RL: begin() replay or atomic claim
-    TC->>RP: prepare(context, tools, environment)
-    RP-->>TC: prepared Run environment
-    TC->>RR: execute fresh dspy.RLM
-    loop reasoning / tools / code / output
-        RR-->>API: RuntimeEvents
-        API-->>C: AI SDK UI v1 chunks
+    participant Client
+    participant Route as turns.py
+    participant Runtime as TurnRuntime
+    participant Life as RunLifecycle
+    participant Prep as DefaultRunPreparer
+    participant RLM as RLM runner
+
+    Client->>Route: POST turn + Idempotency-Key
+    Route->>Runtime: open(OpenTurnCommand)
+    Runtime->>Life: begin()
+    alt replay
+        Life-->>Runtime: CommittedRunReplay
+        Runtime-->>Client: replay SSE + terminal
+    else new claim
+        Runtime->>Prep: prepare(claim, deadline)
+        Prep-->>Runtime: PreparedTurn
+        Runtime->>RLM: stream(RLMExecutionContext)
+        RLM-->>Runtime: Runtime Events + RLMOutcome
+        Runtime->>Life: finish(outcome)
+        Life-->>Runtime: settlement receipt
+        Runtime-->>Client: live suffix + terminal + DONE
     end
-    RR-->>RL: finish() snapshot, artifact promotion, commit
-    RL-->>TC: committed result
-    TC-->>C: run.completed terminal + [DONE]
 ```
 
-## Error and timeout behavior
+The RLM runner builds one fresh `dspy.RLM` with a caller-owned Daytona
+interpreter. Root recursion and host tools stay within the policy budgets.
+Reasoning, code, output, and tool observations are projected into the
+transport-neutral event vocabulary before `src/fleet_rlm/api/sse.py` maps them
+to AI SDK UI v1 chunks.
 
-Open failures map to closed public messages ("Session not found",
-"Turn preparation timed out", "Turn is unavailable", and so on) via
-`_open_failure_message` in `src/fleet_rlm/api/routes/turns.py`; raw
-exceptions, stack traces, and provider details never reach the client.
-A preparation cancellation projects one `abort` chunk. Client disconnects
-are not turn failures: the ownership handle in
-`src/fleet_rlm/chat/run_runtime_owner.py` adopts the pending open and
-settles it, so a claim is never stranded.
+Preparation failures happen before headers where possible. After streaming
+starts, errors become closed public events, never late HTTP status changes.
+Claim loss revokes `RunAuthority`, blocks commit and host effects, and retains
+late cleanup until provider tasks settle.
 
 ## Integration points
 
-- [systems/turn-pipeline](../systems/turn-pipeline/) owns coordinator,
-  lifecycle, preparation, and ownership internals.
-- [systems/daytona-runtime](../systems/daytona-runtime/) supplies the
-  sandbox, interpreter, and tool broker.
-- [systems/rlm-runtime](../systems/rlm-runtime/) owns the DSPy contract and
-  recursion.
-- [Attachments](features--attachments) stage into the sandbox during preparation.
-- [systems/observability](systems--observability) attaches fail-soft
-  MLflow tracing and PostHog events without changing turn outcomes.
+- [Turn pipeline](systems--turn-pipeline) documents ownership.
+- [RLM runtime](systems--rlm-runtime) documents execution.
+- [SSE stream](api--sse-stream) documents the public wire contract.
+- [Idempotency and cancellation](features--idempotency-cancellation) documents
+  retries and durable cancellation.
+- [Daytona runtime](systems--daytona-runtime) owns the provider.
 
 ## Key source files
 
-| Path | Role |
+| File | Role |
 | --- | --- |
-| `src/fleet_rlm/api/routes/turns.py` | SSE route, prelude heartbeats, closed error projection |
-| `src/fleet_rlm/chat/turn_coordinator.py` | Stream orchestration, terminal ordering, cleanup |
-| `src/fleet_rlm/chat/run_lifecycle.py` | Begin/finish, commit, artifact promotion, settlement |
-| `src/fleet_rlm/chat/run_preparation.py` | Context, tools, environment assembly |
-| `src/fleet_rlm/rlm/runner.py` | Fresh `dspy.RLM` execution per Turn |
-| `src/fleet_rlm/api/sse.py` | Sole owner of the public SSE projection |
+| `src/fleet_rlm/api/routes/turns.py` | Turn route and public error projection |
+| `src/fleet_rlm/chat/turn_runtime.py` | Claim, stream, settlement, and cleanup orchestration |
+| `src/fleet_rlm/chat/preparation.py` | Prepared Turn construction |
+| `src/fleet_rlm/chat/run_lifecycle.py` | Durable commit and failure settlement |
+| `src/fleet_rlm/rlm/runtime.py` | Fresh native RLM execution |
+| `src/fleet_rlm/api/sse.py` | Runtime Event to SSE projection |

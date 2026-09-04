@@ -1,6 +1,6 @@
 # SSE pipeline
-
 Active contributors: Zachary BENSALEM, Zochory
+
 
 The SSE pipeline is the chain that turns one `POST /api/sessions/{id}/turns` response into store mutations in the Fleet TUI. It runs from the HTTP client through strict stream grammar enforcement, generated chunk validation, two wire adapters, one source-agnostic reducer, and two thin projection facades, ending in `store.dispatch`.
 
@@ -16,7 +16,7 @@ A Turn submission opens an AI SDK UI v1 SSE stream from the backend projector (`
 | Lifecycle | `streamFleetTurn`, `StreamLifecycle` | `tools/fleet-tui/src/fleet-turn-stream.ts` | One network retry; enforces start → parts → terminal → `[DONE]` |
 | Framing | `parseSSE`, `parseUIChunk` | `tools/fleet-tui/src/sse.ts` | Data-frame splitting; validates every chunk against generated tables |
 | Validation tables | `chunkTypes`, `dataFieldChecks` | `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts` | Generated from `openapi.yaml` by `scripts/generate_tui_chunk_validation.py`; never hand-edited |
-| Vocabulary | `CanonicalEvent` (20 kinds) | `tools/fleet-tui/src/tui/canonical.ts` | Closed semantic union mirrored from `src/fleet_rlm/events/canonical.py` |
+| Vocabulary | `CanonicalEvent` (20 kinds) | `tools/fleet-tui/src/tui/canonical.ts` | Closed semantic union mirrored from `src/fleet_rlm/rlm/events.py` |
 | Live adapter | `adaptLiveChunk` | `tools/fleet-tui/src/tui/live-adapter.ts` | SSE chunk → canonical events; owns all snake/camel and wrapper compat |
 | Durable adapter | `adaptDurableTurns` | `tools/fleet-tui/src/tui/durable-adapter.ts` | Committed `FleetTurn` parts → canonical events with positional ids |
 | Reducer | `TurnEventReducer` | `tools/fleet-tui/src/tui/turn-reducer.ts` | Canonical → `StoreEvent`; owns all accumulation, pairing, and dedupe state |
@@ -53,7 +53,7 @@ graph TD
 
 ### The P24 canonical-events redesign
 
-Before P24, live SSE chunks and durable reload parts each had their own projection code with duplicated fold state. P24 (`feat(events)`, #463) introduced the closed 20-kind `CanonicalEvent` union in `tools/fleet-tui/src/tui/canonical.ts`, mirroring `src/fleet_rlm/events/canonical.py`:
+Before P24, live SSE chunks and durable reload parts each had their own projection code with duplicated fold state. P24 (`feat(events)`, #463) introduced the closed 20-kind `CanonicalEvent` union in `tools/fleet-tui/src/tui/canonical.ts`, mirroring `src/fleet_rlm/rlm/events.py`:
 
 - `adaptLiveChunk` in `tools/fleet-tui/src/tui/live-adapter.ts` is the only place live wire compat is resolved: snake/camel aliases (`skill_id`/`skillId`), the wrapped `data-usage` payload, and `messageMetadata` keys (`delivery`, `traceId`, `durationMs`, `checkpointVersion`).
 - `adaptDurableTurns` in `tools/fleet-tui/src/tui/durable-adapter.ts` is the only place reload compat is resolved: camelCase `UIMessagePart` keys, unwrapped usage, merged `dynamic-tool` input/output states, and positional stream ids (`{turnId}:{index}`). Lifecycle edges (`turn_start`, `turn_status`, `turn_finish` semantics) are live-only by design; reload emits `turn_context` for run-id scoping and synthesizes a `warning` event carrying the `traceId` for assistant turns.
@@ -66,7 +66,7 @@ Before P24, live SSE chunks and durable reload parts each had their own projecti
 
 ## Integration points
 
-- Backend event source: `src/fleet_rlm/events/canonical.py` defines the vocabulary mirrored in `tools/fleet-tui/src/tui/canonical.ts` — see [Canonical semantic events and unified reducer (P24)](features--canonical-events).
+- Backend event source: `src/fleet_rlm/rlm/events.py` defines the vocabulary mirrored in `tools/fleet-tui/src/tui/canonical.ts` — see [Canonical semantic events and unified reducer (P24)](features--canonical-events).
 - Wire transport: `src/fleet_rlm/api/sse.py` — see [SSE transport contract](api--sse-stream) and [Live native streaming over SSE](features--native-streaming).
 - Stream consumer: `RunController` in `tools/fleet-tui/src/tui/runner.ts` feeds validated chunks into `LiveTurnProjector` and dispatches the resulting events; see [Commands](applications--fleet-tui--commands) for submission/cancellation behavior.
 - Rendered output: the store events feed the [Rendering](applications--fleet-tui--rendering) layer.

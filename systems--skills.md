@@ -1,6 +1,6 @@
 # Skills
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 
@@ -47,7 +47,7 @@ src/fleet_rlm/skills/
 ## How it works
 
 The bundled catalog holds exactly five Skills, each with a directory under
-`src/fleet_rlm/skills/bundled/<name>/` whose `SKILL.md` frontmatter declares
+`src/fleet_rlm/skills/bundled/` whose `SKILL.md` frontmatter declares
 `name`, `description`, `compatibility`, `metadata.version`, `metadata.affordances`,
 `allowed-tools`, and an optional `resources` list. The shipped set:
 

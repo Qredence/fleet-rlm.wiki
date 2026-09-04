@@ -1,6 +1,6 @@
 # Sessions and turns
+Active contributors: Zachary BENSALEM, Zochory
 
-Active contributors: Zachary BENSALEM
 
 ## Purpose
 

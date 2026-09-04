@@ -9,15 +9,13 @@ style rules in [Coding patterns and conventions](how-to-contribute--patterns-and
 
 ## Reading path
 
-Read in this order before your first change, from `docs/agent-harness/README.md`:
+Read in this order before your first change:
 
-1. [`AGENTS.md](../../AGENTS.md) — repository agent map, operating model, validation entry points.
-2. [`docs/agent-harness/feedback-loop.md`](../../docs/agent-harness/feedback-loop.md) — the local Codex loop.
-3. [`docs/agent-harness/architecture-invariants.md`](../../docs/agent-harness/architecture-invariants.md) — backend and generated-file rules.
-4. [`docs/reference/codebase-map.md`](../../docs/reference/codebase-map.md) — source layout and ownership map.
-5. [`docs/how-to-guides/testing-strategy.md`](../../docs/how-to-guides/testing-strategy.md) — validation lanes by change type.
-6. [`src/fleet_rlm/AGENTS.md`](../../src/fleet_rlm/AGENTS.md) for backend work, or
-   [`tools/fleet-tui/AGENTS.md`](../../tools/fleet-tui/AGENTS.md) for terminal-client work.
+1. `AGENTS.md` for the repository operating model and validation entry points.
+2. `scripts/codex_feedback_loop.py` for the local Codex loop.
+3. `docs/reference/source-layout.md` for source layout and ownership.
+4. `docs/how-to-guides/testing-strategy.md` for validation lanes by change type.
+5. `tools/fleet-tui/AGENTS.md` when changing the terminal client.
 
 Deeper guides override the root map for their directories; the closest applicable `AGENTS.md` to a
 file you edit is the one that governs it.
@@ -26,7 +24,7 @@ file you edit is the one that governs it.
 
 Tasks, PRDs, and planning for this repository live as local Markdown under `.scratch/`, which is
 gitignored on purpose. The conventions are defined in
-[`docs/agents/issue-tracker.md`](../../docs/agents/issue-tracker.md):
+`docs/agents/issue-tracker.md`:
 
 - One effort per directory: `.scratch/<effort>/`, with issues at
   `.scratch/<effort>/issues/<NN>-<slug>.md`.
@@ -36,23 +34,23 @@ gitignored on purpose. The conventions are defined in
   current specification.
 
 Triage state uses the standard label set from
-[`docs/agents/triage-labels.md`](../../docs/agents/triage-labels.md): `needs-triage`, `needs-info`,
+`docs/agents/triage-labels.md`: `needs-triage`, `needs-info`,
 `ready-for-agent`, `ready-for-human`, and `wontfix`. `ready-for-agent` means the ticket is fully
 specified and safe for an unattended agent; `ready-for-human` means judgment is required.
 
-Glossary and domain language come from [`docs/agents/domain.md`](../../docs/agents/domain.md):
+Glossary and domain language come from `docs/agents/issue-tracker.md`:
 `CONTEXT-MAP.md` is the root index, `CONTEXT.md` covers whole-product concepts, and
-`src/fleet_rlm/CONTEXT.md` owns backend terms (Turns, Runs, leases, Skill Cards, Attachment and
+`ARCHITECTURE.md` owns backend terms (Turns, Runs, leases, Skill Cards, Attachment and
 Artifact Candidates). Use these names consistently in issues, tests, and review comments.
 
 ## Architecture ground rules
 
-The rules in [`CONTRIBUTING.md`](../../CONTRIBUTING.md) that reviewers enforce mechanically:
+The rules in `CONTRIBUTING.md` that reviewers enforce mechanically:
 
 - Routes stay thin HTTP translators and retrieve runtime modules through
   `src/fleet_rlm/api/dependencies.py`; they never construct stores, engines, LMs, or provider clients.
 - Daytona SDK imports stay inside `src/fleet_rlm/daytona/`.
-- `RunLifecycle.finish()` owns Artifact publication and Turn Commit; `TurnCoordinator` owns stream
+- `RunLifecycle.finish()` owns Artifact publication and Turn commit; `TurnRuntime` owns stream
   settlement and cleanup.
 - Alembic owns live schema evolution; never add a startup `create_all` path.
 - No compatibility aliases, legacy backends, or a graphical frontend contract.
