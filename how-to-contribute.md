@@ -1,82 +1,59 @@
-# Contributing overview
+# Contributing
 
-Fleet RLM is a backend-first workspace: a FastAPI + SSE Python backend (`src/fleet_rlm/`) plus a
-maintained pi-tui terminal client (`tools/fleet-tui/`). There is no web frontend, no `/api/v1`, and
-no WebSocket surface; keep changes inside those boundaries. This page covers how work is picked up,
-how changes land, and what "done" means. Step-by-step workflow details live in
-[Development workflow](how-to-contribute--development-workflow), validation lanes in [Testing](how-to-contribute--testing), and the
-style rules in [Coding patterns and conventions](how-to-contribute--patterns-and-conventions).
+Fleet RLM Lite is a single-maintainer project with a strict non-live quality gate. Contributions
+follow the rules in `AGENTS.md` and `CONTRIBUTING.md`; this section explains how to work inside them.
 
-## Reading path
+Active contributors: Zachary Bensalem
 
-Read in this order before your first change:
+## Pick up work
 
-1. `AGENTS.md` for the repository operating model and validation entry points.
-2. `scripts/codex_feedback_loop.py` for the local Codex loop.
-3. `docs/reference/source-layout.md` for source layout and ownership.
-4. `docs/how-to-guides/testing-strategy.md` for validation lanes by change type.
-5. `tools/fleet-tui/AGENTS.md` when changing the terminal client.
-
-Deeper guides override the root map for their directories; the closest applicable `AGENTS.md` to a
-file you edit is the one that governs it.
-
-## Picking up work
-
-Tasks, PRDs, and planning for this repository live as local Markdown under `.scratch/`, which is
-gitignored on purpose. The conventions are defined in
-`docs/agents/issue-tracker.md`:
-
-- One effort per directory: `.scratch/<effort>/`, with issues at
-  `.scratch/<effort>/issues/<NN>-<slug>.md`.
-- Claim work by changing `Status: open` to `Status: claimed` before starting; append results under
-  `## Answer` and mark `resolved` when finished. At most one Wayfinder ticket per session.
-- Archived plans move to `.scratch/archive/<period>/` and are noncanonical; do not link them as
-  current specification.
-
-Triage state uses the standard label set from
-`docs/agents/triage-labels.md`: `needs-triage`, `needs-info`,
-`ready-for-agent`, `ready-for-human`, and `wontfix`. `ready-for-agent` means the ticket is fully
-specified and safe for an unattended agent; `ready-for-human` means judgment is required.
-
-Glossary and domain language come from `docs/agents/issue-tracker.md`:
-`CONTEXT-MAP.md` is the root index, `CONTEXT.md` covers whole-product concepts, and
-`ARCHITECTURE.md` owns backend terms (Turns, Runs, leases, Skill Cards, Attachment and
-Artifact Candidates). Use these names consistently in issues, tests, and review comments.
-
-## Architecture ground rules
-
-The rules in `CONTRIBUTING.md` that reviewers enforce mechanically:
-
-- Routes stay thin HTTP translators and retrieve runtime modules through
-  `src/fleet_rlm/api/dependencies.py`; they never construct stores, engines, LMs, or provider clients.
-- Daytona SDK imports stay inside `src/fleet_rlm/daytona/`.
-- `RunLifecycle.finish()` owns Artifact publication and Turn commit; `TurnRuntime` owns stream
-  settlement and cleanup.
-- Alembic owns live schema evolution; never add a startup `create_all` path.
-- No compatibility aliases, legacy backends, or a graphical frontend contract.
-- Never hand-edit `openapi.yaml` or `tools/fleet-tui/src/generated/openapi.ts`; use `make api-sync`.
-
-## Pull requests
-
-`main` is protected and its required status checks reject direct pushes. Base all work on
-`origin/main` and land changes through pull requests into `main`. PRs should describe before/after
-behavior, list the validation lanes you actually ran, and call out credentialed evidence (live
-Daytona lanes, release receipts) that is intentionally outstanding. See
-[Development workflow](how-to-contribute--development-workflow) for the commit and PR mechanics.
+1. Read the owning code and its tests. Ownership is mapped in `AGENTS.md` and in
+   [Architecture](overview--architecture); the subsystem sections in
+   [Systems](systems) name the entry files.
+2. Confirm the change is in scope. Keep edits focused; do not mix refactors with behavior changes.
+3. Preserve uncommitted work. The repository may contain user changes; never revert or overwrite them.
 
 ## Definition of done
 
 A change is done when:
 
-1. `make check` is green (lint, format, typecheck, the non-live test corpus with package coverage,
-   `api-check`, `tui-check`, codebase-tree and docs checks).
-2. Generated contracts are regenerated, not hand-edited, when HTTP shapes moved (`make api-sync`,
-   then verify with `make api-check`).
-3. Docs, committed policy, and `.codex/` config move with the implementation; run `make check-docs`
-   when any of them changed.
-4. Behavior changes are covered by the smallest pytest lane that exercises them, added in the same
-   change.
-5. No credentials, raw exception text, or provider internals are exposed through API or SSE
-   surfaces; public errors stay sanitized.
+- The behavior change has regression coverage (unless it is documentation-only).
+- Focused tests pass: `uv run pytest -q <path>`.
+- The appropriate quality gate passes: `make check` for code, `make check-docs` plus
+  `git diff --check` for documentation.
+- Public behavior changes update the docs and, for API changes, `openapi.yaml` via `make api-sync`.
+- External integrations that were not exercised are reported as unverified rather than implied to work.
 
-Report vulnerabilities through the process in `SECURITY.md`, not a public issue.
+Live Daytona, model-provider, database, and evaluation runs require explicit authorization and real
+resources. Ordinary CI never depends on them.
+
+## Pull requests
+
+- Use a conventional prefix: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`.
+- Summarize behavior, validation, and anything left unverified.
+- Never include credentials or `.env` files.
+- Report security issues through `SECURITY.md`, not a public issue.
+- Do not commit, push, publish, or deploy without explicit authorization.
+
+## Review expectations
+
+Reviewers check that runtime invariants in `AGENTS.md` still hold: the `direct`/`flex`/`rlm` route
+vocabulary, native DSPy contracts, host-side evidence for scoring, approval identity checks, and
+durable session semantics. A passing test suite does not prove provider compatibility or a measured
+quality improvement, and reviews should say so when those claims appear.
+
+## Where to go next
+
+| Page | Covers |
+| --- | --- |
+| [Development workflow](how-to-contribute--development-workflow) | Setup, branches, commits, CI, releases |
+| [Testing](how-to-contribute--testing) | Frameworks, suites, running tests, live vs non-live |
+| [Debugging](how-to-contribute--debugging) | Logs, failed Turns, common failure classes |
+| [Patterns and conventions](how-to-contribute--patterns-and-conventions) | Code style, error handling, DSPy usage |
+| [Tooling](how-to-contribute--tooling) | Make targets, Ruff, ty, scripts, pre-commit |
+
+## Related
+
+- [Getting started](overview--getting-started)
+- [Architecture](overview--architecture)
+- [Reference](reference)

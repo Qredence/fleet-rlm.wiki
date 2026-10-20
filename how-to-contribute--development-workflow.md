@@ -1,109 +1,70 @@
 # Development workflow
 
-The branch-to-merge cycle for backend (`src/fleet_rlm/`) and terminal-client (`tools/fleet-tui/`)
-changes. For what to work on, see [Contributing overview](how-to-contribute); for the lane map, see
-[Testing](how-to-contribute--testing).
+The loop is: sync dependencies, change code with tests, run focused checks, run the non-live gate,
+open a pull request, let CI confirm the aggregate `quality` status, merge.
+
+Active contributors: Zachary Bensalem
 
 ## Setup
 
-Ordinary local development uses uv:
-
 ```bash
-uv sync --all-extras --dev
-uv run fleet-rlm --help
+uv sync --dev
+cp .env.example .env
+uv run fleet --help
 ```
 
-Codex Cloud workspaces instead run `zsh .codex/workspace-bootstrap.zsh`, which installs locked
-dependencies and enforces the Cloud branch guard. Do not run that bootstrap as generic local setup;
-it is scoped to Cloud environments per `CONTRIBUTING.md`.
+Python 3.11–3.13 is required (`requires-python = ">=3.11,<3.14"` in `pyproject.toml`). Full runtime
+work needs PostgreSQL, Daytona, and model-gateway credentials; the non-live gate needs none of them.
 
-Terminal-client work additionally needs Node 22.19+ and pnpm:
+## Cycle
 
-```bash
-pnpm --dir tools/fleet-tui install --frozen-lockfile
-```
+1. **Read before writing.** Each subsystem page in [Systems](systems) names its entry
+   files and integration points.
+2. **Branch and code.** Follow [Patterns and conventions](how-to-contribute--patterns-and-conventions). Add
+   regression tests for behavior changes.
+3. **Run focused checks.** `uv run pytest -q tests/<area>/<file>.py`, then `make lint`,
+   `make format-check`, `make typecheck` as needed.
+4. **Run the gate.** `make check` runs the non-live suite plus lint, format check, `ty`, docs link
+   checks, OpenAPI contract check, and a package build.
+5. **Document.** Public behavior changes update `docs/`; API changes update `openapi.yaml` with
+   `make api-sync`; docs-only changes run `make check-docs` and `git diff --check`.
+6. **Open a PR.** Conventional prefix, behavior summary, validation list, unverified integrations
+   called out.
+7. **Merge.** CI must show the aggregate `quality` status. Do not push or publish without explicit
+   authorization.
 
-Credentials live in a local `.env` or an authorized secret manager. Runtime configuration uses only
-`FLEET_*` variables referenced by the selected TOML profile in `config/fleet.toml`; never commit
-credentials.
+## CI shape
 
-## Branch and commit
+CircleCI owns the non-live pipeline (`.circleci/config.yml`):
 
-`main` is protected and rejects direct pushes (required status checks enforce this). Cut a branch
-from `origin/main` for every change and open a pull request into `main`. Never push to `main` or
-`master` directly.
+| Job | What it does |
+| --- | --- |
+| `install-uv` / `setup-python` / restore caches | Locked dependency installation |
+| `static-checks` | Ruff lint, format check, `ty`, docs links, OpenAPI contract |
+| `test-python` on 3.11 and 3.13 | Complete non-live suite |
+| `list-smarter-tests` + impacted run on 3.12 | CircleCI Smarter Testing test-impact selection; full suite on `main` and for dependency/test/config changes |
+| `package-check` | Build distributions, verify, smoke-test the wheel |
+| `security` | Locked dependency audit; the only suppression is `PYSEC-2026-2447` for transitive `diskcache==5.6.3` |
+| `quality-gate` | Required aggregate status named `quality` |
 
-Commit messages follow the scoped conventional style already in history, for example
-`feat(daytona): install versioned Workspace Agent with fail-closed handshake (P22) (#461)` and
-`chore(architecture): integrate and freeze ownership architecture (P25) (#464)`. Common types are
-`feat`, `fix`, `refactor`, `test`, `docs`, and `chore`; the scope names the owning area
-(`daytona`, `rlm`, `chat`, `events`, `persistence`, `release`, ...). Do not amend commits already
-pushed to a shared remote; use narrow follow-up commits instead.
+The Python 3.14 probe is manual and informational (`run_python314=true`), because Fleet supports
+`>=3.11,<3.14`. GitHub Actions is retired for the quality workflow; CircleCI is the active pipeline.
 
-## Iterate
+## Releases
 
-Start with the smallest relevant lane, from `CONTRIBUTING.md`:
+Releases are operator-triggered on `main` only. The pipeline requires `run_release=true`,
+`release_version` matching `pyproject.toml`, and `release_sha` equal to the full source commit. It
+runs the quality gate and dependency audit, verifies version, SHA, and branch, builds the wheel and
+sdist once, records SHA-256 checksums, publishes to TestPyPI through CircleCI OIDC, downloads and
+verifies the TestPyPI wheel, then publishes the same checksummed files to PyPI and creates the
+versioned GitHub release.
 
-```bash
-uv run pytest tests/unit/backend/test_config.py -q
-uv run ruff check src/fleet_rlm/chat/turn_runtime.py
-uv run ty check src
-```
+Trusted publishing contexts (`fleet-testpypi-trusted-publishing`, `fleet-pypi-trusted-publishing`,
+`fleet-github-release`) are configured once in CircleCI and PyPI. Long-lived PyPI tokens are not
+used. A bad release is yanked and followed by a new version; there is no automated rollback path.
 
-For terminal-client changes:
+## Related
 
-```bash
-pnpm --dir tools/fleet-tui run format:check
-pnpm --dir tools/fleet-tui run lint
-pnpm --dir tools/fleet-tui run typecheck
-pnpm --dir tools/fleet-tui run test
-```
-
-Keep separation-of-concerns changes close to their production seam: composition inventory tests in
-`tests/unit/backend/test_live_composition.py`, Turn execution tests in
-`tests/unit/backend/chat/test_turn_runtime.py`, broker source tests in
-`tests/unit/backend/daytona/test_broker.py`.
-
-## Pre-review gate
-
-Before requesting review, from `CONTRIBUTING.md`:
-
-```bash
-make check
-make check-release
-git diff --check
-```
-
-`make check` is the primary repository gate: ruff lint and format checks, `ty` typecheck, the
-non-live pytest corpus with package-wide coverage, `make api-check`, the pi-tui lane, codebase-tree
-enforcement, and docs checks. Run `make api-check` whenever HTTP shapes may have moved.
-
-## Generated-artifact discipline
-
-Three artifacts are generated and must never be hand-edited:
-
-- `openapi.yaml` and `tools/fleet-tui/src/generated/openapi.ts`, owned together by `make api-sync`
-  (both run through `scripts/openapi_tools.py` plus
-  `scripts/generate_tui_chunk_validation.py`). After any HTTP contract change, run `make api-sync`
-  and commit the regenerated files.
-- `tools/fleet-tui/src/generated/fleet-ui-chunk-validation.ts`, also owned by `make api-sync`.
-- The TUI turn-stream fixture, owned by `make stream-sync`; `make stream-check` verifies it is
-  current.
-
-## Documentation obligations
-
-Docs, generated contracts, and `.codex/` config move with implementation changes:
-
-- `docs/index.md` is the documentation reachability root; new current pages must be linked there.
-- `ARCHITECTURE.md` and `docs/reference/source-layout.md` describe current ownership; update
-  them when ownership moves.
-- `scripts/README.md` inventories supported helper scripts; new scripts must be registered.
-- Run `make check-docs` when docs, commands, Codex config, or generated contracts change.
-- Completed plans go to Git history or the ignored `.scratch/archive/`, never into the tracked docs
-  tree.
-
-## Merging
-
-Merge through the pull request once required checks pass. A PR should state before/after behavior,
-list the validation lanes that ran, and call out credentialed evidence intentionally deferred (live
-Daytona lanes need explicit `FLEET_LIVE=1`; see [Testing](how-to-contribute--testing)).
+- [Testing](how-to-contribute--testing)
+- [Tooling](how-to-contribute--tooling)
+- [Deployment](deployment)

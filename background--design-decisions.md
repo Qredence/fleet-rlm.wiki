@@ -1,60 +1,139 @@
 # Design decisions
 
-The durable architecture choices behind Fleet RLM, with the reasoning recorded
-in `ARCHITECTURE.md`, `docs/reference/source-layout.md`, and `AGENTS.md`.
-These are the decisions a contributor should preserve unless the project
-deliberately changes them again. For danger zones, see [Pitfalls](background--pitfalls).
+Each decision below lists what was chosen, why, the consequence, and where it lives in code. The
+"why" is drawn from comments, `ARCHITECTURE.md`, and commit messages; where intent is not recorded,
+the inference is marked as such.
 
-## DSPy-only LLM access
+Active contributors: Zachary Bensalem
 
-Application code never imports `litellm` or constructs provider clients directly; every LM call goes through `dspy.LM`, with model roles and defaults resolved from `config/fleet.toml`. Why: the certified DSPy `3.3.1` surface provides the RLM and LM contracts, while one construction seam keeps Root/Sub roles, retries, and tracing uniform. `normalize_model_id` in `src/fleet_rlm/rlm/program.py` handles compatible model identifiers. `scripts/check_codebase_tree.py` and lint policy keep `litellm` out of application code.
+## One Store, one SQL file
 
-## Policy-selected model roles
+**Decision:** every SQL statement lives in `src/fleet_rlm/store/db.py`, over one psycopg pool.
 
-The current policy keeps Root and Sub roles as flat `LLMRoleSettings` records:
-model id, named credential variable, named endpoint variable, token/time
-limits, retry count, and cache setting. Why: `config/fleet.toml` stays the
-source of provider choices and the loader can fail closed when a named
-environment value is missing.
+**Why:** a single place to audit queries, migrations, and Turn commits.
 
-## Transport-neutral RuntimeEvents with one SSE projection site
+**Consequence:** the file is 876 lines and any persisted behavior change touches it. Schema changes
+must use numbered additive migrations recorded in a ledger.
 
-Run progress is recorded as transport-neutral RuntimeEvents, closed into the vocabulary in `src/fleet_rlm/rlm/events.py`. Only `src/fleet_rlm/api/sse.py` projects the public AI SDK UI v1 stream; OpenAPI derives from the same chunk models in `src/fleet_rlm/api/ui_stream.py`, and generated TUI types mirror it. Why: dual transport projections drift. One projection site keeps casing and wrapper compatibility in adapters, and the TUI consumes one source-agnostic reducer.
+## Workspace bytes on the Daytona Volume
 
-## Caller-owned interpreter with a fail-closed factory
+**Decision:** `refactor(store)!: use the Daytona Volume as the only workspace file store` (956877e7c,
+2026-10-17). Postgres holds Sessions, Turns, memories, and replay snapshots; files live on the
+Session Volume.
 
-Each Turn gets one fresh native `dspy.RLM` built in `src/fleet_rlm/rlm/program.py`, and the interpreter is passed at the call boundary: `await rlm.acall(interpreter, **named_inputs)`. The factory is fail-closed, Fleet or the child lease owns shutdown, and only DSPy's synchronous `CodeInterpreter.execute()` seam receives an allowlisted async-to-sync view. Why: `dspy.RLM` owns an immutable `REPLHistory` per call, so execution state and history belong to separate owners. Injecting an interpreter at construction couples the Run's Python state to the wrong lifetime; passing it at `acall` keeps REPL state per-Run and lets the lease boundary match release and cleanup.
+**Why:** the sandbox already needs the files; duplicating them in Postgres created two sources of
+truth.
 
-## Ownership split across RLMRunner, RunLifecycle, and TurnRuntime
+**Consequence:** file access is remote and bounded by transfer limits. Metadata checks use remote
+size and SHA-256 rather than downloading content.
 
-`src/fleet_rlm/rlm/runtime.py` executes one fresh RLM and emits no terminal event. `RunLifecycle.finish()` (`src/fleet_rlm/chat/run_lifecycle.py`) owns the typed-result snapshot, Artifact promotion, and the atomic Turn commit or failure settlement. `src/fleet_rlm/chat/turn_runtime.py` owns stream orchestration, heartbeat, terminal ordering, and cleanup. Why: these three lifetimes have different failure envelopes. Mixing them produced success terminals for uncommitted Turns and leaked interpreter resources; splitting them keeps "a successful terminal is only valid after Turn commit" enforceable in one place.
+## Marker-line transport instead of an in-sandbox server
 
-## Exclusive Daytona SDK boundary
+**Decision:** each execution is one `run_code` call; the sandbox reports results and host calls as
+marker lines (`FLEET_RESULT`, `FLEET_CALL`), and the host replies by uploading a file the sandbox
+polls.
 
-Daytona SDK imports are confined to `src/fleet_rlm/daytona/`; routes and RLM code speak Fleet-facing adapters (`platform.py`, `session_manager.py`, `sandbox_lease.py`) and provider-neutral binding records from `src/fleet_rlm/runtime/bindings.py`. Why: provider SDK types leaking into routes or events made the backend untestable without credentials and fused the persistence and public contract layers to one provider's vocabulary. The boundary is what lets the private deterministic testing composition swap the whole inventory.
+**Why:** avoids running a server, token authority, or execution registry inside the sandbox.
 
-## Testing composition stays out of the runtime
+**Consequence:** output must be batched, because Daytona sends each stdout write as its own websocket
+message and drops the connection on bursts around 2,000 writes per second. The sandbox captures user
+output into a bounded buffer and emits one result line.
 
-`src/fleet_rlm/composition/testing.py` provides a credential-free deterministic inventory for private tests, imported directly by tests and never installed by the production lifespan. Why: a "deterministic mode" reachable through the public profile path silently changes product behavior under misconfiguration; keeping the test inventory explicit makes production boot fail closed on missing prerequisites.
+## Unknown outcomes are explicit
 
-## Bounded budgets everywhere
+**Decision:** a failed transport aborts the Turn, the root sandbox is stopped, and code is never
+replayed. Incomplete streams are labeled unknown, not persisted.
 
-Limits are fixed and checked at boundaries: the 256 KiB aggregate byte budget on `read_session_history` message bodies, the 4 KiB `workspace_memory tail` digest per Turn, 10 MiB upload/artifact/URL caps, bounded output deltas and memory read (256 KiB) and memory record (4 KiB) limits, and DSPy's `max_iters` end-to-end. Why: unbounded inputs degrade into provider-cost blowups and OOMs on a shared Volume; an explicit budget fails closed or truncates with continuation metadata (`truncated`, `bytes_returned`, `skipped_ordinal`) instead of degrading silently.
+**Why:** after a transport failure, whether code ran is unknowable. Replaying side effects could
+duplicate writes.
 
-## Canonical events adaptation rule
+**Consequence:** recovery means re-asking the user or checking history, not automatic retry.
 
-Since P24, every new progress surface adapts INTO `src/fleet_rlm/rlm/events.py`; it must not add RuntimeEvent kinds for one consumer (MLflow `traceId`, for example, rides `messageMetadata` on existing chunks) and compatibility shims live only in adapters. Why: open vocabularies multiplied near-duplicate kinds across SSE and durable reload, which is why the TUI used to carry per-source reducers; the closed vocabulary plus one reducer `tui/turn-reducer.ts` ended that.
+## Advisory leases for Session ownership
 
-## At most one tool-provided Signature
+**Decision:** a PostgreSQL advisory lock gives one worker ownership of a Session runtime. Eviction
+fences the runtime before releasing the Turn lock; renewal cannot publish a connection after closure
+begins.
 
-Skill resolution admits up to four exact pinned selections, but at most one selected Skill may supply a validated DSPy Signature; `data-analysis` is the only bundled one. Why: multiple custom Signatures would face an ambiguous conversion contract at `rlm.acall` time with no principled tiebreak; one Signature per Turn keeps `src/fleet_rlm/rlm/program.py`'s validate-and-serialize step single-sourced.
+**Why:** multiple workers can serve the same API, but a Session's in-memory runtime and sandbox must
+have one owner.
 
-## Alembic canonical baseline
+**Consequence:** durable reads (history, turn status) deliberately skip the lease and use the shared
+pool so they work from any worker.
 
-Alembic owns the live schema through one fresh canonical baseline, and `create_tables` is restricted to explicit SQLite test or offline helpers. `alembic check` against an upgraded empty database gates drift. Why: allowing code to bootstrap tables produced schema drift between installs that shared a database but not a migration version; one migration lineage keeps every dialect on the same typed surface.
+## Host-collected evidence for scoring
 
-## Related pages
+**Decision:** score artifacts and delegation from host-collected receipts, not candidate claims.
+Structured artifact/delegation gold stays outside model inputs.
 
-- [Pitfalls](background--pitfalls) for what breaks when these are ignored.
-- [Migration context](background--migration-context) for why some of these replaced older shapes.
-- [Architecture overview](overview--architecture) for the runtime flow itself.
+**Why:** a model can assert success without evidence.
+
+**Consequence:** scorers need trace evidence and fail closed (`ScorerEvidenceError`) when it is
+missing. Missing usage remains unknown rather than estimated.
+
+## One `fleet_metric` for GEPA and evaluation
+
+**Decision:** a single metric with five positional arguments returning
+`dspy.Prediction(score, feedback, objective_scores)`.
+
+**Why:** GEPA and evaluation should not drift into different definitions of success.
+
+**Consequence:** other MLflow scorers (relevance, retrieval groundedness, Skill-use discipline) do
+not automatically influence search. Changing scoring semantics requires bumping the scorer version.
+
+## Candidate creation is separate from installation
+
+**Decision:** GEPA saves candidates and manifests; nothing installs automatically. Approval rechecks
+the incumbent, configuration, code, and dependency identities.
+
+**Why:** stale evidence should not promote a candidate.
+
+**Consequence:** there is no unchecked rollback path. Older manifests require reevaluation.
+
+## Loopback-only HTTP without authentication
+
+**Decision:** the API has no caller authentication and binds `127.0.0.1` by default.
+`FLEET_ALLOW_NON_LOOPBACK_BIND=true` permits another address but adds no auth.
+
+**Why:** the runtime is a single-operator tool; building auth would imply a security boundary the
+project does not claim.
+
+**Consequence:** non-loopback exposure must sit behind a separately secured boundary. Docs repeat
+this rather than implying safety.
+
+## DSPy internals pinned with contract tests
+
+**Decision:** version-sensitive internals (`SandboxLM`, `SHIM_SETUP`, callback identity, usage
+tracker, GEPA proposer enumeration) are isolated in `src/fleet_rlm/dspy_support.py` and covered by
+native contract tests. DSPy is pinned `>=3.4.1,<3.5`.
+
+**Why:** Fleet depends on behavior DSPy does not export at top level.
+
+**Consequence:** upgrades require revalidating those contracts; the pin is deliberate, not stale.
+
+## Scoped model configuration
+
+**Decision:** model and adapter settings use scoped `dspy.context` overrides; process config is frozen
+at startup.
+
+**Why:** global mutation leaks across concurrent Sessions.
+
+**Consequence:** persisted Session mode/model selections override process settings for that Session
+only, and `/config` reports effective values and their sources.
+
+## Redaction is best-effort
+
+**Decision:** `activity_preview` and `activity_text` redact labeled secrets and bound size, but no
+mechanism claims to detect arbitrary secrets in free text.
+
+**Why:** overclaiming redaction would encourage unsafe sharing.
+
+**Consequence:** only stream trusted workspace content to authorized operators; traces and artifacts
+may contain sensitive data.
+
+## Related
+
+- [Refactor to Lite](background--refactor-to-lite)
+- [Security](security)
+- [Store schema](systems--store--schema-and-migrations)
+- [Interpreter and bridge](systems--sandbox--interpreter-and-bridge)

@@ -1,113 +1,69 @@
 # Debugging
 
-Operator and developer runbook for local development failures. Where errors surface, what the
-safety probes check, and how to reproduce failure modes deterministically. Related observability
-detail lives in [Observability](systems--observability); launch commands are documented in
-[Fleet CLI](applications--fleet-cli).
+Debugging Fleet means answering two questions: what did the server try to do, and what actually
+happened in the sandbox. Logs answer the first; traces, durable Turn records, and execution output
+answer the second.
 
-## Where the logs are
+Active contributors: Zachary Bensalem
 
-`fleet cli` (supervisor in `src/fleet_rlm/cli/supervisor.py`) runs the uvicorn backend as a child
-process with stdout and stderr redirected to a timestamped file under `.fleet_rlm/logs/`:
+## Logs
 
-- `.fleet_rlm/logs/backend-<timestamp>.log` for each launch, with
-  `.fleet_rlm/logs/latest.log` as a symlink to the current one.
-- `.fleet_rlm/logs/mlflow-<timestamp>.log` (plus `mlflow-latest.log`) when the supervised local
-  MLflow server is started.
+| Log | Written by | Contains |
+| --- | --- | --- |
+| `.fleet/logs/server.log` | `src/fleet_rlm/launcher.py` | API process output when the server is client-managed |
+| `.fleet/logs/mlflow.log` | `src/fleet_rlm/launcher.py` | Local MLflow tracking server output |
+| Process stdout/stderr | standalone `fleet serve` | Same server logs without a file |
 
-The supervisor waits for `/openapi.json` to answer before starting the TUI and raises
-`SupervisorError` with the log path when the backend exits early (`Fleet backend exited with status
-N; see <log_path>`), so the timestamped log is always the first place to look. When you run
-`fleet web` or `fleet-rlm serve-api` directly, uvicorn logs to the console instead.
+Modules log with `logging.getLogger(__name__)`. Redaction helpers in `src/fleet_rlm/observability.py`
+strip labeled credentials from previews, but logs and traces can still contain sensitive workspace
+text. Treat them accordingly.
 
-The supervised backend also deliberately drops ambient `FLEET_CONFIG_PROFILE` and
-`FLEET_RUN_ENVIRONMENT` from the child environment: the backend resolves the committed TOML policy
-itself, so selector environment variables from your shell cannot explain a mismatch.
+## Diagnose a failed Turn
 
-## The Daytona doctor
+1. **Read the durable record.** `GET /sessions/{session_id}/turns/{turn_id}` returns status and
+   outcome from PostgreSQL without taking the session lease, so it works even while another worker
+   owns the Session. In the TUI, `/turn` or `/turn <turn-id>` does the same.
+2. **Read history.** `GET /sessions/{id}/history` or `/history` shows committed Turns. A missing
+   Turn is not a rolled-back Turn; an interrupted stream is labeled unknown.
+3. **Open the trace.** `/trace` finds a trace ID in saved history; completion events also carry
+   `trace_id`. Use `uv run fleet trace verify <trace-id> --scope runtime` to force a readback.
+4. **Inspect execution spans.** `sandbox.exec` spans contain bounded code/output and outcome.
+   `repl_output.outcome` distinguishes `remote_code_error` from `ungrounded_submit_rejected`.
 
-```bash
-uv run fleet doctor daytona
-```
+## Common failure classes
 
-`run_daytona_doctor()` in `src/fleet_rlm/daytona/diagnostics.py` runs an opt-in, disposable,
-seven-step probe and always cleans up what it creates. It creates no Fleet domain rows and no
-persistent Sandbox bindings. Steps run in this order, each producing a pass/fail message:
+| Symptom | Likely cause | Where to look |
+| --- | --- | --- |
+| Server exits during startup | Tracking initialization failed; config frozen at startup rejects invalid files | `.fleet/logs/server.log`, `src/fleet_rlm/api/app.py`, `src/fleet_rlm/config.py` |
+| Client refuses to reuse a running server | MLflow backend, tracking URI, experiments, or trace location mismatch | `src/fleet_rlm/launcher.py` |
+| `409` on workspace/session calls | A Turn holds the session lock | `src/fleet_rlm/api/deps.py` |
+| Turn aborts with unknown outcome | Sandbox transport failed after code may have run | `src/fleet_rlm/sandbox/repl.py`, trace `sandbox.exec` |
+| `IdempotencyConflictError` | Same key reused for a different task | `src/fleet_rlm/store/db.py` |
+| Model selection `422` or `503` | Model not discoverable, not chat-capable, or discovery failed | `src/fleet_rlm/api/routes/sessions.py` |
+| Lease loss | Worker lost ownership; runtime evicted and rebuilt on next request | `src/fleet_rlm/session.py` |
+| Stream closed mid-Turn | Client requested remote cancellation | `src/fleet_rlm/api/events.py` |
+| Repeated `ungrounded_submit` | Figures appear only as code literals, never observed | `src/fleet_rlm/sandbox/interpreter.py` |
 
-| Step | What it verifies |
-| --- | --- |
-| `settings` | Daytona API key, database URL, Volume and Sandbox spec from the selected profile |
-| `database` | Connection and Alembic revision compatibility |
-| `provider` | Daytona authentication and Volume access |
-| `rlm` | Configured Root LM satisfies the pinned DSPy RLM action contract |
-| `sandbox` | A disposable ephemeral Sandbox mounts the expected Workspace Volume scope |
-| `interpreter` | The Sandbox interpreter runs the version/uid/dependency diagnostic (`fleet-doctor-ok`) |
-| `cleanup` | The disposable Sandbox is deleted |
+## Useful switches
 
-Failures are classified into closed categories: `settings`, `database`, `auth`, `quota`,
-`network_timeout`, `provider_5xx`, `request_validation`, `mount_mismatch`, `rlm_provider`,
-`interpreter`, `cleanup`, or `unknown`. Each maps to one fixed public message, so the doctor output
-is safe to paste into an issue.
+- `/replay on` records an immutable snapshot for later review and possible optimization. Off by
+  default; retains workspace bytes.
+- `/config` shows effective non-secret settings, sources, and digest.
+- `uv run fleet trace verify <id> --scope evaluation|optimization` checks the other configured
+  experiments.
+- `scripts/verify_runtime_live.py` and `scripts/verify_gepa_live.py` are live verification helpers,
+  not part of the quality gate.
 
-## Sanitized error surfaces
+## Debugging sandbox behavior
 
-Client-facing surfaces never expose raw errors. `normalize_turn_failure()` in
-`src/fleet_rlm/observability/diagnostics.py` converts preparation failures into a
-`FailureDiagnostic` with a classified `cause_type` (for example `auth`, `quota`,
-`adapter_parse_error`) and a sanitized message; exception text, stack traces, provider paths, and
-credentials are stripped. SSE error chunks and API error bodies carry only this closed vocabulary.
+The sandbox-side runtime (`src/fleet_rlm/sandbox/runtime/repl.py`) emits one `FLEET_RESULT` line per
+execution and one `FLEET_CALL` line per host call. If output is missing, check whether the transport
+failed (unknown outcome) or the code produced no stdout. Do not replay code to "see what happens";
+a failed transport means the side effects are unknown.
 
-Consequence: when a Turn fails with an opaque SSE error, the real cause is in the host logs
-(`.fleet_rlm/logs/latest.log` under supervision, or the uvicorn console). Do not try to infer
-internals from SSE error text; also check `src/fleet_rlm/daytona/errors.py` for the classification
-machinery when adding a new, safe category.
+## Related
 
-## MLflow tracing for DSPy
-
-When the selected TOML profile enables tracing, every live Turn opens a `fleet_turn` root span
-(`src/fleet_rlm/observability/tracing.py`), with DSPy autolog spans beneath it. Tracing is
-fail-soft: it never changes Turn outcomes, and `trace_failure_category()` writes bounded failure
-categories like `unauthorized`, `cleanup_failed`, `timeout`, `cancelled` into span metadata.
-
-Under `fleet cli`, the supervisor reuses or starts the standard loopback MLflow server at
-`http://127.0.0.1:5001` when the profile's tracking URI matches; it validates the running server's
-version against the pinned MLflow release and refuses to reuse an incompatible one. Open that UI
-for local DSPy traces; profiles can alternatively target a Databricks tracking backend.
-
-## Common failures
-
-- **Profile mismatch fail-fast.** The supervisor loads the committed policy and requires it to
-  match the launcher: if `[config] default_profile` selects a profile whose `run_environment` is
-  not `daytona`, `fleet cli` refuses to start and tells you to change the profile. Ambient
-  `FLEET_CONFIG_PROFILE` is ignored.
-- **Credential and provider failures.** Missing `FLEET_DAYTONA_API_KEY` or database URL fails the
-  doctor's `settings` step; auth/quota/network/5xx provider errors surface as their closed
-  categories. Fix credentials in `.env`, never in committed files.
-- **Database preflight.** `fleet cli` runs `ensure_database_compatible` with a 30-second budget
-  before launching; a cold Lakebase scale-to-zero connect is expected to take around 10 seconds, so
-  a timeout means the endpoint is unreachable, not slow.
-- **Interpreter stall / no progress.** The interpreter returns bounded corrective feedback for
-  recoverable mistakes; a repeated identical action with no progress yields one bounded repair, and
-  a second consecutive identical repeat raises `RunNoProgressError` and terminates the Turn
-  (contract in `AGENTS.md`).
-- **Claim revocations and cleanup.** Claim/ownership transitions for interrupted Runs are owned by
-  `src/fleet_rlm/chat/run_claim.py`, `run_ownership.py`, and `run_cleanup.py`; when changing
-  lifecycle behavior, include the claim-heartbeat, claim-parity, and orphan-cleanup suites listed in
-  `docs/how-to-guides/testing-strategy.md`.
-- **Memory store unavailable.** Workspace Memory (`memory/MEMORIES.md`) append/read failures are
-  bounded per Turn; the 4 KiB digest in `session_context` must never exceed its cap, so check the
-  memory tools under `src/fleet_rlm/workspace/memory.py` when memory output looks truncated.
-
-## Reproducing failure modes in tests
-
-You do not need credentials to reproduce most failures. Install the deterministic composition
-(`src/fleet_rlm/composition/testing.py`) explicitly in a private test, then drive the failing
-surface: the doctor itself accepts an injectable `DaytonaDoctorDependencies` seam so every step can
-be forced to fail credential-free, and `PYTEST_ISOLATED` masking in the default lanes guarantees no
-ambient secret leaks into the reproduction. See [Testing](how-to-contribute--testing) for how the lanes compose.
-
-## Escalation
-
-Provider account or quota issues go to Daytona. Suspected Fleet defects feed back through the local
-tracker under `.scratch/` per [Contributing overview](how-to-contribute); report vulnerabilities through
-`SECURITY.md`.
+- [Tracing](how-to-monitor--tracing)
+- [Logging](how-to-monitor--logging)
+- [Turn pipeline](systems--engine--turn-pipeline)
+- [Interpreter and bridge](systems--sandbox--interpreter-and-bridge)

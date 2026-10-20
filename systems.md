@@ -1,27 +1,77 @@
 # Systems
-Active contributors: Zachary BENSALEM, Zochory
 
-Implementation-level pages for the backend's structural subsystems under `src/fleet_rlm/`. Systems pages own implementation detail; capability narratives live under [features](features), and shared domain types live under [primitives](primitives).
+Internal architectural components of Fleet RLM Lite. Each entry covers one runtime boundary: what
+owns it, how it works, and where to change it.
 
-## Subsystems
+Active contributors: Zachary Bensalem
 
-| Page | Description |
-| --- | --- |
-| [Turn pipeline](turn-pipeline/index.md) | Claim, preparation, native execution handoff, settlement, replay, and cleanup in `src/fleet_rlm/chat/`. |
-| [RLM runtime](rlm-runtime/index.md) | DSPy program construction, per-Turn bindings, events, results, Session runtime reuse, and recursive calls in `src/fleet_rlm/rlm/`. |
-| [Daytona runtime](daytona-runtime/index.md) | The exclusive provider boundary for Sandboxes, Interpreters, leases, broker transport, Volumes, and Workspace Agent operations. |
-| [Sessions and history](systems--sessions-history) | Durable Session records, committed Turn history, replay projections, and history tools in `src/fleet_rlm/sessions/`. |
-| [Persistence](systems--persistence) | SQLAlchemy models, repositories, claim transitions, recovery, and Alembic-owned schema in `src/fleet_rlm/persistence/`. |
-| [Attachments](systems--attachments) | Upload, checksum, authorization, staging, and RLM-facing Attachment tools in `src/fleet_rlm/attachments/`. |
-| [Artifacts](systems--artifacts) | Private candidates, commit-gated promotion, metadata catalogs, and verified reads in `src/fleet_rlm/artifacts/`. |
-| [Files workspace](systems--files-workspace) | Workspace files, Projects, URL sources, paths, and storage ports in `src/fleet_rlm/workspace/`. |
-| [Workspace memory](systems--workspace-memory) | Record parsing, explicit memory tools, bounded injection, and promotion reconciliation in `src/fleet_rlm/workspace/memory.py`. |
-| [Skills](systems--skills) | Bundled manifests, catalog, exact selection, progressive loading, and custom signatures in `src/fleet_rlm/skills/`. |
-| [Composition](systems--composition) | Runtime inventory wiring, live Daytona installation, testing composition, recovery, and shutdown. |
-| [Configuration](systems--configuration) | Strict TOML policy resolution, environment references, and policy editing in `src/fleet_rlm/config/`. |
-| [Observability](systems--observability) | MLflow, PostHog, callback projection, and sanitized diagnostics in `src/fleet_rlm/observability/`. |
-| [Optimization](systems--optimization) | Routing evidence, datasets, GEPA development smoke runs, and evaluation support in `src/fleet_rlm/optimization/`. |
+## Purpose
 
-## Shared runtime contracts
+The runtime is a set of cooperating systems around one execution core. Read this section when you
+need to change behavior below the terminal client: routing, sandbox execution, persistence, session
+ownership, Skills, optimization, or the client itself.
 
-`src/fleet_rlm/runtime/` is intentionally covered by the Turn and RLM pages rather than split into a duplicate subsystem page. Its `RLMExecutionSpec`, `RLMExecutionContext`, `RunIntegrityLedger`, `ToolProgressGuard`, `RLMWorkerHandle`, `OwnedEffect`, and cleanup helpers are provider-neutral contracts consumed by those systems. The root support modules `src/fleet_rlm/json_types.py`, `src/fleet_rlm/paths.py`, `src/fleet_rlm/result_snapshot.py`, `src/fleet_rlm/snapshot_contract.py`, and `src/fleet_rlm/tool_events.py` are likewise small shared contracts documented where their values cross a boundary.
+## Subsystem map
+
+| System | Owns | Entry point | Depth |
+| --- | --- | --- | --- |
+| [Engine](engine/index.md) | Turn orchestration, routes, DSPy programs, child agents | `src/fleet_rlm/engine/turn.py` | 4 pages |
+| [Sandbox](sandbox/index.md) | Daytona lifecycle, interpreter, transport | `src/fleet_rlm/sandbox/manager.py` | 3 pages |
+| [Store](store/index.md) | All SQL, migrations, Turn commits | `src/fleet_rlm/store/db.py` | 2 pages |
+| [Session and workspace](session-and-workspace/index.md) | Runtime registry, leases, datasets | `src/fleet_rlm/session.py` | 3 pages |
+| [Skills](skills/index.md) | Skill validation, sync, selection | `src/fleet_rlm/skills.py` | 3 pages |
+| [Optimization](optimization/index.md) | Datasets, scoring, GEPA, candidate artifacts | `src/fleet_rlm/optimize/` | 4 pages |
+| [Terminal client](terminal-client/index.md) | CLI, launcher, TUI, slash commands | `src/fleet_rlm/cli.py` | 3 pages |
+
+```mermaid
+graph LR
+    TUI[Terminal client] -->|HTTP / SSE| API[api/]
+    API --> SES[Session and workspace]
+    SES --> ENG[Engine]
+    ENG --> SBX[Sandbox]
+    ENG --> STO[Store]
+    ENG --> SKL[Skills]
+    ENG --> OPT[Optimization]
+    SBX --> DAY[Daytona]
+    STO --> PG[(PostgreSQL)]
+```
+
+## Dependency direction
+
+The runtime is layered so that each system can be reasoned about alone:
+
+1. `config.py`, `observability.py`, `workspace.py`, `dspy_support.py` — leaves with no runtime
+   dependencies.
+2. `sandbox/` — depends on config and workspace; knows nothing about Turns.
+3. `store/` — depends on workspace path validation; owns SQL.
+4. `skills/` — filesystem validation and sync; used by sandbox preparation.
+5. `engine/` — composes sandbox, store host, Skills, and DSPy programs.
+6. `session.py`, `api/` — compose the engine behind one runtime per Session.
+7. `tui/`, `cli.py`, `launcher.py` — speak only HTTP.
+
+`engine/turn.py` is the seam: everything above it is transport, everything below it is execution.
+
+## Cross-cutting concerns
+
+- **Budgets and deadlines** are owned by `DaytonaSandboxManager.consume_budget` and the Turn
+  watchdog; see [Turn pipeline](engine/turn-pipeline.md).
+- **Tracing** is created by `src/fleet_rlm/observability.py` and consumed by
+  `src/fleet_rlm/optimize/scorers.py`; see [Tracing](how-to-monitor--tracing).
+- **Redaction** applies anywhere model or tool text is captured: activity previews, SSE payloads,
+  trace attributes, and learned notes.
+- **Persistence** is always through `Store`; no system writes SQL of its own.
+
+## Entry points for modification
+
+- Change model-facing behavior: start in `src/fleet_rlm/engine/signatures.py`, then
+  `src/fleet_rlm/engine/programs.py`.
+- Change execution behavior: `src/fleet_rlm/sandbox/interpreter.py` and
+  `src/fleet_rlm/sandbox/runtime/repl.py`.
+- Change what persists: `src/fleet_rlm/store/db.py` plus a numbered migration.
+- Change what the user sees: `src/fleet_rlm/tui/render.py` and `src/fleet_rlm/api/events.py`.
+
+## Related
+
+- [Features](features) — cross-cutting capabilities built from these systems
+- [Primitives](primitives) — the domain objects that travel between them
+- [Architecture](overview--architecture) — the whole picture

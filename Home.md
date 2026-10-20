@@ -1,51 +1,68 @@
-# Fleet RLM
+# Fleet RLM Lite
 
-Fleet RLM is a backend-first recursive language-model workbench. It accepts durable Sessions and Turns through FastAPI, runs a native `dspy.RLM` in a Daytona Sandbox, and streams bounded execution evidence to the maintained pi-tui terminal client.
+Fleet RLM Lite is a Python agent runtime for working with files, executing code, and delegating
+investigations to child agents. It combines DSPy reasoning, Daytona sandbox execution, PostgreSQL
+persistence, and MLflow observability behind a streaming terminal client.
 
-The main path is [the architecture](overview--architecture), followed by [getting started](overview--getting-started) and the [glossary](overview--glossary). The [API reference](api) documents the public HTTP and SSE contracts.
+The current runtime lives entirely under `src/fleet_rlm/`. It is not the former multi-package
+backend or TypeScript terminal application. If you remember a Node-based TUI, a multi-package
+workspace, or separate RLM worker services, those are gone; the current code is a single compact
+Python package.
 
-## What the repository contains
+## What it does
 
-- **FastAPI backend:** `src/fleet_rlm/app.py` builds the application and installs the route groups under `src/fleet_rlm/api/routes/`.
-- **Turn orchestration:** `src/fleet_rlm/chat/` claims Runs, prepares resources, streams Runtime Events, settles outcomes, and commits durable Turns.
-- **Native RLM runtime:** `src/fleet_rlm/rlm/` adapts the pinned DSPy release, manages Session-scoped RLM state, and implements bounded recursive child calls.
-- **Daytona integration:** `src/fleet_rlm/daytona/` is the only package that imports the Daytona SDK. It owns Sandboxes, Interpreters, Volume mounts, leases, broker transport, and cleanup.
-- **Durable domains:** `src/fleet_rlm/sessions/`, `src/fleet_rlm/workspace/`, `src/fleet_rlm/attachments/`, `src/fleet_rlm/artifacts/`, and `src/fleet_rlm/persistence/` separate conversation state, files, memory, uploaded inputs, published outputs, and database adapters.
-- **Terminal client:** `tools/fleet-tui/` is a TypeScript pi-tui application. It consumes generated API types and the backend stream; it does not own model or provider state.
-
-## A Turn in one view
+A user types a task into the terminal client. The client sends it to a FastAPI server, which runs
+one Turn of an adaptive DSPy program. Depending on how the request is routed, the model answers
+directly, runs a bounded Flex workflow, or enters the primary RLM loop that writes Python, executes
+it in a Daytona sandbox, observes results, and iterates until it submits an answer. Large inputs
+stay in workspace files: the model receives paths, sizes, digests, and bounded previews, then
+explores the data through code. Sessions keep history, files, reviewed memory, and runtime
+selections across restarts.
 
 ```text
-Client
-  -> POST /api/sessions/{session_id}/turns
-  -> claim and prepare a Run
-  -> execute one native DSPy RLM
-  -> emit Runtime Events over SSE
-  -> validate and settle the result
-  -> promote Artifact Candidates and commit Session History
+Terminal client ── HTTP / SSE ──> FastAPI ──> DSPy Turn program
+                                    │              │
+                                    │              └── Daytona: generated Python,
+                                    │                  root and child sandboxes
+                                    ├── PostgreSQL: durable session state
+                                    └── MLflow: traces and evaluation
 ```
 
-`RunLifecycleService` in `src/fleet_rlm/chat/run_lifecycle.py` owns successful settlement and Turn Commit. A failed, cancelled, timed-out, or uncommitted attempt does not become committed conversation history. Workspace Memory is a separate host-mediated state channel owned by `src/fleet_rlm/workspace/memory.py`.
+## Who uses it
 
-## Operating boundaries
+- **Operators** run `uv run fleet cli` and work interactively: attach files, ask questions, inspect
+  artifacts, review traces, and label examples for optimization.
+- **Evaluators and maintainers** use `fleet eval` and `fleet optimize` to build curated datasets,
+  score Turns with the shared `fleet_metric`, and gate GEPA candidate programs.
+- **Integrators** talk to the FastAPI server directly; the HTTP API and SSE stream are documented in
+  [HTTP API](api).
 
-Fleet uses a deterministic local User and Workspace scope. The repository does not provide caller authentication, a public provider-key API, or a general-purpose Sandbox filesystem browser. Runtime policy comes from `config/fleet.toml`; secret values are read only through the environment-variable names selected by that policy.
+## The three routes
 
-`src/fleet_rlm/api/sse.py` projects transport-neutral Runtime Events into the public client stream. The TUI applies the stream through its reducer in `tools/fleet-tui/src/tui/turn-reducer.ts`, so the backend remains the source of execution semantics and the TUI remains the source of presentation.
+| Route | What runs | Typical use |
+| --- | --- | --- |
+| `direct` | Chain-of-thought answer, no code | Greetings, explanations |
+| `flex` | A `dspy.Flex` module with a Daytona interpreter | One bounded Python or Skill workflow |
+| `rlm` | `dspy.RLM` iterative loop with tools and child agents | Multi-part exploration and delegation |
 
-## Repository map
+`hybrid` mode (the default) lets a triage predictor pick the route per Turn; strict `rlm` and
+`flex` modes bypass triage. See [Hybrid routing](features--hybrid-routing) and
+[Routes and signatures](primitives--routes-and-signatures).
 
-| Area | Start here |
-| --- | --- |
-| Architecture and ownership | `ARCHITECTURE.md`, `src/fleet_rlm/composition/` |
-| Configuration | `config/fleet.toml`, `src/fleet_rlm/config/` |
-| Public API | `src/fleet_rlm/api/`, `openapi.yaml` |
-| Turn execution | `src/fleet_rlm/chat/`, `src/fleet_rlm/rlm/` |
-| Daytona resources | `src/fleet_rlm/daytona/`, `src/fleet_rlm/runtime/daytona/` |
-| Sessions and persistence | `src/fleet_rlm/sessions/`, `src/fleet_rlm/persistence/`, `migrations/` |
-| Workspace data | `src/fleet_rlm/workspace/`, `src/fleet_rlm/attachments/`, `src/fleet_rlm/artifacts/` |
-| Terminal UI | `tools/fleet-tui/README.md`, `tools/fleet-tui/src/` |
-| Validation and operations | `Makefile`, `scripts/`, `tests/`, `.circleci/`, `.github/workflows/` |
+## Quick links
+
+- [Architecture](overview--architecture): components, request path, trust boundaries
+- [Getting started](overview--getting-started): install, configure, run, test
+- [Glossary](overview--glossary): Turn, Session, namespace, bundle, and other load-bearing terms
+- [Systems](systems): engine, sandbox, store, session, skills, optimization, terminal
+- [Features](features): routing, code-driven reasoning, delegation, GEPA, tracing
+- [Reference](reference): configuration, data models, dependencies, CLI
+
+## What this wiki is based on
+
+These pages describe the code at commit `26e199728` on `main` (2026-10-20), the first state after
+the Fleet RLM Lite refactor merged in PR #623. Every behavioral claim should be traceable to a file
+under `src/fleet_rlm/`; the [lore](lore) page records what came before.
 
 ---
 

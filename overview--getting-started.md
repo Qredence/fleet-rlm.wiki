@@ -1,95 +1,130 @@
 # Getting started
 
-Fleet RLM needs Python 3.11, 3.12, or 3.13, `uv`, Node 22.19 or newer, and `pnpm` for the terminal client. The shipped runtime is Daytona-backed and uses an OpenAI-compatible Chat Completions endpoint. See [configuration](reference--configuration) before starting the service.
+Fleet RLM Lite runs on Python 3.11–3.13 with [uv](https://docs.astral.sh/uv/). It needs PostgreSQL,
+Daytona credentials, and an authorized Databricks model gateway to do real work; tests and linting
+need none of these.
+
+## Prerequisites
+
+| Requirement | Why | Configuration |
+| --- | --- | --- |
+| Python 3.11–3.13 and uv | Language and package manager | `requires-python = ">=3.11,<3.14"` in `pyproject.toml` |
+| Existing PostgreSQL database | Sessions, turns, memories, replay snapshots | `FLEET_DATABASE_URL` |
+| Daytona organization, Volume, snapshot | Sandbox execution and workspace storage | `FLEET_DAYTONA_API_KEY`, `FLEET_DAYTONA_ORG_ID`, `FLEET_DAYTONA_VOLUME_ID`, `FLEET_DAYTONA_SNAPSHOT` |
+| Databricks Unity Gateway model service | Model inference | `DATABRICKS_TOKEN`, plus `DATABRICKS_HOST` or `FLEET_LLM_BASE_URL` |
+| Optional TypeSafe Jev backend | Skill relevance preselector | `FLEET_TYPESAFE_API_KEY` |
+
+DSpy runtime model IDs use `openai/<service-id>` through the native `lm15` engine. The gateway URL
+must be HTTPS; Fleet does not fall back to LiteLLM. Example model IDs in `config/fleet.toml` do not
+guarantee availability in your workspace.
 
 ## Install
 
 ```bash
 git clone https://github.com/Qredence/fleet-rlm.git
 cd fleet-rlm
-uv sync --all-extras --dev
-pnpm --dir tools/fleet-tui install --frozen-lockfile
+uv sync --dev
+cp .env.example .env
+${EDITOR:-vi} .env
 ```
 
-The Python package pins `dspy==3.3.1` and `daytona==0.207.0` in `pyproject.toml`. `src/fleet_rlm/rlm/_dspy_compat.py` fails closed if the installed DSPy version is not the certified release.
+Fleet creates its tables in the existing database at startup. Never commit `.env` or credentials.
 
-## Configure a local run
+## Configure
 
-Choose `default_profile` in `config/fleet.toml`. The committed profile is `daytona-recursive`. Set the environment values named by that profile:
+Non-secret defaults live in `config/fleet.toml` (schema 4). Precedence is: built-in defaults, TOML,
+`.env`, process environment, then explicit overrides. Credentials and the PostgreSQL DSN are
+environment-only. Persisted per-Session mode and model selections override process settings for that
+Session.
+
+`FLEET_CONFIG` selects another TOML file through the process environment only. The loader rejects
+legacy or unknown keys rather than silently accepting inactive settings. See
+[Configuration](reference--configuration) for every field.
+
+MLflow has two profiles:
+
+- `[mlflow.local]` — Fleet manages a local tracking server under `.fleet/mlflow` when you run `fleet cli`.
+- `[mlflow.databricks]` — managed MLflow with Unity Catalog trace storage.
+
+## Run
 
 ```bash
-export FLEET_DATABASE_URL='postgresql+asyncpg://...'
-export FLEET_DAYTONA_API_KEY='...'
-export DATABRICKS_TOKEN='...'
-export FLEET_LLM_BASE_URL='https://<workspace-host>/ai-gateway/mlflow/v1'
+uv run fleet cli --session research-1
 ```
 
-The file declares names, not secret values. `src/fleet_rlm/config/loader.py` reads only the environment references in the selected policy. A custom OpenAI-compatible provider requires a local profile that changes the Root/Sub model, API-key environment name, and base URL environment name.
+The client starts the API server on the configured loopback port (default 8000), logs it to
+`.fleet/logs/server.log`, and stops the services it owns when you exit. If a compatible server is
+already running on that port, the client connects and leaves it running. `--url` connects to a
+specific server without starting one.
 
-Initialize the database explicitly:
+Other entry points:
 
 ```bash
-uv run python scripts/db_init.py
+uv run fleet serve                  # API server only
+uv run fleet --help                 # list commands
+uv run fleet cli databricks         # managed MLflow instead of local
 ```
 
-Startup does not run migrations automatically. Alembic owns the live schema; see [data models](reference--data-models).
+## First workflow
 
-## Start Fleet
+For a CSV with `region` and `revenue` columns:
 
-The supervised command starts the backend and pi-tui:
-
-```bash
-uv run fleet cli
+```text
+/attach ./sales.csv
+/context files/sales.csv
+Calculate revenue by region and save artifacts/revenue_by_region.csv.
+/artifacts
+/get artifacts/revenue_by_region.csv ./revenue_by_region.csv
+/trace
 ```
 
-To run only the backend:
+Inspect the answer and artifact before relying on them. Tab completion works for commands and
+supported arguments; `/help` lists everything.
 
-```bash
-uv run fleet web
-# or
-uv run fleet-rlm serve-api --port 8000
-```
+## Common commands
 
-The default bind is loopback. `src/fleet_rlm/cli/main.py` requires `--allow-non-loopback-bind` before exposing the unauthenticated local API to a network interface.
-
-Check Daytona before a first Turn:
-
-```bash
-uv run fleet doctor daytona
-```
-
-The doctor uses a labelled disposable Sandbox and emits sanitized diagnostic categories. It does not create Fleet domain rows.
-
-## Resume a Session
-
-The TUI prints a durable Session UUID after creating one. Resume it with:
-
-```bash
-uv run fleet cli -- --session <session-uuid>
-```
-
-The standalone client can target an already running backend:
-
-```bash
-pnpm --dir tools/fleet-tui start -- --api-url http://127.0.0.1:8000
-```
-
-## Validate changes
-
-The main non-live quality gate is:
-
-```bash
-make check
-```
-
-Focused commands are listed in `Makefile` and include `make api-check`, `make tui-check`, `make check-codebase-tree`, and `make check-dependency-boundaries`. Credentialed Daytona and database tests are explicit operator actions; they are not implied by the normal local gate. Read [testing](how-to-contribute--testing) for the test lanes.
-
-## Common setup failures
-
-| Symptom | Check |
+| Workflow | Commands |
 | --- | --- |
-| Missing provider or Daytona settings | Confirm the selected profile and its referenced environment names |
-| Database readiness failure | Run `uv run python scripts/db_init.py`, then inspect `/health/ready` |
-| Profile mismatch in the TUI | Use `/profiles`, save the desired profile, and restart Fleet |
-| Unsupported DSPy version | Re-run `uv sync --all-extras --dev` and inspect the lockfile |
-| Unsafe bind error | Keep the default loopback bind or explicitly pass `--allow-non-loopback-bind` |
+| Workspace and artifacts | `/attach`, `/files`, `/tree`, `/cat`, `/stat`, `/put`, `/get`, `/rm`, `/artifacts` |
+| Context and execution | `/context <path>`, `/context clear`, `/mode` |
+| Models and configuration | `/models`, `/model root`, `/model sub`, `/config`, `/settings` |
+| Sessions and memory | `/sessions`, `/history`, `/memory [query]`, `/turn [turn-id]` |
+| Skills | `/skills`, `/skills push`, `/skills pull` |
+| Traces and optimization | `/trace`, `/replay on|off`, `/optimize` |
+
+Full details are in the [CLI reference](reference--cli).
+
+## Develop and validate
+
+| Command | Purpose |
+| --- | --- |
+| `make install-dev` | Install runtime and development dependencies |
+| `make serve` | Start the FastAPI server |
+| `make test` | Run the non-live test suite |
+| `make lint` | Ruff lint |
+| `make format-check` | Ruff format check without rewriting |
+| `make typecheck` | `ty check` on `src/` |
+| `make check-docs` | Validate local documentation links |
+| `make api-check` | Check the generated OpenAPI contract |
+| `make check` | Full non-live gate: tests, lint, format, types, docs, API, build |
+
+`make check` must not require Daytona, model provider, or production credentials. Live Daytona,
+database, model, and evaluation runs require explicit authorization and real resources. See
+[Testing](how-to-contribute--testing) and [Development workflow](how-to-contribute--development-workflow).
+
+## Troubleshooting first runs
+
+- **Server won't start**: check `.fleet/logs/server.log`. Tracking initialization failure aborts API
+  startup by design.
+- **Port already in use**: a healthy server is reused only when its MLflow backend, tracking URI,
+  experiments, and trace location match; otherwise stop it or change `FLEET_PORT`.
+- **Turn fails with a sandbox error**: verify Daytona API key, org ID, Volume ID, and snapshot.
+  See [Debugging](how-to-contribute--debugging).
+- **Model discovery is empty**: discovery uses the Databricks model-services API and requires
+  catalog/schema permissions; an empty list is reported as empty, not fabricated.
+
+## Related
+
+- [Architecture](overview--architecture) — how the pieces fit
+- [Glossary](overview--glossary) — vocabulary used throughout this wiki
+- [Fleet CLI](reference--cli) — every command and flag

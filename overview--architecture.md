@@ -1,90 +1,168 @@
 # Architecture
 
-Fleet RLM has a transport layer, application lifecycle, provider-neutral domain services, and provider/persistence adapters. [The contribution patterns](how-to-contribute--patterns-and-conventions) describe the rules that keep those layers separate.
+Fleet RLM Lite is a client-server system with a DSPy execution core. The terminal client speaks
+HTTP and Server-Sent Events to a FastAPI server; the server owns Sessions, runs Turns on worker
+threads, executes generated Python in Daytona sandboxes, persists durable state in PostgreSQL, and
+traces everything to MLflow.
 
-## System shape
+## Component map
 
 ```mermaid
-graph LR
-    Client["pi-tui or HTTP client"] --> API["FastAPI routes + SSE"]
-    API --> Turn["TurnRuntime"]
-    Turn --> Prep["Run preparation"]
-    Turn --> RLM["native dspy.RLM"]
-    RLM --> Daytona["Daytona interpreter + Sandbox"]
-    Turn --> Events["Runtime Events"]
-    Events --> API
-    Turn --> Commit["RunLifecycle settlement"]
-    Commit --> DB["SQLAlchemy / repositories"]
-    Commit --> Volume["Workspace Volume"]
-    API --> TUI["TUI reducer and presenters"]
+graph TD
+    subgraph Client
+        CLI[cli.py entry point]
+        TUI[tui/: prompt loop, commands, render]
+    end
+    subgraph Server
+        APP[api/app.py FastAPI app]
+        SESS[session.py Session registry]
+        TURN[engine/turn.py Turn runner]
+        PROG[engine/programs.py AdaptiveFleetEngine]
+    end
+    subgraph Execution
+        SBOX[sandbox/manager.py Daytona]
+        INT[sandbox/interpreter.py DSPy interpreter]
+    end
+    subgraph State
+        PG[(PostgreSQL Store)]
+        VOL[(Daytona Volume)]
+    end
+    MLF[MLflow / Unity Catalog]
+
+    CLI --> TUI
+    TUI -->|HTTP / SSE| APP
+    APP --> SESS
+    SESS --> TURN
+    TURN --> PROG
+    PROG --> INT
+    INT --> SBOX
+    SBOX --> VOL
+    TURN --> PG
+    PROG --> MLF
 ```
 
-`src/fleet_rlm/app.py` creates the FastAPI application, installs error/OpenAPI handlers, registers routes, and owns the lifespan. `src/fleet_rlm/composition/live.py` assembles the Daytona runtime graph. `src/fleet_rlm/composition/testing.py` provides a deterministic composition for tests; it is not a public fallback.
+Source of truth for each box:
 
-## Dependency direction
+| Layer | Code |
+| --- | --- |
+| CLI entry | `src/fleet_rlm/cli.py` |
+| Terminal client | `src/fleet_rlm/tui/app.py`, `src/fleet_rlm/tui/commands.py`, `src/fleet_rlm/tui/render.py` |
+| API app | `src/fleet_rlm/api/app.py`, `src/fleet_rlm/api/events.py` |
+| Routes | `src/fleet_rlm/api/routes/sessions.py`, `turns.py`, `workspace.py` |
+| Session runtime | `src/fleet_rlm/session.py` |
+| Turn orchestration | `src/fleet_rlm/engine/turn.py` |
+| DSPy programs | `src/fleet_rlm/engine/programs.py`, `src/fleet_rlm/engine/signatures.py` |
+| Child agents | `src/fleet_rlm/engine/children.py` |
+| Sandbox lifecycle | `src/fleet_rlm/sandbox/manager.py` |
+| DSPy interpreter | `src/fleet_rlm/sandbox/interpreter.py` |
+| Sandbox transport | `src/fleet_rlm/sandbox/repl.py`, `src/fleet_rlm/sandbox/runtime/repl.py` |
+| Persistence | `src/fleet_rlm/store/db.py` |
+| Optimization | `src/fleet_rlm/optimize/` |
+| Tracing | `src/fleet_rlm/observability.py` |
 
-```text
-API transport
-    ↓
-chat lifecycle and application orchestration
-    ↓
-provider-neutral domains and runtime contracts
-    ↓
-Daytona and persistence adapters
-```
-
-Routes in `src/fleet_rlm/api/routes/` obtain services through `src/fleet_rlm/api/dependencies.py` and the installed runtime inventory. They do not construct database stores, model clients, Sandboxes, or provider SDK objects. Daytona SDK imports remain inside `src/fleet_rlm/daytona/`.
-
-## Turn lifecycle
+## Request path in detail
 
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API
-    participant T as TurnRuntime
-    participant P as RunPreparer
-    participant R as RLMRunner
-    participant L as RunLifecycle
-    participant D as Durable stores
+    participant TUI as tui/app.py
+    participant API as api/routes/turns.py
+    participant Sess as SessionRuntime
+    participant Turn as engine/turn.py
+    participant Eng as AdaptiveFleetEngine
+    participant Box as Daytona sandbox
+    participant DB as PostgreSQL
 
-    C->>A: POST Turn + Idempotency-Key
-    A-->>C: stream start + preparation status
-    A->>T: open(session, input)
-    T->>P: claim and acquire resources
-    P-->>T: PreparedTurn
-    T->>R: execute native RLM
-    R-->>A: Runtime Events
-    T->>L: finish(result or failure)
-    L->>D: validate, promote, commit
-    L-->>T: terminal outcome
-    T-->>C: finish/abort + [DONE]
+    TUI->>API: POST /sessions/{id}/turn
+    API->>Sess: claim lease + lock
+    Sess->>Turn: run on worker thread
+    Turn->>DB: persist turn intent
+    Turn->>Eng: prepare + forward
+    Eng->>Box: execute generated Python
+    Box-->>Eng: results via FLEET_RESULT
+    Eng-->>Turn: answer, route, artifacts
+    Turn->>DB: commit history, files, outcome
+    Turn-->>API: SSE events streamed
+    API-->>TUI: turn_complete + trace_id
 ```
 
-The stream can start before preparation finishes. Prelude `data-status` chunks keep clients informed but do not become durable history. Once a Run is open, terminal ordering and cleanup belong to `src/fleet_rlm/chat/turn_runtime.py`; the RLM runner does not commit state or emit terminal events.
+The API route is async only for the Turn stream; the FastAPI routes are otherwise synchronous `def`
+functions running in FastAPI's threadpool. `engine/turn.py` runs one Turn end to end: claim, prepare,
+run, persist, report. See [Turn pipeline](systems--engine--turn-pipeline) for the state machine.
 
-## State and tenancy
+## Execution boundary
 
-The deterministic User and Workspace scope flows through `TurnAccess` in `src/fleet_rlm/sessions/models.py`. A Session owns ordered committed Turns and a checkpoint version. A Run is an execution attempt with an idempotency key, input fingerprint, claim heartbeat, cancellation state, and terminal outcome. `src/fleet_rlm/persistence/models.py` maps these objects to `fleet_users`, `fleet_workspaces`, `fleet_sessions`, `fleet_turns`, and `fleet_runs`.
+DSpy is the reasoning engine. All model-generated Python executes in Daytona, never in the server
+process. Each Fleet namespace is one Daytona `code_interpreter` context (its own worker process)
+prepared with Skill and workspace helpers plus `src/fleet_rlm/sandbox/runtime/repl.py`. An execution
+is one `run_code` call bounded by the remaining Turn deadline. Host tools are bridged as
+`FLEET_CALL` marker lines; results return in single `FLEET_RESULT` lines because Daytona drops
+websocket connections on bursts of stdout writes.
 
-State has four intentionally separate homes:
+The interpreter guard rejects a `SUBMIT` whose figures appear as literals in the submitting code but
+were never produced by an execution or input. After two rejections per namespace the output is
+accepted and flagged `ungrounded_submit`. See
+[Interpreter and bridge](systems--sandbox--interpreter-and-bridge).
 
-| State | Owner | Durability |
+## State model
+
+- **PostgreSQL** holds Sessions, Turns, memories, replay snapshots, and reviewed evidence. Every SQL
+  statement in the runtime lives in `src/fleet_rlm/store/db.py`, over one connection pool. Schema
+  bootstrap and Turn commits use explicit transactions; pooled connections are autocommit. Numbered
+  additive migrations are recorded in a migration ledger.
+- **Daytona Volume** holds workspace files under per-session subpaths (`files`, `artifacts`,
+  `memory`, `skills`, `buffers`, `sessions`) plus a shared `/learned` notes mount. Workspace bytes do
+  not live in Postgres in the current runtime.
+- **Interpreter variables are not durable.** Session state survives restarts; kernel state does not.
+
+A PostgreSQL advisory lock gives exactly one worker ownership of a Session runtime. Eviction fences
+the runtime before releasing the Turn lock, and lease renewal cannot publish a connection after
+closure begins. See [Session lifecycle](systems--session-and-workspace--session-lifecycle).
+
+## Trust boundaries
+
+```mermaid
+graph LR
+    subgraph Trusted["Trusted host (loopback)"]
+        API[FastAPI server]
+        PG[(PostgreSQL)]
+    end
+    subgraph External["External services"]
+        DAY[Daytona API]
+        GW[Databricks Gateway]
+        ML[MLflow tracking]
+    end
+    API -->|credentials| DAY
+    API -->|DATABRICKS_TOKEN| GW
+    API -->|traces| ML
+    API --> PG
+```
+
+- The HTTP API has **no caller authentication**. It binds to `127.0.0.1` by default; a non-loopback
+  listener requires `FLEET_ALLOW_NON_LOOPBACK_BIND=true`, which is not authentication. Expose it only
+  behind a separately secured boundary.
+- Credentials (`DATABRICKS_TOKEN`, `FLEET_DAYTONA_API_KEY`, `FLEET_TYPESAFE_API_KEY`,
+  `FLEET_DATABASE_URL`) stay on the server and are never returned by `/config`.
+- Redaction of activity previews and traces is best-effort. Traces and artifacts may contain
+  sensitive data. See [Security](security).
+
+## Module layout and size
+
+| Area | Files | Python lines |
 | --- | --- | --- |
-| Committed conversation | `src/fleet_rlm/sessions/` | Database and replay |
-| Native DSPy `REPLHistory` | `src/fleet_rlm/rlm/` | Fresh per Turn, never persisted by Fleet |
-| Resident Session RLM/interpreter state | `src/fleet_rlm/rlm/session_runtime.py` and Daytona | Process/provider lifetime, rotated when incompatible or tainted |
-| Workspace files and Memory | `src/fleet_rlm/workspace/` and mounted Volume | Volume-backed, independent from Turn Commit |
+| `src/fleet_rlm/tui/` | 4 | 2,759 |
+| `src/fleet_rlm/sandbox/` | 6 | 2,106 |
+| `src/fleet_rlm/optimize/` | 8 | 2,672 |
+| `src/fleet_rlm/engine/` | 5 | 1,055 |
+| `src/fleet_rlm/store/` | 2 | 881 |
+| `src/fleet_rlm/api/` | 9 | 1,130 |
+| `src/fleet_rlm` (root modules) | 12 | 3,635 |
 
-Attachments are durable inputs and Artifacts are committed outputs. Their metadata is database-backed while bytes stay behind private storage references and bounded readers.
+The largest files are `src/fleet_rlm/tui/app.py` (1,281 lines),
+`src/fleet_rlm/sandbox/manager.py` (1,126), and `src/fleet_rlm/store/db.py` (876). Python is the only
+implementation language: 46 source files, 14,238 lines, all under `src/fleet_rlm/`.
 
-## RLM and recursion
+## Related
 
-`src/fleet_rlm/rlm/program.py` constructs the native DSPy program. `src/fleet_rlm/rlm/runtime.py` binds a fresh Turn execution context and event observer. `src/fleet_rlm/rlm/recursion.py` admits bounded child calls. Root execution starts at Fleet depth zero; one native child level runs at depth one. Deeper delegation falls back to the configured Sub LM rather than creating another Sandbox.
-
-DSPy owns native `REPLHistory` and trajectory semantics. Fleet supplies a Turn-local history and bindings, then projects bounded reasoning, code, output, tool, status, and result evidence into `src/fleet_rlm/rlm/events.py`.
-
-## Runtime policy and safety
-
-`config/fleet.toml` is the policy authority. `src/fleet_rlm/config/loader.py` deep-merges defaults with the selected profile and validates the complete result before composition. `src/fleet_rlm/cli/bind_safety.py` rejects non-loopback binds unless the operator explicitly opts in. The settings API exposes non-secret policy metadata only.
-
-The [configuration reference](reference--configuration) covers policy fields. The [security page](security) covers trust boundaries and public-data filtering.
+- [Systems](systems) — one section per internal subsystem
+- [Session and turn](primitives--session-and-turn) — the domain primitives behind the flow
+- [Design decisions](background--design-decisions) — why the runtime is shaped this way

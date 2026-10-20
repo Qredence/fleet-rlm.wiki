@@ -1,70 +1,79 @@
 # Tooling
 
+The toolchain is uv, Ruff, ty, pytest, pre-commit, hatchling, and CircleCI. There is no Node
+toolchain and no second language in the build.
 
-The repository uses uv for Python, pnpm for the terminal client, Ruff and ty
-for static checks, Make targets for repeatable validation, and CI workflows
-for release and live-provider lanes.
+Active contributors: Zachary Bensalem
 
-## Python toolchain
+## Make targets
 
-The backend package is `fleet-rlm` `0.7.6`, supports Python 3.11 through 3.13,
-and uses `src/fleet_rlm/` as its package root. Install development tools with
-`uv sync --all-extras --dev`. Console entry points are `fleet` and
-`fleet-rlm`.
+| Target | Command | Purpose |
+| --- | --- | --- |
+| `make install-dev` | `uv sync --dev` | Runtime plus development dependencies |
+| `make serve` | `uv run fleet serve` | Start the API |
+| `make cli` | `uv run fleet --help` | Show client help |
+| `make test` | `uv run pytest` | Non-live suite |
+| `make lint` | `uv run ruff check` | Lint |
+| `make format` | `uv run ruff format` | Rewrite formatting |
+| `make format-check` | `uv run ruff format --check` | Check without rewriting |
+| `make typecheck` | `uv run ty check` | Type-check `src/` |
+| `make check-docs` | `uv run python scripts/check_docs.py` | Local documentation links |
+| `make api-check` | `uv run python scripts/openapi_contract.py check` | OpenAPI contract drift |
+| `make api-sync` | `uv run python scripts/openapi_contract.py generate` | Regenerate `openapi.yaml` |
+| `make build` | `uv build` | Wheel and sdist |
+| `make check` | tests + lint + format + types + docs + API + build | Non-live quality gate |
+| `make check-security` | `uv export` + `pip-audit` | Dependency audit with the single `PYSEC-2026-2447` suppression |
+| `make eval-dataset`, `make eval`, `make optimize SESSION=<id>` | `fleet eval` / `fleet optimize` | Live evaluation and optimization |
 
-- Ruff runs lint and format checks.
-- `uv run ty check src` type-checks application code.
-- `make check-deps` runs deptry.
-- `make check-security` runs pip-audit and bandit.
-- `make precommit-run` runs repository hooks.
+## uv
 
-## Makefile inventory
+- `uv.lock` is the resolved reference. `[tool.uv].environments` covers macOS and Linux only; Windows
+  is intentionally not locked.
+- `override-dependencies` pins security floors for transitive packages (aiohttp, cryptography, idna,
+  mako, gitpython, starlette, litellm, urllib3, multidict, werkzeug, sqlparse). Litellm is a DSPy
+  transitive dependency; `src/` never imports it.
+- Build backend is hatchling. The wheel packages `src/fleet_rlm`; the sdist includes `src`, `tests`,
+  `config`, `docs`, `scripts`, `openapi.yaml`, and `CHANGELOG.md`.
 
-The main targets are:
+## Ruff
 
-- setup: `install`, `install-dev`, `install-all`;
-- development: `dev`, `format`, `format-check`, `lint`, `typecheck`;
-- tests: `test`, `test-unit`, `test-contract`, `test-packaging`, `test-db`,
-  `test-daytona-cov`;
-- live benchmarks: `benchmark-daytona-lifecycle`,
-  `benchmark-native-long-context`;
-- quality: `check`, `check-release`, `check-docs`, `check-security`,
-  `check-deps`, `check-codebase-tree`, `check-dependency-boundaries`,
-  `api-check`, `stream-check`, and `tui-check`;
-- generation: `api-sync`, `stream-sync`, `profile-matrix`;
-- provider/release: `daytona-snapshot-create`, `daytona-snapshot-check`,
-  `build`, `build-release`, and `release`.
+- Line length 120. Selected rules: `F,E,W,I,N,B,UP,A,T20,ARG,RUF,SIM,LOG,D` with `D105`/`D107`
+  ignored and Google pydocstyle convention.
+- `T201` (print) is allowed only in `src/fleet_rlm/optimize/gepa.py` and
+  `src/fleet_rlm/optimize/dataset.py`, which print operator-facing CLI output. Tests and scripts are
+  exempt from docstring rules.
+- The formatter owns quotes and trailing commas, so `Q` and `COM` are not selected.
 
-`make check` is the broad local gate. It runs lint, format, type checks,
-non-live coverage, API/TUI checks, dependency-boundary checks, and docs checks.
+## ty
 
-## Generators
+`ty check` runs on `src/` only. Tests use duck-typed fakes and are not type-checked. Deprecated
+symbols and unused ignore comments are errors.
 
-- `scripts/openapi_tools.py` owns `openapi.yaml` and generated TUI HTTP types.
-- `scripts/generate_tui_chunk_validation.py` owns generated stream validation.
-- `scripts/generate_stream_fixture.py` owns the TUI turn-stream fixture.
-- `scripts/generate_profile_matrix.py` derives the policy matrix from
-  `config/fleet.toml`.
-- `scripts/validate_release.py` checks release hygiene, metadata, and wheel
-  contents.
+## Scripts
 
-Do not hand-edit generated contracts under
-`tools/fleet-tui/src/generated/`; use the root generation targets.
+| Script | Purpose |
+| --- | --- |
+| `scripts/check_docs.py` | Local markdown link validation (`make check-docs`) |
+| `scripts/openapi_contract.py` | Generate or check `openapi.yaml` |
+| `scripts/release_checks.py` | Release preflight, artifact verification, manifest, smoke |
+| `scripts/run-tui.sh` | Run the terminal client locally |
+| `scripts/verify_runtime_live.py` | Live runtime verification |
+| `scripts/verify_gepa_live.py` | Live GEPA verification |
+
+## pre-commit
+
+`.pre-commit-config.yaml` runs hygiene hooks (large files, case conflicts, merge conflicts, EOF,
+trailing whitespace, YAML), Ruff check and format, a local `ty-check` hook, and a local fast test
+hook. Run `make precommit-run` or `uv run pre-commit run --all-files`.
 
 ## CI
 
-GitHub Actions contains the manual live benchmark and release workflows.
-CircleCI runs the main quality, lint/type, backend test, coverage, compatibility,
-TUI, deployment, and rollback configuration. PyPI publishing is opt-in.
+CircleCI is the active pipeline: static checks, Python 3.11/3.13 full tests, Python 3.12 Smarter
+Testing, package build and smoke, dependency audit, and the aggregate `quality` gate, plus guarded
+release jobs. See [Development workflow](how-to-contribute--development-workflow).
 
-## TUI toolchain
+## Related
 
-`tools/fleet-tui/package.json` requires Node `>=22.19.0` and pins pnpm
-`11.15.1`. Runtime packages include `@earendil-works/pi-tui` `0.84.2` and
-`highlight.js` `10.7.3`. Development tools include Biome `2.5.8`,
-TypeScript `5.9.3`, tsx `4.23.1`, openapi-typescript `7.13.0`, and Vitest
-`4.1.10`.
-
-Use `make tui-check` for the complete client lane. It runs API and stream
-checks, format/lint/type checks, and the Vitest suite from
-`tools/fleet-tui/`.
+- [Testing](how-to-contribute--testing)
+- [Dependencies](reference--dependencies)
+- [Development workflow](how-to-contribute--development-workflow)

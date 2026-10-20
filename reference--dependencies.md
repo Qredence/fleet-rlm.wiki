@@ -1,83 +1,81 @@
 # Dependencies
 
-The runtime declares 19 Python dependencies in `pyproject.toml`. The lockfile
-is `uv.lock`; resolution also applies ten security and compatibility floors
-from `[tool.uv].override-dependencies`. The terminal client has two runtime
-packages and six development packages.
+Fleet RLM Lite is Python-only. `pyproject.toml` declares the constraints; `uv.lock` records the
+resolved versions for macOS and Linux.
 
-## Python runtime dependencies
+Active contributors: Zachary Bensalem
 
-| Group | Packages |
+## Runtime dependencies (17)
+
+| Package | Constraint | Role |
+| --- | --- | --- |
+| `dspy[typesafe]` | `>=3.4.1,<3.5` | RLM, Flex, GEPA, signatures, LM facade |
+| `daytona` | `==0.224.0` | Sandbox execution and Volume API |
+| `mlflow` | `==3.17.1` | Tracing, scorers, evaluation, Unity Catalog storage |
+| `databricks-sdk` | `>=0.153.0,<1` | Model discovery and workspace authentication |
+| `psycopg[binary]` | `>=3.3.6,<4` | PostgreSQL driver |
+| `psycopg-pool` | `>=3.2.6,<4` | Connection pooling |
+| `fastapi[standard]` | `==0.142.2` | HTTP API and SSE |
+| `python-multipart` | `>=0.0.12` | File upload forms |
+| `uvicorn[standard]` | `>=0.54.0,<1` | ASGI server |
+| `pydantic` | `>=2.13.5,<3` | Request/response and evidence models |
+| `pydantic-settings` | `>=2.15.0,<3` | Typed settings loading |
+| `python-dotenv` | `>=1.2.3` | `.env` loading |
+| `pyyaml` | `>=6.0.3,<7` | Skill frontmatter and config parsing |
+| `httpx` | `>=0.28.1,<1` | Client HTTP calls, including test transport |
+| `rich` | `>=13.9.0` | Terminal rendering and fallback TUI |
+| `prompt-toolkit` | `>=3.0.50,<4` | Prompt input and completion |
+| `textual` | `>=8.2.8` | Fullscreen TUI |
+
+DSpy, Daytona, and MLflow are pinned tightly because Fleet depends on version-sensitive internals.
+`src/fleet_rlm/dspy_support.py` isolates those internals and contract tests must be revalidated before
+changing the DSPy range.
+
+## Development group
+
+`[dependency-groups].dev` (PEP 735): `pytest>=9.1`, `pytest-asyncio>=1.4`, `ruff>=0.17.1`,
+`ty>=0.0.89`, `pre-commit>=4.7.0`, `pip-audit>=2.10.1,<3`, `twine>=7.0.0,<8`, `coverage>=7.6,<8`.
+There is deliberately no published `dev` extra; local workflows run `uv sync --dev`.
+
+## Resolution constraints
+
+- `[tool.uv].environments` covers `sys_platform == 'darwin'` and `sys_platform == 'linux'`. Windows
+  is intentionally not covered by the lock.
+- `override-dependencies` pins security floors for transitive packages. Each exists because an older
+  release carries an advisory or metadata problem:
+
+| Override | Reason |
 | --- | --- |
-| LLM and tracing | `dspy==3.3.1`, `packaging>=24,<27`, `mlflow>=3.15,<4` |
-| Daytona and transport | `daytona==0.207.0`, `httpx>=0.28,<1`, `urllib3>=2.7,<3` |
-| Persistence | `aiosqlite>=0.20.0`, `alembic>=1.18.5,<2`, `asyncpg>=0.31.0,<1`, `psycopg>=3.3.4,<4`, `sqlalchemy[asyncio]>=2.0.51,<3` |
-| Web API | `fastapi[standard]==0.141.1`, `uvicorn>=0.47.0,<1` |
-| Validation and configuration | `pydantic>=2.13.4,<3`, `pydantic-settings>=2.14.2,<3`, `python-dotenv>=1.2.2`, `pyyaml>=6.0.3,<7`, `tomlkit>=0.13,<1` |
-| Analytics | `posthog>=7.39.1,<8` |
+| `aiohttp>=3.14.4` | LiteLLM 1.83.x pins older vulnerable releases |
+| `cryptography>=50.0.0` | Older 44–49 line exposes a PKCS#7 Bleichenbacher oracle |
+| `idna>=3.16` | `idna.encode()` bypass advisory |
+| `mako>=1.3.12` | TemplateLookup traversal with Windows backslash URIs |
+| `gitpython>=3.1.58` | Unsafe git option forwarding and path access |
+| `starlette>=1.3.1` | Form-limit DoS and request URL hostname parsing advisories |
+| `litellm>=1.87.0` | CVE remediation family; litellm is a DSPy transitive dependency only |
+| `urllib3>=2.7.0` | Redirect header leak and streaming decompression issues |
+| `multidict>=6.9.1,<7` | Memory leak in attacker-controlled item-view operations |
+| `werkzeug>=3.1.9` | Windows path traversal in `safe_join` |
+| `sqlparse>=0.6.0` | Parsing DoS and code-generation flaws |
 
-The application uses `dspy.LM` as its only LLM abstraction. Fleet does not
-import LiteLLM directly; LiteLLM is a DSPy transitive dependency.
+`src/` never imports litellm. The override is the policy mechanism, not a direct dependency.
 
-## Resolver overrides
+## Packaging
 
-The `[tool.uv]` override table forces these floors even when transitive
-metadata would select older versions:
+- Name `fleet-rlm`, version `0.8.0`, license MIT, Python `>=3.11,<3.14`.
+- Build backend hatchling. The wheel packages `src/fleet_rlm`; the sdist includes `src`, `tests`,
+  `config`, `docs`, `scripts`, `openapi.yaml`, and `CHANGELOG.md`.
+- Console scripts: `fleet` and `fleet-rlm`, both pointing at `fleet_rlm.cli:main`.
 
-| Package | Bound | Reason |
-| --- | --- | --- |
-| `aiohttp` | `>=3.14.3` | Patched floor for transitive LiteLLM releases |
-| `cryptography` | `>=50.0.0` | Avoids the tracked PKCS#7 oracle issue |
-| `idna` | `>=3.16` | Avoids the `idna.encode()` bypass advisory |
-| `mako` | `>=1.3.12` | Avoids TemplateLookup traversal behavior |
-| `python-dotenv` | `>=1.2.2` | Keeps the direct and resolver floors aligned |
-| `gitpython` | `>=3.1.58` | Avoids unsafe Git option/path handling |
-| `starlette` | `>=1.3.1` | Avoids form-limit and hostname parsing advisories |
-| `litellm` | `>=1.87.0` | Keeps DSPy's transitive provider package above the reviewed floor |
-| `urllib3` | `>=2.7.0` | Avoids redirect-header and streaming issues |
-| `sqlparse` | `>=0.6.0` | Avoids SQL parsing and code-generation flaws |
+## Audit
 
-These are resolver policy, not direct application imports. `make check` and
-the packaging tests verify the installed dependency surface.
+`make check-security` exports the locked dependency set and runs `pip-audit`. The only suppression is
+`PYSEC-2026-2447` for transitive `diskcache==5.6.3`, which has no fixed upstream release and requires
+write access to its cache directory. Remove the suppression when DSPy drops the package or a fixed
+release ships.
 
-## Optional extras
+## Related
 
-| Extra | Packages | Use |
-| --- | --- | --- |
-| `server` | `psycopg[binary]>=3.3.4,<4`, `uvicorn[standard]>=0.47.0,<1` | Production serving conveniences |
-| `benchmark` | `databricks-agents>=1.5` | Databricks benchmark/evaluation tooling |
-| `optimize` | `gepa==0.1.4` | Offline signature optimization |
-
-The dev dependency group contains pre-commit, pytest, pytest-asyncio,
-pytest-cov, pytest-timeout, pytest-xdist, Ruff, and `ty`.
-
-## TUI dependencies
-
-`tools/fleet-tui/package.json` uses Node `>=22.19.0` and pnpm `11.15.1`.
-
-| Package | Version | Role |
-| --- | --- | --- |
-| `@earendil-works/pi-tui` | `0.84.2` | Alternate-screen terminal renderer |
-| `highlight.js` | `10.7.3` | Code and output highlighting |
-| `@biomejs/biome` | `2.5.8` | Format and lint |
-| `@types/node` | `22.20.1` | Node types |
-| `openapi-typescript` | `7.13.0` | Generated HTTP types |
-| `tsx` | `4.23.1` | TypeScript CLI execution |
-| `typescript` | `5.9.3` | Type checking |
-| `vitest` | `4.1.10` | TUI tests |
-
-`tools/fleet-tui/src/generated/` is generated by the root API commands. Do not
-edit those files by hand.
-
-## Key source files
-
-| File | Role |
-| --- | --- |
-| `pyproject.toml` | Python requirements, extras, and resolver overrides |
-| `uv.lock` | Cross-platform resolved dependency graph |
-| `tools/fleet-tui/package.json` | TUI engines, scripts, and package pins |
-| `tools/fleet-tui/pnpm-lock.yaml` | Locked TUI dependency graph |
-| `Makefile` | Install, check, API, and TUI validation commands |
-
-Related: [Dependency freshness](cleanup-opportunities--dependency-freshness)
-and [RLM runtime](systems--rlm-runtime).
+- [Tooling](how-to-contribute--tooling)
+- [Configuration](reference--configuration)
+- [Cleanup opportunities](cleanup-opportunities)

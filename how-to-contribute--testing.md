@@ -1,113 +1,75 @@
 # Testing
 
-The validation lane map, from `docs/how-to-guides/testing-strategy.md`, the `Makefile`, and the
-pytest and coverage configuration in `pyproject.toml`. For the surrounding workflow, see
-[Development workflow](how-to-contribute--development-workflow).
+Tests are pytest-based, split into non-live suites that CI always runs and live canaries that need
+real external resources. The non-live suite covers behavior boundaries with fakes; it never proves
+provider compatibility, sandbox connectivity, or measured quality.
 
-## Suite inventory
+Active contributors: Zachary Bensalem
 
-| Suite | Path | Purpose |
-| --- | --- | --- |
-| Backend unit | `tests/unit/backend/` | domain, adapters, configuration, routes, runtime modules |
-| Script unit | `tests/unit/scripts/` | supported helper behavior |
-| LiteLLM invariant | `tests/unit/test_litellm_invariant.py` | forbids direct application LiteLLM use |
-| Backend contracts | `tests/contracts/backend/` | API, persistence, packaging, composition, boundary contracts |
-| End to end | `tests/e2e/` | canonical local process and request flows |
-| TUI | `tools/fleet-tui/src/tests/`, `tools/fleet-tui/src/tui/tests/` | transport, projection, store, commands, rendering |
-| Database | tests marked `db` | explicit configured database behavior |
-| Live Daytona | `tests/live/backend/` | credentialed provider proofs (MVP, durability, workspace memory, cancellation, recursion) |
+## Configuration
 
-Pytest markers are declared in `[tool.pytest.ini_options]`: `unit`, `integration`, `contracts`,
-`db`, `e2e`, `benchmark`, `live_llm`, and `live_daytona`. The global timeout is 30 seconds
-(`--timeout=30`, thread method).
+From `pyproject.toml`:
 
-## Default fast lane
+- `minversion = "9.0"`, `pythonpath = ["src"]`, `testpaths = ["tests"]`, `addopts = ["-q"]`.
+- `strict = true`: unknown markers, config, and parametrization IDs fail.
+- `asyncio_mode = "strict"` with `pytest-asyncio`.
 
-```bash
-make test
-```
+There is no coverage threshold configured. `coverage` is a development dependency used ad hoc, not
+a gate.
 
-`make test` runs `tests/unit/backend`, `tests/unit/scripts`, `tests/contracts/backend`,
-`tests/freeze`, `tests/unit/test_litellm_invariant.py`, and `tests/e2e` with the marker expression
-`not live_llm and not live_daytona and not benchmark and not db`. Two things make this lane safe to
-run anywhere:
+## Suites
 
-- `PYTEST_ISOLATED` clears the legacy Daytona/OpenAI references, the configured LLM base URL, and
-  database URL for the default lane. Tests still install the explicit credential-free composition
-  from `src/fleet_rlm/composition/testing.py`; the fast lane does not infer a live provider.
-- Parallelism is capped at two xdist workers: `-n auto --maxprocesses=2`, overridable only on a
-  runner with verified capacity via `make test PYTEST_XDIST_MAX_WORKERS=<count>`.
+| Suite | Files | Lines | Covers |
+| --- | --- | --- | --- |
+| `tests/api/` | 4 | 1,239 | Routes, SSE, request/response contracts |
+| `tests/engine/` | 4 | 779 | Programs, turn pipeline, delegation |
+| `tests/lite/` | 12 | 2,954 | CLI, launcher, config, skills, session behavior |
+| `tests/optimize/` | 7 | 2,658 | Scorers, GEPA, evaluation, evidence, datasets |
+| `tests/sandbox/` | 7 | 1,815 | Manager, interpreter, transport, runtime |
+| `tests/store/` | 3 | 510 | Store, migrations, turn commits |
+| `tests/tui/` | 1 | 786 | Command table and rendering |
+| `tests/ci/` | 1 | 156 | CI configuration contracts |
+| `tests/` (root) | 2 | 440 | Cross-cutting boundary tests |
 
-Determinism comes from `src/fleet_rlm/composition/testing.py`: private tests install a
-credential-free deterministic composition explicitly. It is a test seam, not a public runtime
-profile; the only public Run Environment is `daytona`.
+Totals: 41 test files and 11,337 lines against 46 source files and 14,238 lines, roughly 0.80 test
+lines per source line.
 
-## Coverage gate
+## Run tests
 
 ```bash
-make test-daytona-cov
+uv run pytest -q tests/store/test_db.py     # focused
+uv run pytest -q tests/sandbox              # one suite
+make test                                   # complete non-live suite
 ```
 
-This runs the same canonical non-live corpus with branch coverage over all of `src/fleet_rlm`
-(`[tool.coverage.run]` sets `branch = true` and `source = ["src/fleet_rlm"]`), fails below 75%
-(`fail_under = 75` in `[tool.coverage.report]`, with missing lines printed), and writes
-`.scratch/coverage/daytona.xml`. CircleCI runs it as one aggregate job because unit and E2E shards
-cannot enforce a package-wide threshold individually.
+Focused first, then the gate. `make check` adds lint, format, `ty`, docs, OpenAPI, and build checks.
 
-## Full gate
+## What to fake
 
-```bash
-make check
-```
+- **DSPy LMs and predictors**: fakes at the call boundary, never a network call.
+- **Daytona**: fake client/manager objects that record calls and return scripted results. Live
+  sandbox behavior lives in explicitly authorized live runs.
+- **MLflow**: fake trace/span objects shaped like the real ones; scorer tests construct trace trees
+  directly.
+- **PostgreSQL**: the store tests use fakes and SQL contract checks; a real database is an
+  integration resource, not a CI dependency.
 
-`make check` chains lint, format-check, typecheck, `test-daytona-cov`, `api-check`, `tui-check`,
-`check-codebase-tree`, and `check-docs`. Run it before requesting review.
+## Live vs non-live
 
-## TUI lane
+`make test` and CI must not require Daytona, model-provider, database, or production credentials.
+Live verification scripts exist in `scripts/` (`verify_runtime_live.py`, `verify_gepa_live.py`) and
+runbooks in `docs/runbooks/` describe canary procedures. Live runs require explicit authorization and
+disposable or approved resources.
 
-```bash
-make tui-check
-```
+## What unit tests do not establish
 
-This runs `api-check` and `stream-check`, then pnpm `format:check`, `lint`, `typecheck`, and `test`
-inside `tools/fleet-tui/` (vitest 4.1.10, biome 2.5.8, TypeScript 5.9.3; Node 22.19+ and pnpm
-required). Tests observe the application through an injected deterministic terminal and cover strict
-stream state, live/durable ordering, atomic hydration, commands, cancellation, alternate-screen
-scroll, and large-history render cost. Individual lanes:
+Passing tests is not evidence of provider compatibility, sandbox isolation, or a measured quality
+improvement. GEPA promotion gates and live canaries carry that burden; see
+[GEPA runner](systems--optimization--gepa-runner) and
+[Evaluation canary](https://github.com/Qredence/fleet-rlm/blob/main/docs/runbooks/evaluation-canary.md).
 
-```bash
-pnpm --dir tools/fleet-tui run test
-pnpm --dir tools/fleet-tui run typecheck
-```
+## Related
 
-## Stream fixture
-
-`make stream-check` verifies the TUI turn-stream fixture against current code through
-`scripts/generate_stream_fixture.py`; regenerate it with `make stream-sync` when the stream
-projection changes.
-
-## Database lane
-
-Tests marked `db` run only against an explicitly configured database. Alembic owns live schema;
-against an empty database use `uv run alembic upgrade head` and `uv run alembic check` for drift.
-`create_tables` is restricted to explicit SQLite test/offline helpers.
-
-## Live lanes
-
-Credentialed proofs are opt-in with `FLEET_LIVE=1` and canonical `FLEET_*` configuration. They load
-the repo `.env` via python-dotenv with `override=False`, so existing process exports win:
-
-```bash
-FLEET_LIVE=1 uv run pytest tests/live/backend/test_fleet_rlm_daytona_mvp.py -q -n 0 --timeout=900
-FLEET_LIVE=1 uv run pytest tests/live/backend/test_attachment_artifact_durability.py -q -n 0
-uv run python scripts/live_daytona_verify.py \
-  --output .scratch/release-ready-mvp/assets/daytona-mvp-proof.json
-```
-
-The release-oriented verifier `scripts/live_daytona_verify.py` records a passing receipt at the
-exact candidate SHA, verifies provider cleanup and secret isolation, and must be paired with
-same-SHA CI, local release, and human attestations before promotion. Select the intended profile
-through `[config] default_profile` first (shipped default is `daytona-recursive`); see
-`docs/reference/profile-matrix.md` for required provider values. Historical receipts do not prove a
-later tip. The live lifecycle benchmark is `make benchmark-daytona-lifecycle`; the native
-whole-value context benchmark is `make benchmark-native-long-context`.
+- [Development workflow](how-to-contribute--development-workflow)
+- [Debugging](how-to-contribute--debugging)
+- [Tooling](how-to-contribute--tooling)

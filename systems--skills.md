@@ -1,135 +1,168 @@
 # Skills
-Active contributors: Zachary BENSALEM, Zochory
 
+Active contributors: Zachary Bensalem
+
+A Skill is a validated directory of instructions and optional resources that the model can discover,
+activate, and read or run in the sandbox. Fleet ships three bundled Skills, accepts user Skills from
+`.fleet/skills/`, synchronizes them into the Session Volume before each Turn, and exposes only a
+compact catalog in the prompt until the model asks for more. This subsystem owns validation,
+synchronization, catalog rendering, and the sandbox-side helpers. It does not own routing or the
+choice of which Skills to preload; that belongs to the engine.
 
 ## Purpose
 
-`src/fleet_rlm/skills/` implements Fleet's bundled Skill system: a fixed, trusted,
-in-memory catalog of five Skills that ship inside the Python wheel, plus the
-progressive-disclosure machinery that exposes them to the RLM as `dspy.Tool`
-objects. Skills carry model-facing workflow instructions (`SKILL.md`), never
-executable code: bundled Skills never register executable tools of their own.
-Discovery, identity, and resources belong to validated manifests; the host
-catalog binds only one optional DSPy Signature (for `data-analysis`).
+Skills give the agent reusable procedures without putting every procedure in the system prompt.
+The design has three goals:
+
+1. **Progressive disclosure.** The prompt carries a name and one-sentence description per Skill. Full
+   instructions appear only after the model activates one, and individual reference files only after
+   it reads them.
+2. **A trusted local source.** Bundled Skills travel with the installed package; user Skills live in
+   the repository or working directory. Developer guidance under `.agents/skills/` is never treated
+   as user Skill content.
+3. **Isolation per Session.** Each Session gets its own `/workspace/skills` path on the Daytona
+   Volume, so runtime-authored Skills do not leak between Sessions and cannot rewrite the local
+   checkout without an explicit pull.
+
+The user-facing walkthrough is [Skills progressive disclosure](features--skills-progressive-disclosure).
 
 ## Directory layout
 
+```text
+src/fleet_rlm/
+├── skills.py                        validation, sync, export, catalog, sandbox helper source
+└── bundled_skills/
+    ├── tabular-analysis/SKILL.md    CSV/JSON aggregation, artifact report, verify script
+    ├── long-context-search/SKILL.md whole-file search and counting over large logs
+    └── delegation/SKILL.md          when and how to spawn child agents
 ```
-src/fleet_rlm/skills/
-├── catalog.py          # Immutable SkillCatalog over stable UUIDs
-├── errors.py           # Closed public error vocabulary
-├── manifest.py         # SKILL.md parsing and bundle validation
-├── models.py           # Frozen domain types (SkillCard, SkillDefinition, ...)
-├── resolver.py         # Exact version-pinned selection, signature resolution
-├── signatures.py       # DataAnalysisSignature + contract validation
-├── tools.py            # SkillToolHost: load_skill / read_skill_resource
-└── bundled/            # data-analysis, dspy-rlm, long-context,
-                        # report-builder, workspace-files + README.md
+
+A Skill directory at rest looks like this:
+
+```text
+tabular-analysis/
+├── SKILL.md          YAML frontmatter plus Markdown instructions
+├── scripts/          optional bounded executables (.py or .sh)
+├── references/       optional documents read selectively
+└── assets/           optional data files read selectively
 ```
+
+`SKILL.md` must begin at byte 0 with `---`-delimited YAML containing string `name` and
+`description` fields. The body is the instruction text. Every other file is optional.
 
 ## Key abstractions
 
-| Type / function | File | Description |
-|---|---|---|
-| `SkillCatalog` | `src/fleet_rlm/skills/catalog.py` | Immutable definitions keyed by `uuid5` stable ids |
-| `build_bundled_skill_catalog()` | `src/fleet_rlm/skills/catalog.py` | Loads and validates all bundled manifests at startup |
-| `SkillManifest` | `src/fleet_rlm/skills/manifest.py` | Skill-owned discovery, workflow, and resource metadata |
-| `SkillCard` | `src/fleet_rlm/skills/models.py` | Bounded discovery metadata without instructions or bodies |
-| `SkillDefinition` | `src/fleet_rlm/skills/models.py` | Trusted definition retained only by the host |
-| `SkillSelectionRef` | `src/fleet_rlm/skills/models.py` | Version-pinned selection persisted with a Turn input |
-| `ResolvedSkills` | `src/fleet_rlm/skills/models.py` | Deterministic selection result: cards, instructions, signature |
-| `resolve_selected_skills()` | `src/fleet_rlm/skills/resolver.py` | Pure exact selection for zero to four refs |
-| `DataAnalysisSignature` | `src/fleet_rlm/skills/signatures.py` | The only custom validated `dspy.Signature` |
-| `validate_skill_signature()` | `src/fleet_rlm/skills/signatures.py` | Requires Fleet inputs plus required `answer: str` output |
-| `SkillToolHost` | `src/fleet_rlm/skills/tools.py` | Turn-bound `load_skill` / `read_skill_resource` host |
-| `SkillError` hierarchy | `src/fleet_rlm/skills/errors.py` | Client-safe closed errors |
+| Abstraction | Code | Role |
+| --- | --- | --- |
+| `parse_and_validate_skill_md` | `src/fleet_rlm/skills.py` | Validates folder name, frontmatter, description length, and nonempty body |
+| `SkillManager` | `src/fleet_rlm/skills.py` | Dataclass holding the sandbox manager, local Skill dir, and bundled Skill dir |
+| `sync_local_skills_to_volume` | `src/fleet_rlm/skills.py` | Validates and uploads the merged Skill set, enforcing conflict rules |
+| `export_volume_skills_to_local` | `src/fleet_rlm/skills.py` | Pulls runtime-authored Skills back into `.fleet/skills/` without overwriting local files |
+| `build_catalog_xml` | `src/fleet_rlm/skills.py` | Runs the sandbox catalog helper and renders the Stage-1 XML |
+| `catalog_xml` | `src/fleet_rlm/skills.py` | Stable, XML-escaped `<available_skills>` rendering |
+| `SANDBOX_SKILL_HELPERS_CODE` | `src/fleet_rlm/skills.py` | Sandbox-side source defining `list_skills`, `use_skill`, `read_skill_reference`, `run_skill_script`, `save_skill` |
+| `BUNDLED_SKILLS_DIR` | `src/fleet_rlm/skills.py` | `src/fleet_rlm/bundled_skills/` |
+| `SkillRelevance` | `src/fleet_rlm/engine/signatures.py` | Typed `relevant` / `not_relevant` decision for optional preloading |
 
 ## How it works
 
-The bundled catalog holds exactly five Skills, each with a directory under
-`src/fleet_rlm/skills/bundled/` whose `SKILL.md` frontmatter declares
-`name`, `description`, `compatibility`, `metadata.version`, `metadata.affordances`,
-`allowed-tools`, and an optional `resources` list. The shipped set:
-
-| Skill | Version | Notes |
-|---|---|---|
-| `data-analysis` | 1.0.0 | Only Skill with a host-bound DSPy Signature (findings, metrics, anomalies outputs) |
-| `dspy-rlm` | 1.0.0 | Defines `dspy.RLM` as Recursive LM / REPL agent, never RAG |
-| `long-context` | 2.0.0 | Bounded retrieval over large documents and datasets |
-| `report-builder` | 1.1.0 | Create, save, read back, and verify reports |
-| `workspace-files` | 1.1.0 | Correct use of workspace, project, Attachment, and Artifact tools |
-
-Disclosure follows three levels. A Turn starts with bounded `SkillCard` values
-as its discovery surface (embedded in `session_context`). With no explicit
-selection, `load_skill` may progressively load up to four advertised Skills and
-returns the full `skill_markdown` body plus a resource directory. Exact
-version-pinned selections (zero to four `SkillSelectionRef` values) instead
-preload and restrict the Turn to that set. `read_skill_resource` returns one
-manifested UTF-8 resource body only after its Skill is loaded. When Session
-Workspace capability exists, loading also best-effort installs resources at
-`skills/<name>/<path>` so generated code can read them; `read_skill_resource`
-remains the canonical fallback.
+Skill content is disclosed in stages. Each stage is a separate host-tool call from generated code.
 
 ```mermaid
-graph TD
-  Catalog[SkillCatalog, in-memory] -->|cards at startup| SessionCtx[session_context SkillCards]
-  Catalog --> Resolver[resolve_selected_skills]
-  Resolver -->|0-4 pinned refs| Resolved[ResolvedSkills]
-  Resolved --> Signature[resolved_signature]
-  SkillToolHost -->|load_skill| Resolved
-  SkillToolHost -->|read_skill_resource| Resources[SkillResource bodies]
-  SkillToolHost -->|install| Workspace[Session Workspace skills/name/path]
-  Signature --> Runner[RLM runner] 
+graph LR
+    A[Turn prepare: validate and sync] --> B[Stage 1: build_catalog_xml]
+    B --> C{Model needs detail?}
+    C -->|no| D[Continue with catalog only]
+    C -->|yes| E[Stage 2: use_skill name]
+    E --> F[Instructions plus resource names]
+    F --> G{Needs a resource?}
+    G -->|reference or asset| H[Stage 3: read_skill_reference]
+    G -->|script| I[Stage 3: run_skill_script]
+    H --> J[Answer or artifact]
+    I --> J
+    J --> K{Task asked to save a Skill?}
+    K -->|yes| L[save_skill into the Session Volume]
+    K -->|no| M[Done]
 ```
 
-Lock discipline in `SkillToolHost` (documented as RC-7): the `RLock` guards
-book-keeping only and is never held across brokered sandbox `write_text` calls,
-avoiding deadlock against the service loop's `drain_public_events`.
+The catalog is generated by executing `SANDBOX_SKILL_HELPERS_CODE` in the sandbox and printing
+`list_skills()`. `list_skills` scans `/workspace/skills/*/SKILL.md`, skips symlinks and oversized
+files, and keeps only entries whose frontmatter name matches the folder and whose description is
+present. `catalog_xml` escapes names with quotes and descriptions without them, producing:
+
+```xml
+<available_skills>
+  <skill name="tabular-analysis">Aggregate, filter, join, and compare CSV or JSON data...</skill>
+</available_skills>
+```
+
+An empty set renders `<available_skills>No Skills installed.</available_skills>` so the prompt always
+has a well-formed block.
+
+`use_skill(name)` resolves the directory through `_skill_dir`, which rejects names that do not match
+`^[a-z0-9]+(?:-[a-z0-9]+)*$`, rejects symlinked directories, and rejects any resolved path outside
+`/workspace/skills`. It then returns the frontmatter description, a JSON map of resource names under
+`scripts/`, `references/`, and `assets/`, and the instruction body. `read_skill_reference` accepts
+paths only under `references/` and `assets/`; `run_skill_script` accepts paths only under `scripts/`,
+allows `.py` and `.sh`, caps arguments at 20, runs with a 60-second timeout, and returns at most the
+last 20,000 characters of combined stdout and stderr.
+
+`save_skill` is how a Session writes a new Skill at runtime. It re-validates the name, a description
+of 1 to 1024 characters, instructions up to 200,000 bytes, at most 20 files per resource folder,
+and a combined instruction-plus-resource budget of 2,000,000 bytes, then writes `SKILL.md` and the
+resource files into the Session Volume.
 
 ## Integration points
 
-- `src/fleet_rlm/app.py` installs the static catalog on `app.state.skill_catalog`
-  via `build_bundled_skill_catalog()` inside `create_app()`; readiness routes
-  report catalog availability.
-- `src/fleet_rlm/api/routes/skills.py` exposes card-only `GET /api/skills` and
-  `GET /api/skills/{id}` (see [api/policy-and-settings](api--policy-and-settings)
-  for the settings side).
-- `src/fleet_rlm/chat/capability_preparation.py` (`prepare_host_capabilities`)
-  creates the Turn-bound `SkillToolHost` and merges `load_skill` /
-  `read_skill_resource` into `RLMExecutionSpec` when no pins are present.
-- Signature shape hooks into the runner via
-  [RLM runtime](rlm-runtime/index.md): `FleetRLMSignature` is the default;
-  a selected custom Signature swaps the output fields.
-- The P23 Memory outbox and runtime wiring reference the catalog from
-  [Composition](systems--composition); the bundled README table is drift-checked by
-  `bundled_skill_readme_diagnostics()`.
+The Turn runner calls `runtime.skill_mgr.sync_local_skills_to_volume()` during preparation and
+`build_catalog_xml()` afterward, then passes the catalog into the program as `skills_catalog`. See
+[Turn pipeline](systems--engine--turn-pipeline).
+
+`AdaptiveFleetEngine` may append up to three full `SKILL.md` documents to that catalog when the
+optional TypeSafe backend marks them relevant. That path is described on
+[TypeSafe skill selection](systems--skills--typesafe-selection); the persistence and conflict rules are described
+on [Bundled and user skills](systems--skills--bundled-and-user-skills).
+
+`ChildAgents.spawn_agent` copies the Session's `skills/` subtree into a child sandbox so a delegated
+subtask can use the same Skills. See [Delegation](systems--engine--delegation).
+
+The compiled-program loader is unrelated, but the Skill catalog text is part of the program input and
+therefore part of the replay snapshot. A GEPA rollout restores the captured Skills revision rather
+than reading the current local folder. See [Replay](systems--session-and-workspace) and
+[Optimization](systems--optimization).
 
 ## Entry points for modification
 
-- Add or change a Skill: edit its directory under `src/fleet_rlm/skills/bundled/`
-  (manifest plus resources), then update `bundled/README.md` so the drift check
-  passes. Names must match the directory name.
-- Bind a new custom Signature: add a class like `DataAnalysisSignature` in
-  `signatures.py` and map it in `_SIGNATURE_BINDINGS` in `catalog.py`; bundle
-  validation requires it to define the four Fleet inputs and a required
-  `answer: str` output.
-- Change selection rules (limit, pinning semantics): `resolver.py`.
-- Change tool exposure or resource installation behavior: `tools.py`
-  (`SkillToolHost`, `event_views`).
-- Manifest validation rules (frontmatter fields, pip bytecode tolerance): `manifest.py`.
+- Change validation rules in `parse_and_validate_skill_md` and the matching sandbox helper source in
+  `src/fleet_rlm/skills.py` together. The sandbox copy is authoritative at runtime.
+- Change bundled Skill behavior by editing the relevant `SKILL.md`; it travels with the package and
+  is replaced in the Volume when its bytes change.
+- Change the catalog shape in `catalog_xml`. Keep the `<available_skills>` wrapper and the
+  `name`/description attributes stable, because triage, the Skill selector, and the prompt all parse
+  this text.
+- Change size or count limits in the module constants at the top of `src/fleet_rlm/skills.py` and in
+  `SANDBOX_SKILL_HELPERS_CODE`; the two must agree.
+- Add a new bundled Skill by creating `src/fleet_rlm/bundled_skills/<name>/SKILL.md` with a matching
+  frontmatter name.
 
 ## Key source files
 
-| File | Role |
-|---|---|
-| `src/fleet_rlm/skills/catalog.py` | Catalog construction, stable ids, README drift check |
-| `src/fleet_rlm/skills/manifest.py` | SKILL.md frontmatter validation, bundle resource checks |
-| `src/fleet_rlm/skills/models.py` | Frozen Skill domain types |
-| `src/fleet_rlm/skills/resolver.py` | Exact selection and signature/schema resolution |
-| `src/fleet_rlm/skills/signatures.py` | `DataAnalysisSignature` and signature contract validation |
-| `src/fleet_rlm/skills/tools.py` | `SkillToolHost` progressive tools and event views |
-| `src/fleet_rlm/skills/bundled/README.md` | Human catalog table, validated against manifests |
+| File | Contents |
+| --- | --- |
+| `src/fleet_rlm/skills.py` | Validation, `SkillManager`, sync and export, catalog rendering, sandbox helper source |
+| `src/fleet_rlm/bundled_skills/tabular-analysis/SKILL.md` | Bundled data-analysis procedure with artifact and verification guidance |
+| `src/fleet_rlm/bundled_skills/long-context-search/SKILL.md` | Bundled whole-file search and counting procedure |
+| `src/fleet_rlm/bundled_skills/delegation/SKILL.md` | Bundled guidance for spawning child agents |
+| `src/fleet_rlm/engine/signatures.py` | `SkillRelevance` signature |
+| `src/fleet_rlm/engine/programs.py` | `_select_skills` and the preload limits |
+| `src/fleet_rlm/api/routes/sessions.py` | `/skills`, `/skills/push`, `/skills/pull` endpoints |
 
-See [features/skills-progressive-disclosure](features--skills-progressive-disclosure)
-for the operator-facing narrative and [primitives/skills-and-profiles](primitives--skills-and-profiles)
-for the shared types.
+## Related
+
+- [Bundled and user skills](systems--skills--bundled-and-user-skills)
+- [TypeSafe skill selection](systems--skills--typesafe-selection)
+- [Skills progressive disclosure](features--skills-progressive-disclosure)
+- [Engine](systems--engine)
+- [Turn pipeline](systems--engine--turn-pipeline)
+- [Delegation](systems--engine--delegation)
+- [Configuration](reference--configuration)

@@ -1,11 +1,27 @@
 # Background
 
-This section holds the technical rationale behind Fleet RLM's design rather than how-to instructions. Codes and docs describe what the system does; these pages record why it is shaped this way, so a reader can tell a deliberate constraint from an accident worth fixing.
+Why the runtime looks the way it does. These pages record the refactor that produced Fleet RLM Lite
+and the design trade-offs that survived it.
 
-The pages:
+Active contributors: Zachary Bensalem
 
-- [Design decisions](background--design-decisions), the durable architecture choices (DSPy-only LLM access, transport-neutral events, ownership splits, the exclusive Daytona boundary) with the reasoning from `ARCHITECTURE.md` and `AGENTS.md`.
-- [Pitfalls](background--pitfalls), the danger zones where a plausible-looking change breaks an invariant, and the guard that enforces each one.
-- [Migration context](background--migration-context), what remains relevant today from the project's renames, resets, and cutovers when you touch migrated surfaces.
+## Pages
 
-For the narrative timeline, see [Lore](lore). For the implementation view of the same constraints, see [Architecture](overview--architecture) and the systems pages.
+| Page | Covers |
+| --- | --- |
+| [Refactor to Lite](background--refactor-to-lite) | What the legacy architecture was, when it was removed, what replaced it |
+| [Design decisions](background--design-decisions) | Decisions with consequences, and where each is implemented |
+
+## Why this section exists
+
+The repository history is short but dense: 2,834 commits between February and October 2026, ending in
+a full replacement of the application (PR #623). Code alone does not explain why workspace bytes live
+on a Daytona Volume instead of Postgres, why the HTTP API has no authentication, or why a transport
+failure is treated as an unknown outcome. Those answers are in the commits, the architecture
+document, and the design decisions collected here.
+
+## Related
+
+- [Lore](lore) — the dated narrative history
+- [Architecture](overview--architecture) — the current system
+- [Security](security) — trust boundaries in practice

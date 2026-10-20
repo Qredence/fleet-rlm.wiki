@@ -1,68 +1,72 @@
 # By the numbers
 
-Data collected on 2026-09-04 from the checked-out `origin/main` snapshot.
-Line counts are raw `wc -l` totals, including blank lines, comments, and
-generated files.
+Data collected on 2026-10-20 at commit `26e199728`.
 
 ## Size
 
-### Lines by area
+Fleet RLM Lite is a Python-only codebase. The table below counts staged files at
+the commit above.
 
-| Area | Language | Lines | Files |
-| --- | --- | ---: | ---: |
-| `src/` | Python | 57,600 | 165 |
-| `tests/` | Python | 74,268 | 276 |
-| `scripts/` | Python | 10,601 | 33 |
-| `migrations/` | Python | 551 | 5 |
-| `tools/fleet-tui/src/` | TypeScript | 19,641 | 76 |
-| `docs/` | Markdown | 2,871 | 26 |
-| TOML files | Configuration | 566 | 4 |
+| Measure | Count |
+| --- | --- |
+| Source `.py` files under `src/fleet_rlm/` | 46 |
+| Source Python lines | 14,238 |
+| Test files under `tests/` | 41 |
+| Test Python lines | 11,337 |
+| Tracked `.py` files | 92 |
+| Tracked files, all types | 152 |
+| Tracked markdown files | 33 |
+
+The test-to-code ratio is 11,337 / 14,238 = 0.80:1. There are no TypeScript,
+JavaScript, or other language sources left in the tracked tree after the Lite
+refactor ([background/refactor-to-lite.md](background--refactor-to-lite)).
 
 ```mermaid
 xychart-beta horizontal
-    title "Lines of code by area"
-    x-axis ["src", "tests", "scripts", "TUI", "migrations", "docs"]
-    y-axis "Lines" 0 --> 74268
-    bar [57600, 74268, 10601, 19641, 551, 2871]
+    title "Python lines by area"
+    x-axis ["tests", "root modules", "tui", "optimize", "sandbox", "api", "engine", "store"]
+    y-axis "Lines" 0 --> 12000
+    bar [11337, 3635, 2759, 2672, 2106, 1130, 1055, 881]
 ```
 
-The backend and test suite total 131,868 Python lines. The TUI adds 19,641
-TypeScript lines. The checked-in `droid-wiki/` directory is intentionally not
-included in these repository-source counts.
+"root modules" means the 12 `.py` files directly under `src/fleet_rlm/`.
 
-### Backend subsystems
+### Largest source files
 
-The subsystem rows include Python files below each top-level package directory.
-The eight top-level package files contribute another 805 lines.
+| Lines | File |
+| ---: | --- |
+| 1,281 | `src/fleet_rlm/tui/app.py` |
+| 1,126 | `src/fleet_rlm/sandbox/manager.py` |
+| 876 | `src/fleet_rlm/store/db.py` |
+| 833 | `src/fleet_rlm/tui/render.py` |
+| 787 | `src/fleet_rlm/config.py` |
+| 748 | `src/fleet_rlm/optimize/scorers.py` |
+| 644 | `src/fleet_rlm/tui/commands.py` |
+| 510 | `src/fleet_rlm/optimize/gepa.py` |
 
-| Module | Lines | Files | Average |
+Three of the eight largest source files are in `src/fleet_rlm/tui/`. The largest
+tracked file overall is a test: `tests/optimize/test_scorers.py` at 878 lines.
+
+### Per-directory counts
+
+| Directory | `.py` files | Lines | Average file |
 | --- | ---: | ---: | ---: |
-| `daytona` | 12,598 | 20 | 629 |
-| `rlm` | 11,177 | 8 | 1,397 |
-| `workspace` | 7,764 | 8 | 970 |
-| `chat` | 3,888 | 13 | 299 |
-| `api` | 3,106 | 21 | 148 |
-| `persistence` | 2,975 | 15 | 198 |
-| `runtime` | 2,713 | 9 | 301 |
-| `optimization` | 2,255 | 9 | 251 |
-| `config` | 2,099 | 4 | 525 |
-| `composition` | 1,637 | 4 | 409 |
-| `sessions` | 1,613 | 9 | 179 |
-| `observability` | 1,526 | 6 | 254 |
-| `skills` | 1,176 | 11 | 107 |
-| `artifacts` | 878 | 8 | 110 |
-| `cli` | 702 | 4 | 176 |
-| `attachments` | 688 | 8 | 86 |
+| `src/fleet_rlm/tui/` | 4 | 2,759 | 690 |
+| `src/fleet_rlm/optimize/` | 8 | 2,672 | 334 |
+| `src/fleet_rlm/sandbox/` | 6 | 2,106 | 351 |
+| `src/fleet_rlm/api/` | 9 | 1,130 | 126 |
+| `src/fleet_rlm/engine/` | 5 | 1,055 | 211 |
+| `src/fleet_rlm/store/` | 2 | 881 | 441 |
+| `src/fleet_rlm/` (root modules) | 12 | 3,635 | 303 |
+| `tests/` | 41 | 11,337 | 277 |
 
-`daytona` is the largest provider-facing package. `rlm` is smaller by file
-count but contains the largest average modules because its native execution,
-event, recursion, and Session-runtime contracts are intentionally concentrated.
+The `api/` average is low because routes and schemas are split into small
+modules. `tests/` carries the most absolute lines but each file is smaller than
+the source average for `tui/`, `sandbox/`, `store/`, and root modules.
 
 ## Activity
 
-The history contains 2,486 commits from 2026-02-06 through 2026-09-04.
-
-### Commits per month
+2,834 commits reachable from `HEAD`, of which 289 are merges (10.2%).
 
 | Month | Commits |
 | --- | ---: |
@@ -73,101 +77,105 @@ The history contains 2,486 commits from 2026-02-06 through 2026-09-04.
 | 2026-06 | 220 |
 | 2026-07 | 345 |
 | 2026-08 | 248 |
-| 2026-09 (through 09-04) | 6 |
+| 2026-09 | 203 |
+| 2026-10 | 151 |
+| **Total** | **2,834** |
 
-### Commits per week
+October is a partial month: the snapshot is taken on 2026-10-20. The three
+spring months account for 1,587 commits, 56% of all history.
 
-The following twelve bins cover 2026-W25 through 2026-W36.
+### Churn hotspots, last 90 days
 
-| Week | Commits |
-| --- | ---: |
-| 2026-W25 | 23 |
-| 2026-W26 | 123 |
-| 2026-W27 | 71 |
-| 2026-W28 | 128 |
-| 2026-W29 | 55 |
-| 2026-W30 | 58 |
-| 2026-W31 | 64 |
-| 2026-W32 | 84 |
-| 2026-W33 | 105 |
-| 2026-W34 | 20 |
-| 2026-W35 | 31 |
-| 2026-W36 | 9 |
+The raw top of `git log --since="90 days ago" --name-only` is dominated by files
+that no longer exist. `src/fleet_rlm/daytona/interpreter.py` (71 touches) and
+`docs/how-to-guides/dspy-integration.md` (60 touches) were edited heavily right
+before the Lite refactor deleted them. Counting churn over deleted paths would
+say nothing about the current codebase.
 
-### Most-changed paths in the last 90 days
+Filtering to paths that still exist gives the following surviving hotspots:
 
-Counts use existing paths from `git log origin/main --since=2026-06-06`.
-
-| Changes | Path |
+| Touches | Path |
 | ---: | --- |
-| 65 | `pyproject.toml` |
-| 63 | `AGENTS.md` |
-| 55 | `uv.lock` |
-| 50 | `openapi.yaml` |
-| 44 | `docs/how-to-guides/dspy-integration.md` |
-| 38 | `README.md` |
-| 37 | `scripts/README.md` |
-| 36 | `tests/live/backend/test_fleet_rlm_daytona_mvp.py` |
-| 35 | `Makefile` |
-| 34 | `tests/unit/backend/test_config.py` |
-| 34 | `src/fleet_rlm/daytona/interpreter.py` |
-| 31 | `src/fleet_rlm/persistence/repositories/turns.py` |
+| 62 | `docs/reference/configuration.md` |
+| 62 | `ARCHITECTURE.md` |
+| 61 | `config/fleet.toml` |
+| 59 | `pyproject.toml` |
+| 52 | `uv.lock` |
+| 48 | `openapi.yaml` |
+| 45 | `docs/SUMMARY.md` |
+| 45 | `AGENTS.md` |
+| 42 | `docs/index.md` |
+| 41 | `README.md` |
+| 39 | `CHANGELOG.md` |
+| 36 | `Makefile` |
+| 36 | `.circleci/config.yml` |
+| 33 | `src/fleet_rlm/config.py` |
 
-The busiest directory prefixes in the same window are `tests/unit/backend`
-(902 changes), `tools/fleet-tui/src` (319), `tests/contracts/backend` (246),
-`src/fleet_rlm/daytona` (160), `scripts` (156), and `src/fleet_rlm/api` (154).
+Configuration and its documentation changed most. That matches a refactor that
+moved settings to a TOML schema and rewrote the server, since the config file
+and `ARCHITECTURE.md` had to follow every boundary change.
 
 ## Bot-attributed commits
 
-Using the repository's proxy rule, a commit is bot-attributed when its author
-name ends in `[bot]` or its body contains a bot attribution. That produces
-342 of 2,486 commits, or 13.8%.
+GitHub bot accounts and automation identities are visible in the author field.
+Counts below are for `HEAD` history (2,834 commits):
 
-Named bot authors account for 198 commits: `copilot-swe-agent[bot]` 158,
-`dependabot[bot]` 20, `circleci-app[bot]` 9,
-`anthropic-code-agent[bot]` 5, `coderabbitai[bot]` 5, and
-`openai-code-agent[bot]` 1. The remaining matches are attribution trailers on
-human-authored commits. The three maintainer name variants
-(`Zachary BENSALEM`, `Zachary Bensalem`, and `Zochory`) account for 2,260
-author-name commits.
+| Identity | Commits |
+| --- | ---: |
+| copilot-swe-agent[bot] | 158 |
+| dependabot[bot] | 20 |
+| coderabbitai[bot] | 10 |
+| circleci-app[bot] | 9 |
+| anthropic-code-agent[bot] | 5 |
+| openai-code-agent[bot] | 1 |
+| **Total** | **203** |
+
+That is 7.2% of commits. `git shortlog -sne --all` reports larger counts
+because it walks every ref, including abandoned branches: 159 for
+copilot-swe-agent, 29 for dependabot, 15 for coderabbitai, 14 for posthog-eu,
+10 for circleci-app, and 5 for anthropic-code-agent over 3,321 all-ref commits.
+posthog-eu does not appear on `main` at all.
+
+The caveat matters: inline AI tools commit under ordinary-looking names. In this
+history `Cursor Agent`, `Amp`, `T3 Code`, `VS Code`, `Droid`, and `Test User`
+each appear as authors. Those commits are not in the bot column above, and a
+tool that edits without committing leaves no author trace whatsoever. The 7.2%
+figure is a floor for tool-assisted work, not a measurement of it.
+
+On the human side, Zachary Bensalem appears under several identities
+(`Zachary BENSALEM`, `Zachary Bensalem`, `Zochory`, `Qredence`) and is the only
+regular human committer. No contributor ranking is given here by design.
 
 ## Complexity
 
-### Largest source files
+Average file size by directory is in the per-directory table above. The largest
+files are listed above; `src/fleet_rlm/tui/app.py` at 1,281 lines and
+`src/fleet_rlm/sandbox/manager.py` at 1,126 lines are the two files over a
+thousand lines, and both are candidates for future splitting.
 
-| Lines | Path |
-| ---: | --- |
-| 2,833 | `src/fleet_rlm/rlm/session_runtime.py` |
-| 2,791 | `src/fleet_rlm/workspace/storage.py` |
-| 2,273 | `src/fleet_rlm/workspace/memory.py` |
-| 2,228 | `tools/fleet-tui/src/generated/openapi.ts` (generated) |
-| 2,046 | `src/fleet_rlm/daytona/session_manager.py` |
-| 2,004 | `src/fleet_rlm/daytona/broker.py` |
-| 1,944 | `src/fleet_rlm/rlm/runtime.py` |
-| 1,851 | `src/fleet_rlm/runtime/daytona/run_environment.py` |
-| 1,623 | `src/fleet_rlm/rlm/recursion.py` |
-| 1,583 | `src/fleet_rlm/rlm/events.py` |
-| 1,493 | `src/fleet_rlm/chat/turn_runtime.py` |
-| 1,243 | `scripts/benchmarks/run_rlm_latency.py` |
+Top-level `def` and `class` counts, from `rg -c '^(def |class )'`:
 
-The generated OpenAPI client is the largest TypeScript artifact. The largest
-handwritten backend file is `session_runtime.py`, which combines Session
-affinity, native RLM reuse, history checkpoints, and resource rotation.
+| Module | Top-level definitions |
+| --- | ---: |
+| `src/fleet_rlm/optimize/` | 95 |
+| `src/fleet_rlm/api/` | 66 |
+| `src/fleet_rlm/tui/` | 55 |
+| `src/fleet_rlm/sandbox/` | 30 |
+| `src/fleet_rlm/engine/` | 18 |
+| `src/fleet_rlm/store/` | 5 |
 
-### Test-to-code ratio
+Among root modules, `src/fleet_rlm/release_checks.py` has 15, `src/fleet_rlm/skills.py`
+12, and `src/fleet_rlm/launcher.py` 10. `store/db.py` has few top-level symbols
+because almost all of its 876 lines are SQL strings and methods on one class.
 
-`tests/` contains 74,268 lines against 57,600 lines in `src/`, or about 1.29
-test lines per backend line. Test files outnumber backend files 276 to 165.
-The repository separates unit, contract, database, packaging, benchmark, and
-explicit live lanes.
+Import depth was not computed for this page. Measuring the longest chain
+mechanically would need a graph over resolved imports, including the DSPy and
+Daytona packages, and that analysis was not run. Treat any statement about
+import depth elsewhere as unverified.
 
-## Caveats
+## Related
 
-- Generated clients and raw fixtures are included in their area totals.
-- Weekly and monthly bins use commit author dates from `origin/main`.
-- Churn counts are path-occurrence counts, not lines changed.
-- Bot attribution is a git-metadata proxy, not a measure of how much code an
-  assistant wrote.
-
-See [Complexity hotspots](cleanup-opportunities--complexity-hotspots) for
-interpretation of the largest modules and [Lore](lore) for the timeline.
+- [overview/index.md](overview)
+- [overview/architecture.md](overview--architecture)
+- [background/refactor-to-lite.md](background--refactor-to-lite)
+- [how-to-contribute/testing.md](how-to-contribute--testing)
