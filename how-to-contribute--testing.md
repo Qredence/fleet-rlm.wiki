@@ -1,75 +1,31 @@
 # Testing
 
-Tests are pytest-based, split into non-live suites that CI always runs and live canaries that need
-real external resources. The non-live suite covers behavior boundaries with fakes; it never proves
-provider compatibility, sandbox connectivity, or measured quality.
+`Makefile` defines the full check: Ruff lint and format check, import-linter, ty, and pytest on the backend; Oxlint, TypeScript type checks, Vitest, and the production build on the frontend. Passing these checks is not evidence that a configured provider or production proxy works.
 
-Active contributors: Zachary Bensalem
+## Choose the evidence you need
 
-## Configuration
+| Source | What it verifies | Boundary |
+| --- | --- | --- |
+| `backend/tests/test_phase1_locking.py` | Settings bounds; competing root inserts, stale-run reaping, sandbox binding, file and memory persistence, and workspace-settings lifecycle. | Settings cases are offline. The `db` fixture needs a **real, migrated Postgres 18** database and skips absent, invalid, or example configuration. Use an isolated database, not deployment data; these cases write rows. |
+| `backend/tests/test_phase2_engine.py` | Skills and memory gates, history, recursion, Daytona adapter lifecycle and timeout handling, and nested MLflow spans. | The default cases use dummies and fakes. Two provider checks are guarded by `FLEET_RUN_PHASE2_LIVE=1`; leave it unset (or `0`) for offline work. |
+| `backend/tests/test_phase3_api.py` | Real FastAPI ASGI routes and SSE framing; auth/CORS, cancellation, HTTP `409`, persistence, and settings validation. | Uses an offline store and provider stand-ins. For the memory-consolidation case, load `.circleci/fleet_ci_pytest.py` as CI does; it stubs the Jev selector for that case. |
+| `backend/tests/test_phase5_optimize.py` | Target database guard, dataset splits, holdout acceptance, and program/gate artifacts. | Offline checks use fixtures, substitutes, and local DSPy code; they do not validate hosted model quality. See [Optimization](systems--optimization). |
+| `frontend/src/lib/chat-fetch.test.ts`, `frontend/src/lib/file-tree.test.ts`, `frontend/src/lib/settings-draft.test.ts` | Status handling and bounded post-stop retry, tree and size formatting, settings validation and diff-only patches. | Vitest unit tests; not a browser or end-to-end suite. |
 
-From `pyproject.toml`:
+## Run without live services
 
-- `minversion = "9.0"`, `pythonpath = ["src"]`, `testpaths = ["tests"]`, `addopts = ["-q"]`.
-- `strict = true`: unknown markers, config, and parametrization IDs fail.
-- `asyncio_mode = "strict"` with `pytest-asyncio`.
+From the repo root (after installing dependencies), this selects the offline backend cases and the CI-specific Jev stub. It ignores Phase 1's database-fixture cases by selecting just its `test_settings_*` cases:
 
-There is no coverage threshold configured. `coverage` is a development dependency used ad hoc, not
-a gate.
-
-## Suites
-
-| Suite | Files | Lines | Covers |
-| --- | --- | --- | --- |
-| `tests/api/` | 4 | 1,239 | Routes, SSE, request/response contracts |
-| `tests/engine/` | 4 | 779 | Programs, turn pipeline, delegation |
-| `tests/lite/` | 12 | 2,954 | CLI, launcher, config, skills, session behavior |
-| `tests/optimize/` | 7 | 2,658 | Scorers, GEPA, evaluation, evidence, datasets |
-| `tests/sandbox/` | 7 | 1,815 | Manager, interpreter, transport, runtime |
-| `tests/store/` | 3 | 510 | Store, migrations, turn commits |
-| `tests/tui/` | 1 | 786 | Command table and rendering |
-| `tests/ci/` | 1 | 156 | CI configuration contracts |
-| `tests/` (root) | 2 | 440 | Cross-cutting boundary tests |
-
-Totals: 41 test files and 11,337 lines against 46 source files and 14,238 lines, roughly 0.80 test
-lines per source line.
-
-## Run tests
-
-```bash
-uv run pytest -q tests/store/test_db.py     # focused
-uv run pytest -q tests/sandbox              # one suite
-make test                                   # complete non-live suite
+```sh
+export PYTHONPATH="$PWD/.circleci${PYTHONPATH:+:$PYTHONPATH}"
+(
+  cd backend
+  FLEET_RUN_PHASE2_LIVE=0 uv run pytest -p fleet_ci_pytest \
+    tests/test_phase1_locking.py -k test_settings_
+  FLEET_RUN_PHASE2_LIVE=0 uv run pytest -p fleet_ci_pytest \
+    tests/test_phase2_engine.py tests/test_phase3_api.py tests/test_phase5_optimize.py
+)
+(cd frontend && pnpm test)
 ```
 
-Focused first, then the gate. `make check` adds lint, format, `ty`, docs, OpenAPI, and build checks.
-
-## What to fake
-
-- **DSPy LMs and predictors**: fakes at the call boundary, never a network call.
-- **Daytona**: fake client/manager objects that record calls and return scripted results. Live
-  sandbox behavior lives in explicitly authorized live runs.
-- **MLflow**: fake trace/span objects shaped like the real ones; scorer tests construct trace trees
-  directly.
-- **PostgreSQL**: the store tests use fakes and SQL contract checks; a real database is an
-  integration resource, not a CI dependency.
-
-## Live vs non-live
-
-`make test` and CI must not require Daytona, model-provider, database, or production credentials.
-Live verification scripts exist in `scripts/` (`verify_runtime_live.py`, `verify_gepa_live.py`) and
-runbooks in `docs/runbooks/` describe canary procedures. Live runs require explicit authorization and
-disposable or approved resources.
-
-## What unit tests do not establish
-
-Passing tests is not evidence of provider compatibility, sandbox isolation, or a measured quality
-improvement. GEPA promotion gates and live canaries carry that burden; see
-[GEPA runner](systems--optimization--gepa-runner) and
-[Evaluation canary](https://github.com/Qredence/fleet-rlm/blob/main/docs/runbooks/evaluation-canary.md).
-
-## Related
-
-- [Development workflow](how-to-contribute--development-workflow)
-- [Debugging](how-to-contribute--debugging)
-- [Tooling](how-to-contribute--tooling)
+For database integration evidence, report the migrated, isolated Postgres 18 target (without its URL or credentials) and the Phase 1 cases that ran rather than skipped. For browser evidence, report whether you exercised deep-link reloads, auth, and [incremental SSE](api--sse-streaming) through the intended proxy. Do not equate a built-wheel import check, fake provider, or skipped case with live integration.

@@ -1,168 +1,31 @@
 # Skills
 
-Active contributors: Zachary Bensalem
+**Active contributors:** Zachary BENSALEM
 
-A Skill is a validated directory of instructions and optional resources that the model can discover,
-activate, and read or run in the sandbox. Fleet ships three bundled Skills, accepts user Skills from
-`.fleet/skills/`, synchronizes them into the Session Volume before each Turn, and exposes only a
-compact catalog in the prompt until the model asks for more. This subsystem owns validation,
-synchronization, catalog rendering, and the sandbox-side helpers. It does not own routing or the
-choice of which Skills to preload; that belongs to the engine.
+An Agent Skill is a Markdown instruction set, not an executable plugin. The registry in `backend/src/fleet_rlm/skills.py` reads YAML frontmatter and the Markdown body. The browser's **Capabilities** page lists the catalog and previews instructions via `GET /api/skills` and `GET /api/skills/{name}`.
 
-## Purpose
+## Bundled and installed Skills
 
-Skills give the agent reusable procedures without putting every procedure in the system prompt.
-The design has three goals:
+At startup the API loads `<skills_dir>/*/SKILL.md` (`FLEET_SKILLS_DIR`, default `skills` relative to the process). The seven definitions bundled in `backend/skills/` are `chart-visualization`, `data-analysis`, `document-extraction`, `recursive-synthesis`, `scientific-computing`, `skill-creator`, and `spreadsheet-audit`.
 
-1. **Progressive disclosure.** The prompt carries a name and one-sentence description per Skill. Full
-   instructions appear only after the model activates one, and individual reference files only after
-   it reads them.
-2. **A trusted local source.** Bundled Skills travel with the installed package; user Skills live in
-   the repository or working directory. Developer guidance under `.agents/skills/` is never treated
-   as user Skill content.
-3. **Isolation per Session.** Each Session gets its own `/workspace/skills` path on the Daytona
-   Volume, so runtime-authored Skills do not leak between Sessions and cannot rewrite the local
-   checkout without an explicit pull.
+1. Ask Fleet to create a Skill, optionally pinning `@skill-creator`. That Skill instructs Fleet to write `/workspace/artifacts/<name>/SKILL.md`. Creating the Artifact does not install it.
+2. Open the Artifact in the [Workspace file preview](features--workspace-files) and review its YAML and instructions. **Install skill** is offered when the browser can hash the complete preview (up to 64 KiB).
+3. The install request sends the Artifact path and its SHA-256 to `POST /api/sessions/{session_id}/skills`. The API checks the registered Artifact and the current file bytes against that digest. If the file changed, reopen the preview. The file must be UTF-8, with YAML frontmatter containing a nonempty `description`, a lowercase kebab-case `name` of up to 64 characters, and a nonempty body.
 
-The user-facing walkthrough is [Skills progressive disclosure](features--skills-progressive-disclosure).
+The registry writes installed definitions atomically under `<skills_dir>/.installed/<name>.md`. The API overlays them on the bundled catalog when it lists Skills or prepares a Turn. Names cannot overwrite bundled definitions or different installed content. Installs are available to all Sessions served from that directory, not just the source Session; deployments with multiple replicas need a shared, persistent, writable skills directory for consistent visibility.
 
-## Directory layout
+## Selecting a Skill for a Turn
 
-```text
-src/fleet_rlm/
-├── skills.py                        validation, sync, export, catalog, sandbox helper source
-└── bundled_skills/
-    ├── tabular-analysis/SKILL.md    CSV/JSON aggregation, artifact report, verify script
-    ├── long-context-search/SKILL.md whole-file search and counting over large logs
-    └── delegation/SKILL.md          when and how to spawn child agents
-```
+- **Explicit:** Pick Skills in the composer or type a known `@skill-name` in the prompt. The API merges mentions with `pinned_skills`, deduplicates them, and rejects unknown explicit pins with HTTP 422. Pins bypass the automatic selector and apply to the request, not a saved Session preference.
+- **Automatic:** With no pins, Fleet sends at most 40 candidates to a standalone TypeSafe Jev `dspy.Predict`, shortlisting by lexical overlap with names and descriptions if necessary. `Noul` decides whether any Skill is needed. With multiple candidates, `Choice` supplies the primary label and probability evidence. When a Skill is needed, Fleet takes up to two candidates with probabilities at least 0.25, ranked using calibration weights when available, or falls back to the primary label when none qualify. A single candidate uses only the yes/no decision. See [Optimization](systems--optimization) for the optional selector calibration.
 
-A Skill directory at rest looks like this:
+Selected bodies become the RLM's `active_skills` input, and the [Turn stream](features--turns) reports active names and scores. Optional `allowed_tools` (`allowed-tools` is also accepted) names can only match tools explicitly bound by the host; the chat API does not supply such a binding. `mcp_servers` is parsed as metadata, not connected automatically. Neither field grants new runtime access.
 
-```text
-tabular-analysis/
-├── SKILL.md          YAML frontmatter plus Markdown instructions
-├── scripts/          optional bounded executables (.py or .sh)
-├── references/       optional documents read selectively
-└── assets/           optional data files read selectively
-```
-
-`SKILL.md` must begin at byte 0 with `---`-delimited YAML containing string `name` and
-`description` fields. The body is the instruction text. Every other file is optional.
-
-## Key abstractions
-
-| Abstraction | Code | Role |
-| --- | --- | --- |
-| `parse_and_validate_skill_md` | `src/fleet_rlm/skills.py` | Validates folder name, frontmatter, description length, and nonempty body |
-| `SkillManager` | `src/fleet_rlm/skills.py` | Dataclass holding the sandbox manager, local Skill dir, and bundled Skill dir |
-| `sync_local_skills_to_volume` | `src/fleet_rlm/skills.py` | Validates and uploads the merged Skill set, enforcing conflict rules |
-| `export_volume_skills_to_local` | `src/fleet_rlm/skills.py` | Pulls runtime-authored Skills back into `.fleet/skills/` without overwriting local files |
-| `build_catalog_xml` | `src/fleet_rlm/skills.py` | Runs the sandbox catalog helper and renders the Stage-1 XML |
-| `catalog_xml` | `src/fleet_rlm/skills.py` | Stable, XML-escaped `<available_skills>` rendering |
-| `SANDBOX_SKILL_HELPERS_CODE` | `src/fleet_rlm/skills.py` | Sandbox-side source defining `list_skills`, `use_skill`, `read_skill_reference`, `run_skill_script`, `save_skill` |
-| `BUNDLED_SKILLS_DIR` | `src/fleet_rlm/skills.py` | `src/fleet_rlm/bundled_skills/` |
-| `SkillRelevance` | `src/fleet_rlm/engine/signatures.py` | Typed `relevant` / `not_relevant` decision for optional preloading |
-
-## How it works
-
-Skill content is disclosed in stages. Each stage is a separate host-tool call from generated code.
-
-```mermaid
-graph LR
-    A[Turn prepare: validate and sync] --> B[Stage 1: build_catalog_xml]
-    B --> C{Model needs detail?}
-    C -->|no| D[Continue with catalog only]
-    C -->|yes| E[Stage 2: use_skill name]
-    E --> F[Instructions plus resource names]
-    F --> G{Needs a resource?}
-    G -->|reference or asset| H[Stage 3: read_skill_reference]
-    G -->|script| I[Stage 3: run_skill_script]
-    H --> J[Answer or artifact]
-    I --> J
-    J --> K{Task asked to save a Skill?}
-    K -->|yes| L[save_skill into the Session Volume]
-    K -->|no| M[Done]
-```
-
-The catalog is generated by executing `SANDBOX_SKILL_HELPERS_CODE` in the sandbox and printing
-`list_skills()`. `list_skills` scans `/workspace/skills/*/SKILL.md`, skips symlinks and oversized
-files, and keeps only entries whose frontmatter name matches the folder and whose description is
-present. `catalog_xml` escapes names with quotes and descriptions without them, producing:
-
-```xml
-<available_skills>
-  <skill name="tabular-analysis">Aggregate, filter, join, and compare CSV or JSON data...</skill>
-</available_skills>
-```
-
-An empty set renders `<available_skills>No Skills installed.</available_skills>` so the prompt always
-has a well-formed block.
-
-`use_skill(name)` resolves the directory through `_skill_dir`, which rejects names that do not match
-`^[a-z0-9]+(?:-[a-z0-9]+)*$`, rejects symlinked directories, and rejects any resolved path outside
-`/workspace/skills`. It then returns the frontmatter description, a JSON map of resource names under
-`scripts/`, `references/`, and `assets/`, and the instruction body. `read_skill_reference` accepts
-paths only under `references/` and `assets/`; `run_skill_script` accepts paths only under `scripts/`,
-allows `.py` and `.sh`, caps arguments at 20, runs with a 60-second timeout, and returns at most the
-last 20,000 characters of combined stdout and stderr.
-
-`save_skill` is how a Session writes a new Skill at runtime. It re-validates the name, a description
-of 1 to 1024 characters, instructions up to 200,000 bytes, at most 20 files per resource folder,
-and a combined instruction-plus-resource budget of 2,000,000 bytes, then writes `SKILL.md` and the
-resource files into the Session Volume.
-
-## Integration points
-
-The Turn runner calls `runtime.skill_mgr.sync_local_skills_to_volume()` during preparation and
-`build_catalog_xml()` afterward, then passes the catalog into the program as `skills_catalog`. See
-[Turn pipeline](systems--engine--turn-pipeline).
-
-`AdaptiveFleetEngine` may append up to three full `SKILL.md` documents to that catalog when the
-optional TypeSafe backend marks them relevant. That path is described on
-[TypeSafe skill selection](systems--skills--typesafe-selection); the persistence and conflict rules are described
-on [Bundled and user skills](systems--skills--bundled-and-user-skills).
-
-`ChildAgents.spawn_agent` copies the Session's `skills/` subtree into a child sandbox so a delegated
-subtask can use the same Skills. See [Delegation](systems--engine--delegation).
-
-The compiled-program loader is unrelated, but the Skill catalog text is part of the program input and
-therefore part of the replay snapshot. A GEPA rollout restores the captured Skills revision rather
-than reading the current local folder. See [Replay](systems--session-and-workspace) and
-[Optimization](systems--optimization).
-
-## Entry points for modification
-
-- Change validation rules in `parse_and_validate_skill_md` and the matching sandbox helper source in
-  `src/fleet_rlm/skills.py` together. The sandbox copy is authoritative at runtime.
-- Change bundled Skill behavior by editing the relevant `SKILL.md`; it travels with the package and
-  is replaced in the Volume when its bytes change.
-- Change the catalog shape in `catalog_xml`. Keep the `<available_skills>` wrapper and the
-  `name`/description attributes stable, because triage, the Skill selector, and the prompt all parse
-  this text.
-- Change size or count limits in the module constants at the top of `src/fleet_rlm/skills.py` and in
-  `SANDBOX_SKILL_HELPERS_CODE`; the two must agree.
-- Add a new bundled Skill by creating `src/fleet_rlm/bundled_skills/<name>/SKILL.md` with a matching
-  frontmatter name.
-
-## Key source files
-
-| File | Contents |
+| Source | Responsibility |
 | --- | --- |
-| `src/fleet_rlm/skills.py` | Validation, `SkillManager`, sync and export, catalog rendering, sandbox helper source |
-| `src/fleet_rlm/bundled_skills/tabular-analysis/SKILL.md` | Bundled data-analysis procedure with artifact and verification guidance |
-| `src/fleet_rlm/bundled_skills/long-context-search/SKILL.md` | Bundled whole-file search and counting procedure |
-| `src/fleet_rlm/bundled_skills/delegation/SKILL.md` | Bundled guidance for spawning child agents |
-| `src/fleet_rlm/engine/signatures.py` | `SkillRelevance` signature |
-| `src/fleet_rlm/engine/programs.py` | `_select_skills` and the preload limits |
-| `src/fleet_rlm/api/routes/sessions.py` | `/skills`, `/skills/push`, `/skills/pull` endpoints |
-
-## Related
-
-- [Bundled and user skills](systems--skills--bundled-and-user-skills)
-- [TypeSafe skill selection](systems--skills--typesafe-selection)
-- [Skills progressive disclosure](features--skills-progressive-disclosure)
-- [Engine](systems--engine)
-- [Turn pipeline](systems--engine--turn-pipeline)
-- [Delegation](systems--engine--delegation)
-- [Configuration](reference--configuration)
+| `backend/skills/skill-creator/SKILL.md` | Instructions for authoring the installable Artifact |
+| `backend/src/fleet_rlm/skills.py` | Registry, validation, atomic installation, and Jev selection |
+| `backend/src/fleet_rlm/api.py` | Catalog, verified installation, and Turn pin handling |
+| `backend/src/fleet_rlm/agent.py` | Skill instructions and host-tool binding |
+| `frontend/src/pages/CapabilitiesPage.tsx` | Catalog and Skill detail |
+| `frontend/src/components/agent/FilePreview.tsx`, `frontend/src/components/agent/ChatComposer.tsx` | Review and install an Artifact; pin Skills |

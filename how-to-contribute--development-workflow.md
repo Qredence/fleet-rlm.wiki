@@ -1,70 +1,29 @@
-# Development workflow
+# Development Workflow
 
-The loop is: sync dependencies, change code with tests, run focused checks, run the non-live gate,
-open a pull request, let CI confirm the aggregate `quality` status, merge.
+## Set up a workspace
 
-Active contributors: Zachary Bensalem
+Follow [Getting started](overview--getting-started) and [Configuration](reference--configuration) for credentials and service setup. Use Python 3.13 with `uv` and Node 22 with `pnpm` (CircleCI uses Node 22.14). From the repo root, install from the lockfiles:
 
-## Setup
-
-```bash
-uv sync --dev
-cp .env.example .env
-uv run fleet --help
+```sh
+(cd backend && uv sync --python 3.13 --frozen)
+(cd frontend && pnpm install --frozen-lockfile)
 ```
 
-Python 3.11–3.13 is required (`requires-python = ">=3.11,<3.14"` in `pyproject.toml`). Full runtime
-work needs PostgreSQL, Daytona, and model-gateway credentials; the non-live gate needs none of them.
+For a running app, configure `backend/.env` from `backend/.env.example` or inject the same settings into the backend process. Use a dedicated development Neon Postgres 18 branch. Point `FLEET_DATABASE_URL` at the pooled endpoint and `FLEET_DATABASE_DIRECT_URL` at the direct endpoint on that same branch. From the repo root, run `(cd backend && uv run alembic upgrade head)` after confirming the migration target. `backend/alembic/env.py` uses the direct URL with `NullPool`; the application uses the pooled URL defined in `backend/src/fleet_rlm/db.py`.
 
-## Cycle
+In separate terminals from the root:
 
-1. **Read before writing.** Each subsystem page in [Systems](systems) names its entry
-   files and integration points.
-2. **Branch and code.** Follow [Patterns and conventions](how-to-contribute--patterns-and-conventions). Add
-   regression tests for behavior changes.
-3. **Run focused checks.** `uv run pytest -q tests/<area>/<file>.py`, then `make lint`,
-   `make format-check`, `make typecheck` as needed.
-4. **Run the gate.** `make check` runs the non-live suite plus lint, format check, `ty`, docs link
-   checks, OpenAPI contract check, and a package build.
-5. **Document.** Public behavior changes update `docs/`; API changes update `openapi.yaml` with
-   `make api-sync`; docs-only changes run `make check-docs` and `git diff --check`.
-6. **Open a PR.** Conventional prefix, behavior summary, validation list, unverified integrations
-   called out.
-7. **Merge.** CI must show the aggregate `quality` status. Do not push or publish without explicit
-   authorization.
+```sh
+make dev-backend    # FastAPI on port 8000, with reload
+make dev-frontend   # Vite on port 5173
+```
 
-## CI shape
+Open `http://localhost:5173`. `frontend/vite.config.ts` forwards `/api`, `/healthz`, and `/readyz` to the backend. If the backend requires a bearer token, set it in **Settings → General → API Bearer Token**. Optionally run `make mlflow` for a local tracking server and set `FLEET_MLFLOW_TRACKING_URI` to `http://127.0.0.1:5001` before starting the backend.
 
-CircleCI owns the non-live pipeline (`.circleci/config.yml`):
+## Make and review a change
 
-| Job | What it does |
-| --- | --- |
-| `install-uv` / `setup-python` / restore caches | Locked dependency installation |
-| `static-checks` | Ruff lint, format check, `ty`, docs links, OpenAPI contract |
-| `test-python` on 3.11 and 3.13 | Complete non-live suite |
-| `list-smarter-tests` + impacted run on 3.12 | CircleCI Smarter Testing test-impact selection; full suite on `main` and for dependency/test/config changes |
-| `package-check` | Build distributions, verify, smoke-test the wheel |
-| `security` | Locked dependency audit; the only suppression is `PYSEC-2026-2447` for transitive `diskcache==5.6.3` |
-| `quality-gate` | Required aggregate status named `quality` |
-
-The Python 3.14 probe is manual and informational (`run_python314=true`), because Fleet supports
-`>=3.11,<3.14`. GitHub Actions is retired for the quality workflow; CircleCI is the active pipeline.
-
-## Releases
-
-Releases are operator-triggered on `main` only. The pipeline requires `run_release=true`,
-`release_version` matching `pyproject.toml`, and `release_sha` equal to the full source commit. It
-runs the quality gate and dependency audit, verifies version, SHA, and branch, builds the wheel and
-sdist once, records SHA-256 checksums, publishes to TestPyPI through CircleCI OIDC, downloads and
-verifies the TestPyPI wheel, then publishes the same checksummed files to PyPI and creates the
-versioned GitHub release.
-
-Trusted publishing contexts (`fleet-testpypi-trusted-publishing`, `fleet-pypi-trusted-publishing`,
-`fleet-github-release`) are configured once in CircleCI and PyPI. Long-lived PyPI tokens are not
-used. A bad release is yanked and followed by a new version; there is no automated rollback path.
-
-## Related
-
-- [Testing](how-to-contribute--testing)
-- [Tooling](how-to-contribute--tooling)
-- [Deployment](deployment)
+1. Identify the affected contract: database transaction, domain event, HTTP response, or UI state. Follow [Patterns and conventions](how-to-contribute--patterns-and-conventions) before crossing a module boundary.
+2. Add coverage at that boundary. For a stream change, check persisted UI parts and terminal behavior as well as the incremental frames. See [SSE streaming](api--sse-streaming).
+3. Run the applicable checks from `Makefile`: `make check-backend`, `make check-frontend`, or both via `make check`. Read [Testing](how-to-contribute--testing) before invoking the backend suite: a configured database can make it run live integration tests, and the CI wrapper stubs a Jev decision that bare pytest does not.
+4. Run `git diff --check`. In the pull request, describe the problem, new behavior, contract impact, and the exact checks and results. Explicitly name what was not validated (for example, Daytona or Neon). The template mentions `make check-docs` **when available**; the current `Makefile` does not define it.
+5. Choose exactly one release label (`release:feature`, `release:fix`, `release:breaking`, `release:maintenance`, or `release:none`). Include a user-facing note unless using `release:none`, and give migration instructions for a breaking change. See `.github/PULL_REQUEST_TEMPLATE.md` and [Deployment](deployment) for the distinction between merging a change and publishing a package.

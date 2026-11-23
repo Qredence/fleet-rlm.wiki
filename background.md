@@ -1,27 +1,9 @@
 # Background
 
-Why the runtime looks the way it does. These pages record the refactor that produced Fleet RLM Lite
-and the design trade-offs that survived it.
+The 0.14 cutover moved Fleet-RLM from a terminal-first app to a browser workspace. It also moved Turn ownership out of the API worker, so a Session does not depend on the process handling one request.
 
-Active contributors: Zachary Bensalem
+- [Design decisions](background--design-decisions) explains the storage, execution, and streaming boundaries.
+- [Migration context](background--migration-context) points returning contributors from old entry points to current code.
+- [Lore](lore) covers the dated history rather than the current implementation.
 
-## Pages
-
-| Page | Covers |
-| --- | --- |
-| [Refactor to Lite](background--refactor-to-lite) | What the legacy architecture was, when it was removed, what replaced it |
-| [Design decisions](background--design-decisions) | Decisions with consequences, and where each is implemented |
-
-## Why this section exists
-
-The repository history is short but dense: 2,834 commits between February and October 2026, ending in
-a full replacement of the application (PR #623). Code alone does not explain why workspace bytes live
-on a Daytona Volume instead of Postgres, why the HTTP API has no authentication, or why a transport
-failure is treated as an unknown outcome. Those answers are in the commits, the architecture
-document, and the design decisions collected here.
-
-## Related
-
-- [Lore](lore) — the dated narrative history
-- [Architecture](overview--architecture) — the current system
-- [Security](security) — trust boundaries in practice
+`docs/PRD.md` records the architecture specification. `docs/phases/` records the implementation sequence. Those phase plans are useful historical context, but use the current source for route counts, command names, and supported behavior.

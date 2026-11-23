@@ -1,72 +1,30 @@
 # Data models
 
-Two model families matter: Pydantic schemas at the HTTP boundary and the persisted shapes in
-PostgreSQL. Workspace bytes are not here; they live on the Session's Daytona Volume.
+Neon Postgres 18 holds five application tables. The first four have Postgres-generated `uuidv7()` primary keys; `workspace_settings` uses a `SMALLINT` key. File records describe bytes stored on a Daytona Volume, not in Postgres.
 
-Active contributors: Zachary Bensalem
-
-## Request models
-
-All request bodies inherit `_Request`, which forbids unknown fields, so a typo is a 422 instead of a
-silently ignored option (`src/fleet_rlm/api/schemas.py`).
-
-| Model | Fields |
-| --- | --- |
-| `TurnRequest` | `task` (1..MAX_TASK_CHARS), optional `idempotency_key` (max 128), `record_replay` (default false) |
-| `ModeRequest` | `mode` in `rlm|flex|hybrid` |
-| `WorkspaceWriteRequest` | exactly one of `content` or `content_base64`, bounded |
-| `ContextRequest` | `path`, optional `description` |
-| `MemoryRequest` | `content`, `kind` in `observation|preference|hypothesis|procedure`, `sources` map, `reviewed` |
-| `ModelRequest` | `role` in `root|sub`, `model` matching `openai/<catalog>.<schema>.<service>` |
-
-## Response models
-
-| Model | Purpose |
-| --- | --- |
-| `Health`, `MlflowHealth`, `MlflowTraceLocation` | Status, version, effective non-secret MLflow destination for reuse checks |
-| `SessionSummary`, `Sessions` | Session listing with update time and Turn count |
-| `SessionConfig`, `Limits`, `ModelSelection`, `Mode` | Effective mode, models, context, configuration, and limits |
-| `History`, `TurnStatus` | Stored Turn records and one Turn's durable status/result |
-| `Memories`, `MemorySaved`, `Deleted` | Memory retrieval, save acknowledgement, deletion |
-| `Files`, `FileStat`, `FileWritten`, `ContextSelected`, `Attached` | Workspace listing, digests, writes, context selection, uploads |
-| `Catalog`, `Exported`, `Pushed`, `Models` | Skill catalog XML, Skill export/push results, discoverable models |
-| `Status` | Plain acknowledgement, such as cleared context |
-
-## Persisted tables
-
-All tables keep the `fleet_lite_` prefix (`src/fleet_rlm/store/db.py`).
-
-| Table | Key columns | Holds |
+| Table | Data | Relationships and constraints |
 | --- | --- | --- |
-| `fleet_lite_sessions` | `session_id` PK, `updated_at`, `memory_summary`, `turns` JSONB | Session row and a JSON Turn list |
-| `fleet_lite_vfs_files` | (`session_id`, `rel_path`) PK, `sha256`, `content` BYTEA, `metadata` | Legacy file-content rows; the current runtime keeps workspace bytes on the Volume |
-| `fleet_lite_memories` | (`session_id`, `memory_id`) PK, `content`, `kind`, `sources`, `reviewed` | Reviewed, source-backed memories |
-| `fleet_lite_turns` | (`session_id`, `turn_id`) PK, `idempotency_key` UNIQUE per session, `task_sha256`, `status`, `result` JSONB | Turn intent and durable outcome |
-| `fleet_lite_replay_snapshots` | (`session_id`, `turn_id`) PK, `sha256`, `content` BYTEA | Immutable replay capture |
-| `fleet_lite_runtime_settings` | `session_id` PK, `settings` JSONB | Persisted mode/model/context selections |
-| `fleet_lite_schema_migrations` | `version` PK, `applied_at` | Migration ledger |
-| `fleet_lite_review_labels` | `session_id`, `turn_id`, task/manifest, `review_status`, `source_group`, `expected_answer`, `expected_values`, `route`, `critical`, `reviewer` | Reviewed gold for replay examples |
+| `sessions` | Title, optional `model_override`, optional Daytona sandbox ID, `history_json` (JSONB, initially `{"messages": []}`), timestamps | Non-null sandbox IDs are unique. |
+| `runs` | Session, parent and root IDs, depth, kind, prompt, answer, error, `ui_parts` (JSONB, initially `[]`), status, timestamps | `session_id` cascades on Session deletion; nullable `parent_run_id` cascades on parent Run deletion. `root_run_id` is a required grouping key, not an FK. SQL checks allow depths `0–8`, kinds `root`, `subagent`, `llm_query`, and statuses `running` (default), `completed`, `failed`, `cancelled`. |
+| `files` | Session-relative path, SHA-256, byte size, kind, creation time | Session FK cascades. `(session_id, path)` is unique and used for upserts; kind is `input` or `artifact`. |
+| `memories` | Fact content, `approved` (default `false`), generated English `search_tsv`, creation time | Nullable Session FK cascades when non-null. `NULL` denotes workspace scope: these Memories survive deletion of individual Sessions. |
+| `workspace_settings` | `overrides_json` (JSONB, initially `{}`), update time | `CHECK (id = 1)` permits at most one row; absent row means no overrides. No Session FK. |
 
-The `fleet_lite_vfs_files` table is additive legacy compatibility; the active workspace byte store is
-the Daytona Volume. Confirm current read/write paths in
-[Store](systems--store) before relying on either.
+## Indexes that shape runtime behavior
 
-## Turn result shape
+| Index | Keys and predicate | Purpose |
+| --- | --- | --- |
+| `uq_runs_one_running_root_per_session` | Unique on `session_id` where `parent_run_id IS NULL AND status = 'running'` | Cross-worker Turn admission: a second running root conflicts; completed, failed, and cancelled roots don't hold the slot. |
+| `idx_runs_root_tree` | `(root_run_id, id)` | Retrieve the Run tree. The application sets a root's `root_run_id` to its own ID and copies it to descendants. |
+| `idx_runs_session_roots` | `(session_id, id DESC)` where `parent_run_id IS NULL` | Read root Runs newest-first by UUIDv7 ID. |
+| `idx_runs_session_id`, `idx_runs_parent_run_id` | `session_id`; `parent_run_id` where non-null | Support referencing-row lookups, including on cascade deletes. Added in migration `0003`. |
+| `idx_memories_session_id` | `session_id` | Memory scope and referencing-row lookups. Added in migration `0003`. |
+| `idx_memories_search_tsv` | GIN on `search_tsv`, generated by `to_tsvector('english', content)` | Full-text lookup. The normal read path filters for approved Memories in the current Session or workspace scope. |
 
-`fleet_lite_turns.result` is JSONB and carries the outcome fields the API returns: answer, route,
-optional learned note, artifacts, trace ID when tracing is configured, and host-recorded counters
-(`lm_calls`, `sandbox_errors`, `submit_rejections`, `budget_breakdown`). Historical rows may lack
-counters; missing values remain unknown.
+The initial migration enables `vector`, but none of these migrations defines a vector column; the current Memory search uses Postgres full-text search rather than embeddings. Migration `0002` adds the settings table; `0003` adds indexes, not new foreign keys.
 
-## SSE envelope
+The API refuses Session deletion with HTTP `409` while a root Run is active. Otherwise it commits the database deletion and then attempts Daytona sandbox deletion. The SQL cascades remove records, not the Volume's mounted directory contents; the Session delete route does not explicitly purge the Volume subpath.
 
-Events share a versioned envelope (`version`, `session_id`, `turn_id`, agent/parent/sandbox IDs,
-monotonic `seq`, timestamp, `payload`) plus flat payload fields kept for compatibility. See
-[SSE streaming](api--sse-streaming) for the event catalog.
+**Sources:** `backend/alembic/versions/0001_initial_schema.py`, `backend/alembic/versions/0002_workspace_settings.py`, `backend/alembic/versions/0003_fk_and_query_indexes.py`, `backend/src/fleet_rlm/db.py`, `backend/src/fleet_rlm/api.py`, `backend/src/fleet_rlm/interpreter.py`.
 
-## Related
-
-- [Sessions and turns](primitives--session-and-turn)
-- [Artifacts and evidence](primitives--artifacts-and-evidence)
-- [Schema and migrations](systems--store--schema-and-migrations)
-- [Endpoints](api--endpoints)
+See also [Persistence](systems--persistence), [Sandboxes](systems--sandboxes), and [Memory](features--memory).

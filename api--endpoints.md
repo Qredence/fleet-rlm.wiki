@@ -1,183 +1,45 @@
-# Endpoints
+# Endpoint reference
 
-Active contributors: Zachary Bensalem
+The [HTTP API overview](api) describes authentication and CORS. The probes are unauthenticated; the `/api` routes use the shared bearer check when configured. Session and Memory IDs are UUIDs. Except where noted, successful requests return `200`. FastAPI errors generally use JSON `detail` (a string for an explicit application error, or a list for request validation); an error after a chat stream opens is an SSE frame instead. The app configures a 1 MiB default request body limit and a higher limit for uploads.
 
-Every route below exists in `src/fleet_rlm/api/routes/` and appears in
-`openapi.yaml`. Paths are absolute because routers are included without a
-prefix.
+## Probes
 
-## Health and system
+- `GET /healthz` returns `{"status":"ok"}` without checking dependencies.
+- `GET /readyz` returns the same JSON if the runtime and Daytona client are initialized and Postgres answers `SELECT 1`; it returns `503` if not ready. It does not make a Daytona health request or verify the model gateway or tracing backend.
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/health` | Return `status`, package `version`, and the initialized non-secret MLflow destination (`mode`, tracking URI, workspace host, experiment names, trace location, experiment ID, `ready`). |
+## Sessions and Turns
 
-`/health` reads `app.state` only and does not touch PostgreSQL or Daytona. It is
-safe to poll before a client decides whether an existing server can be reused.
-Reuse fails when the destination does not match the client's configuration.
+- `GET /api/sessions` returns Sessions ordered by most recently updated. `limit` defaults to `100` and accepts `1`–`500`.
+- `POST /api/sessions` creates a Session and returns `201`. The optional JSON body takes `title`, defaulting to `New session`.
+- `GET /api/sessions/{session_id}` returns one Session. A Session has `id`, `title`, nullable `model_override` and `daytona_sandbox_id`, and `created_at` and `updated_at` timestamps.
+- `PATCH /api/sessions/{session_id}` takes at least one of `title` or `model_override`. A supplied title must be non-null and 1–200 characters after trimming. Set `model_override` to `null` or a blank string to inherit the workspace model. The response is the updated Session.
+- `DELETE /api/sessions/{session_id}` returns `204`, or `409` while a Root Run is active. It deletes the database Session and tries to delete the bound Daytona sandbox; it does not explicitly purge the Daytona Volume subpath.
+- `GET /api/sessions/{session_id}/messages` returns persisted AI SDK UI messages as a JSON array of `{id, role, parts}`, not raw SSE events or the model's bounded history.
+- `POST /api/sessions/{session_id}/chat` takes `{messages, pinned_skills?}` and opens the [AI SDK v1 stream](api--sse-streaming). The server extracts the last user message's text. An active Root Run can cause `409` before the stream opens. There is no separate Stop endpoint.
 
-## Sessions and configuration
+A missing Session returns `404`. See [Turns](features--turns) for prompting and Session model precedence.
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/sessions` | List the 100 most recently updated Sessions with `updated_at` and `turn_count`. |
-| `DELETE` | `/sessions/{session_id}` | Evict this process's runtime: stop the sandbox, release the lease, keep stored history. |
-| `GET` | `/sessions/{session_id}/config` | Return mode, root/sub model IDs, selected context descriptor, effective non-secret configuration with provenance and digest, and limits. |
-| `PUT` | `/sessions/{session_id}/model` | Validate and bind an accessible model to the `root` or `sub` role, persist it, and rebuild the engine. |
-| `GET` | `/sessions/{session_id}/mode` | Return the Session's execution mode. |
-| `PUT` | `/sessions/{session_id}/mode` | Persist and apply `rlm`, `flex`, or `hybrid`; the current context descriptor is saved with the mode. |
-| `GET` | `/sessions/{session_id}/history` | Return committed Turn history from PostgreSQL without taking the runtime lease. |
-| `GET` | `/sessions/{session_id}/turns/{turn_id}` | Return one durable Turn status, or 404 when unknown. Available while another worker owns the Session. |
-| `PUT` | `/sessions/{session_id}/context` | Select a workspace file as the Session's dataset context and persist its size and SHA-256. |
-| `DELETE` | `/sessions/{session_id}/context` | Clear the selected context and persist the change. |
+## Workspace files
 
-Notes:
+- `GET /api/sessions/{session_id}/files` returns indexed file metadata sorted by path: `id`, `session_id`, `path`, `sha256`, `size_bytes`, `kind`, and `created_at`.
+- `POST /api/sessions/{session_id}/files` accepts one multipart `file` and returns `201` with its metadata. The route caps the request body at 100 MiB, including multipart overhead. It validates the filename, checks for an active Turn (`409`), writes under `files/`, and upserts the metadata for the path. An invalid filename returns `400`.
+- `GET /api/sessions/{session_id}/files/{file_path}` returns indexed bytes as an `application/octet-stream` attachment with a filename. Use the workspace-relative path under `files/` or `artifacts/`. An invalid path returns `400`; a missing index entry or missing file returns `404`.
 
-- `DELETE /sessions/{session_id}` answers 404 when this process holds no runtime
-  for the Session, and 409 when a Turn is still running (registry eviction has
-  its own bounded wait).
-- `/config` never includes credentials. `configuration.values` is dumped with
-  secret fields excluded, and `sources` records where each value came from
-  (`default`, `toml`, `dotenv`, `environment`, `explicit`, `session`).
-- Model selection body: `{"role": "root"|"sub", "model": "openai/<catalog>.<schema>.<service>"}`.
-  The `role` defaults to `root`. The model string is validated against a pattern
-  before discovery. An inaccessible or non-chat service is 422; a busy Turn is
-  409; discovery or persistence failure is a sanitized 503 with the current
-  engine left in place. Accessible metadata does not prove inference readiness.
-- Context selection body: `{"path": "...", "description": "..."}`. The file must
-  resolve inside the Session workspace and the response reports its digest.
-- Mode and model overrides survive restarts because they are stored in runtime
-  settings; operator-owned secrets and resource limits are not writable through
-  these endpoints.
+The file index is not a directory listing of the sandbox. [Workspace files](features--workspace-files) explains uploads, artifacts, and browser previews.
 
-## Models
+## Memories and Skills
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/models?scope=system.ai` | Discover authorized chat-capable Unity Gateway model services (up to 1000) in a catalog/schema scope. |
+- `GET /api/memories` returns Memories ordered newest first, optionally filtered by `session_id` and `approved`. `limit` defaults to `100` and accepts `1`–`500`. An omitted Session filter lists across the deployment; `session_id: null` in a returned row denotes a global Memory. Rows have `id`, `session_id`, `content`, `approved`, and `created_at`.
+- `PATCH /api/memories/{memory_id}` takes `content`, `approved`, or both and returns the edited row. At least one non-null change is required. `DELETE /api/memories/{memory_id}` returns `204`. Either returns `404` for a missing Memory. There is no public create endpoint; see [Memory](features--memory).
+- `GET /api/skills` returns `{name, description}` entries. `GET /api/skills/{name}` adds `body` and returns `404` for an unknown name.
+- `POST /api/sessions/{session_id}/skills` takes `{path, sha256}` and returns `201` with `{name, description}`. Only an indexed `artifacts/.../SKILL.md` of kind `artifact` is eligible. The SHA-256 must be 64 lowercase hex characters and match the metadata and downloaded bytes. An oversized Skill is rejected, and a changed artifact or a conflicting Skill returns `409`. Installation writes into the deployment's Skills directory, not a Session-private registry. See [Skills](systems--skills).
 
-An invalid scope or missing Gateway credentials returns 422 with a fixed
-message; a discovery failure returns a sanitized 503. The default scope is
-`system.ai`.
+## Models and Settings
 
-## Workspace
+- `GET /api/models` returns `{workspace_default, catalog_status, models}` with `Cache-Control: private, no-store`. The backend uses its deployment credential to query the configured gateway's `/models` and filters the catalog for text-capable entries. Each returned model has `id` (prefixed with `openai/`) and `label`. `catalog_status` is `ready`, `unavailable` for a failed lookup, or `unconfigured` when no base URL is set. The workspace default is present even when the catalog is empty. The catalog is not a server-side allowlist for Session model overrides.
+- `GET /api/settings` returns `{effective, defaults, overrides, status}`. Defaults come from backend startup configuration; effective values apply the stored workspace overrides on top of those defaults.
+- `PATCH /api/settings` edits the workspace overrides. Omitted keys are unchanged, explicit `null` clears an override, and unknown fields are rejected. `DELETE /api/settings` clears all workspace overrides. Both return the same Settings shape as `GET`; neither changes `.env` or Session model overrides.
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/sessions/{session_id}/files` | List workspace files and the `artifacts/` subset. Does not download contents. |
-| `GET` | `/sessions/{session_id}/workspace/tree` | Same listing as `/files`, exposed under the workspace path. |
-| `GET` | `/sessions/{session_id}/workspace/stat/{rel_path}` | Return one file's `size_bytes` and SHA-256. |
-| `GET` | `/sessions/{session_id}/workspace/files/{rel_path}` | Download one file as an attachment, capped at 25 MB. |
-| `PUT` | `/sessions/{session_id}/workspace/files/{rel_path}` | Write one file from UTF-8 text or base64, capped at 25 MB. |
-| `DELETE` | `/sessions/{session_id}/workspace/files/{rel_path}` | Delete one workspace file. |
-| `POST` | `/sessions/{session_id}/attach` | Store a multipart upload under `files/`. |
+Editable fields are the three model IDs (`llm_model`, `sub_llm_model`, `decision_model`), `rlm_max_iters`, `rlm_max_llm_calls`, `rlm_max_depth`, `rlm_max_output_chars`, `history_max_turns`, `history_max_chars`, `daytona_target`, `daytona_auto_stop_minutes`, and `daytona_exec_timeout_seconds`. Infrastructure settings such as credentials, database URLs, gateway URL, Daytona Volume and snapshot, worker concurrency, MLflow configuration, and compiled artifact paths are not writable. `status` reports selected deployment metadata and credential-presence flags, not the credential values. See [Deployment Settings](features--deployment-settings) for defaults, validation ranges, and when changes take effect.
 
-Notes:
-
-- `rel_path` uses the `:path` converter, so nested paths such as
-  `artifacts/report.md` are accepted. Validation and symlink rejection happen in
-  the sandbox manager and `src/fleet_rlm/workspace.py`; violations are 404 for
-  reads, stat, and delete.
-- Writes must supply exactly one of `content` (UTF-8 text) or `content_base64`.
-  Supplying both or neither is 422. A decoded body over 25 MB is 413.
-- `attach` takes a `multipart/form-data` body with a `file` field. The filename
-  is reduced to its basename; empty names, `.`, `..`, and NUL bytes are 422. The
-  effective limit is `min(FLEET_MAX_UPLOAD_BYTES, 25 MB)`, and an oversized
-  upload is 413. The response contains `mounted_path` (for example
-  `/workspace/files/input.csv`) and `rel_path` (`files/input.csv`).
-- Download and write handlers stage bytes in temporary files and clean them up
-  on success and failure.
-
-## Turns
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/sessions/{session_id}/turn` | Run one Turn and stream activity as `text/event-stream`. |
-
-Body:
-
-```json
-{"task": "Summarize the attached CSV.", "idempotency_key": "ledger-review-1", "record_replay": false}
-```
-
-- `task` is required, non-empty, and length-capped.
-- `idempotency_key` is optional and capped at 128 characters. Intent is
-  persisted before execution. A completed key replays the recorded outcome
-  without re-running; a failed or uncertain outcome returns an `error` event and
-  does not replay side effects. Replayed outcomes carry the original `turn_id`.
-- `record_replay` defaults to `false`. When true, Fleet captures a bounded
-  snapshot of the conversation, memories, dataset handle, Skill catalog,
-  non-secret runtime configuration, and workspace bytes (up to 8 MB) after a
-  successful Turn. Snapshot retention is opt-in because it can retain sensitive
-  workspace content.
-
-The handler waits for the Session lock asynchronously, so a long-running Turn
-does not pin a threadpool worker while a stream request is queued. See
-[SSE streaming](api--sse-streaming) for event shapes and cancellation.
-
-## Memory
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/sessions/{session_id}/memory?q=...` | List the Session's memory entries, optionally filtered by a text query. |
-| `PUT` | `/sessions/{session_id}/memory/{memory_id}` | Save one entry: `content`, `kind`, `sources`, `reviewed`. |
-| `DELETE` | `/sessions/{session_id}/memory/{memory_id}` | Delete one entry. |
-
-Body for `PUT`:
-
-```json
-{"content": "Totals must be verified with Python.", "kind": "procedure", "sources": {"files/ledger.csv": "sha256:..."}, "reviewed": true}
-```
-
-`content` is 1 to 10,000 characters. `kind` must be one of `observation`,
-`preference`, `hypothesis`, or `procedure` and defaults to `observation`.
-`sources` maps paths to digests, at most 100 entries. `reviewed` defaults to
-false; only reviewed entries are included as Turn evidence.
-
-## Skills
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/skills?session_id=default` | Sync local Skills to the Session volume and return the catalog XML. |
-| `POST` | `/skills/pull?session_id=default` | Export the Session volume's Skills to the configured local user Skill directory. |
-| `POST` | `/skills/push?session_id=default` | Synchronize validated local user Skills to the Session volume and return the count. |
-
-All three accept an optional `session_id` query parameter defaulting to
-`default`. Local user Skills are read from `.fleet/skills/`; `.agents/skills/` is
-developer guidance and is never synchronized as user Skills. These routes take
-the Session lock.
-
-## Error codes
-
-| Status | When |
-| --- | --- |
-| `404` | Unknown Turn, unknown workspace path, or eviction requested for a Session with no runtime in this process. |
-| `409` | A Turn or workspace change holds the Session lock after a two-second wait. |
-| `413` | Workspace write or attachment exceeds 25 MB (or the configured upload limit). |
-| `422` | Invalid Session ID, invalid request body, invalid path, inaccessible model, or invalid discovery scope. |
-| `503` | Store or registry not ready, sandbox/runtime unavailable, model discovery failure, or a sanitized internal failure. |
-
-Unexpected failures are logged by exception type only. The response detail is
-the route's fixed message, not provider or database text.
-
-## Key source files
-
-| File | Role |
-| --- | --- |
-| `src/fleet_rlm/api/routes/sessions.py` | Sessions, models, mode, history, Turn status, context, memory, Skills |
-| `src/fleet_rlm/api/routes/workspace.py` | Workspace listing, stat, read, write, delete, attach |
-| `src/fleet_rlm/api/routes/turns.py` | Turn stream handler and lock acquisition |
-| `src/fleet_rlm/api/schemas.py` | Body and response models, field limits and patterns |
-| `src/fleet_rlm/api/deps.py` | 422/404/503 translation and the 409 lock |
-| `src/fleet_rlm/config.py` | `FLEET_MAX_UPLOAD_BYTES` and other settings |
-| `openapi.yaml` | Generated contract for all routes |
-| `docs/reference/http-api.md` | Route reference and payload notes |
-
-## Related
-
-- [HTTP API](api)
-- [SSE streaming](api--sse-streaming)
-- [Workspace and file handling](features--workspace-file-handling)
-- [Configuration reference](reference--configuration)
-- [Session lifecycle](systems--session-and-workspace--session-lifecycle)
-- [Security](security)
+**Source:** `backend/src/fleet_rlm/api.py`, `backend/src/fleet_rlm/db.py`, `backend/src/fleet_rlm/interpreter.py`, and `frontend/src/lib/api.ts`.

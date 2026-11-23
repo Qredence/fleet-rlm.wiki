@@ -1,14 +1,9 @@
 # Reference
 
-Active contributors: Zachary Bensalem
-
-Reference material for operating and extending Fleet RLM Lite. These pages describe the current source, not historical or planned behavior.
-
-| Page | Description |
+| Page | What it covers |
 | --- | --- |
-| [Configuration](reference--configuration) | `FleetSettings`, the schema 4 TOML file, precedence, credentials, and every supported `FLEET_*` environment variable. |
-| [Data models](reference--data-models) | Pydantic API schemas, store records, and the value types exchanged between the API, engine, and terminal client. |
-| [Dependencies](reference--dependencies) | Runtime and development dependencies pinned by `pyproject.toml` and `uv.lock`, with the role each plays. |
-| [CLI reference](reference--cli) | `fleet` modes and flags, `--mlflow` selection rules, and the slash-command table for the terminal client. |
+| [Configuration](reference--configuration) | Required provider inputs, environment defaults, and the Deployment Settings that can be edited without a restart. |
+| [Data models](reference--data-models) | The five Postgres tables, their delete rules, and the indexes behind Turn admission, Run queries, and Memory search. |
+| [Dependencies](reference--dependencies) | Direct packages declared for the backend, web client, and Daytona snapshot, plus external services. |
 
-For a first run see [Getting started](overview--getting-started). Deployment and security boundaries are covered by [Deployment](deployment) and [Security](security). Runtime internals live under [Systems](systems) and [Features](features).
+For operational checks and diagnostics, see [How to monitor](how-to-monitor).

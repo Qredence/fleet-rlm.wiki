@@ -1,181 +1,91 @@
-# By the numbers
+# Fleet-RLM by the numbers
 
-Data collected on 2026-10-20 at commit `26e199728`.
+Data collected on November 23, 2026, at [e513a4e08](https://github.com/Qredence/fleet-rlm/commit/e513a4e08) on `main`. The code and tooling total **22,716 physical lines** across **115 files**. The eight backend implementation modules account for 4,815 of those lines; `backend/src/fleet_rlm/__init__.py` adds one more. See [Architecture](overview--architecture) for the boundaries those modules enforce and [Lore](lore) for why the current paths are so new.
 
-## Size
+## Size and language mix
 
-Fleet RLM Lite is a Python-only codebase. The table below counts staged files at
-the commit above.
-
-| Measure | Count |
-| --- | --- |
-| Source `.py` files under `src/fleet_rlm/` | 46 |
-| Source Python lines | 14,238 |
-| Test files under `tests/` | 41 |
-| Test Python lines | 11,337 |
-| Tracked `.py` files | 92 |
-| Tracked files, all types | 152 |
-| Tracked markdown files | 33 |
-
-The test-to-code ratio is 11,337 / 14,238 = 0.80:1. There are no TypeScript,
-JavaScript, or other language sources left in the tracked tree after the Lite
-refactor ([background/refactor-to-lite.md](background--refactor-to-lite)).
+| Category | Files | Physical lines |
+| --- | ---: | ---: |
+| Python (`.py`) | 22 | 11,682 |
+| TypeScript JSX (`.tsx`) | 68 | 8,389 |
+| TypeScript (`.ts`) | 22 | 2,325 |
+| CSS (`.css`) | 1 | 277 |
+| HTML (`.html`) | 1 | 24 |
+| Shell (`.sh`) | 1 | 19 |
+| **Code and tooling subtotal** | **115** | **22,716** |
+| Markdown (`.md`) | 25 | 3,460 |
+| Other text (manifests, config, build files, license, and empty placeholder) | 25 | 1,058 |
+| **Tracked, excluding lockfiles** | **165** | **27,234** |
 
 ```mermaid
 xychart-beta horizontal
-    title "Python lines by area"
-    x-axis ["tests", "root modules", "tui", "optimize", "sandbox", "api", "engine", "store"]
-    y-axis "Lines" 0 --> 12000
-    bar [11337, 3635, 2759, 2672, 2106, 1130, 1055, 881]
+    title "Physical lines by code extension"
+    x-axis ["Python", "TSX", "TS", "CSS", "HTML", "Shell"]
+    y-axis "Physical lines" 0 --> 12000
+    bar [11682, 8389, 2325, 277, 24, 19]
 ```
 
-"root modules" means the 12 `.py` files directly under `src/fleet_rlm/`.
+The code subtotal comprises 4,816 lines in nine backend package files, 10,578 in 89 frontend app/build files, 5,912 in seven test files, 216 in four Alembic files, and 1,194 in six CI or repository scripts. Tests are identified by `backend/tests/` and `frontend/src/**/*.test.ts`; CI and scripts are under `.circleci/` and `scripts/`. The CSS, HTML, and shell rows sum to the **320** lines in the architecture overview; the two TypeScript rows sum to **10,714**.
 
-### Largest source files
+There are **two first-party package manifests**: the Python distribution `fleet-rlm` in `backend/pyproject.toml` and the private npm package `frontend` in `frontend/package.json`. The Python distribution exposes one import package, `fleet_rlm`, with eight implementation modules plus its initializer. The seven `SKILL.md` bundles under `backend/skills/` are not separate packages.
 
-| Lines | File |
-| ---: | --- |
-| 1,281 | `src/fleet_rlm/tui/app.py` |
-| 1,126 | `src/fleet_rlm/sandbox/manager.py` |
-| 876 | `src/fleet_rlm/store/db.py` |
-| 833 | `src/fleet_rlm/tui/render.py` |
-| 787 | `src/fleet_rlm/config.py` |
-| 748 | `src/fleet_rlm/optimize/scorers.py` |
-| 644 | `src/fleet_rlm/tui/commands.py` |
-| 510 | `src/fleet_rlm/optimize/gepa.py` |
+**Method:** Enumerate blobs from `git ls-tree -r` at the snapshot, read each committed blob, and count lines using Python `bytes.splitlines()`. This counts comments, blank lines, and a final unterminated line, if present. The inventory starts at 167 files; it omits `backend/uv.lock` and `frontend/pnpm-lock.yaml` and never reads untracked or ignored worktree files, build outputs, or the wiki being written. Counts of tracked component code include files kept in the repository regardless of how they originated. Physical lines are not statements or a complexity score.
 
-Three of the eight largest source files are in `src/fleet_rlm/tui/`. The largest
-tracked file overall is a test: `tests/optimize/test_scorers.py` at 878 lines.
+## Largest files by physical lines
 
-### Per-directory counts
+| Path | Lines | Bytes |
+| --- | ---: | ---: |
+| `CHANGELOG.md` | 2,309 | 161,639 |
+| `backend/tests/test_phase3_api.py` | 2,063 | 85,599 |
+| `backend/tests/test_phase2_engine.py` | 1,749 | 70,436 |
+| `backend/src/fleet_rlm/api.py` | 1,327 | 48,383 |
+| `backend/tests/test_phase5_optimize.py` | 1,146 | 41,203 |
+| `backend/src/fleet_rlm/optimize.py` | 996 | 35,428 |
+| `frontend/src/hooks/use-fluid-hover.ts` (largest frontend file by lines) | 820 | 34,367 |
 
-| Directory | `.py` files | Lines | Average file |
-| --- | ---: | ---: | ---: |
-| `src/fleet_rlm/tui/` | 4 | 2,759 | 690 |
-| `src/fleet_rlm/optimize/` | 8 | 2,672 | 334 |
-| `src/fleet_rlm/sandbox/` | 6 | 2,106 | 351 |
-| `src/fleet_rlm/api/` | 9 | 1,130 | 126 |
-| `src/fleet_rlm/engine/` | 5 | 1,055 | 211 |
-| `src/fleet_rlm/store/` | 2 | 881 | 441 |
-| `src/fleet_rlm/` (root modules) | 12 | 3,635 | 303 |
-| `tests/` | 41 | 11,337 | 277 |
+Bytes are raw committed blob sizes, not disk allocation, compressed transfer size, or browser bundle weight.
 
-The `api/` average is low because routes and schemas are split into small
-modules. `tests/` carries the most absolute lines but each file is smaller than
-the source average for `tui/`, `sandbox/`, `store/`, and root modules.
+## Import depth and export surface
 
-## Activity
+- **Python:** The package has 16 distinct directed internal import edges and no cycle. The longest observed chain is `api → ui_stream → agent → config` (three edges, four modules); the optimizer's longest path has two edges. The graph walks `Import` and `ImportFrom` AST nodes anywhere in each package file, resolves imports within `fleet_rlm`, and ignores external dependencies and dynamic imports.
+- **Python top-level declarations:** **132** names without a leading underscore: **52 classes**, **25 synchronous functions**, and **55 async functions**. This counts only direct AST children of each module, excluding methods, assignments, and imports. It is a naming-based measure, not a supported API or HTTP route count.
+- **Frontend exports:** **316 explicit export entries** across **85** non-test modules in `frontend/src/`: 105 named declarations (including 32 type or interface declarations), 210 names in export lists, and one default export. The count scans top-level `export` syntax and splits named export lists. It counts type and value entries per module, not unique symbols or a public npm API. No frontend import depth is asserted.
 
-2,834 commits reachable from `HEAD`, of which 289 are merges (10.2%).
+## Monthly activity on `main`
 
-| Month | Commits |
+Counts use the **first-parent** history of the snapshot, grouped by committer date (`%cs`). A merge counts once; commits from merged branches are not counted again. February starts at the repository root on February 6; November is partial through November 23.
+
+| Month (2026) | First-parent commits |
 | --- | ---: |
-| 2026-02 | 466 |
-| 2026-03 | 557 |
-| 2026-04 | 564 |
-| 2026-05 | 80 |
-| 2026-06 | 220 |
-| 2026-07 | 345 |
-| 2026-08 | 248 |
-| 2026-09 | 203 |
-| 2026-10 | 151 |
-| **Total** | **2,834** |
+| February | 157 |
+| March | 69 |
+| April | 100 |
+| May | 50 |
+| June | 39 |
+| July | 252 |
+| August | 190 |
+| September | 43 |
+| October | 58 |
+| November (partial) | 49 |
+| **Total** | **1,007** |
 
-October is a partial month: the snapshot is taken on 2026-10-20. The three
-spring months account for 1,587 commits, 56% of all history.
+### 90-day hotspots
 
-### Churn hotspots, last 90 days
+From **August 26 through November 23, 2026**, inclusive, there were **157** first-parent commits. Each commit contributes at most one touch per path in its diff against its first parent. Rename detection is disabled, so moves count as a deletion and an addition under their respective paths. Lockfiles are excluded; deleted paths are included.
 
-The raw top of `git log --since="90 days ago" --name-only` is dominated by files
-that no longer exist. `src/fleet_rlm/daytona/interpreter.py` (71 touches) and
-`docs/how-to-guides/dspy-integration.md` (60 touches) were edited heavily right
-before the Lite refactor deleted them. Counting churn over deleted paths would
-say nothing about the current codebase.
+| Most-touched paths | Commits touching path | Present at snapshot? |
+| --- | ---: | --- |
+| [ARCHITECTURE.md](https://github.com/Qredence/fleet-rlm/blob/728935893/ARCHITECTURE.md) | 44 | No |
+| [docs/reference/configuration.md](https://github.com/Qredence/fleet-rlm/blob/ff092f093/docs/reference/configuration.md) | 40 | No |
+| `.circleci/config.yml` | 39 | Yes |
+| [openapi.yaml](https://github.com/Qredence/fleet-rlm/blob/728935893/openapi.yaml) | 39 | No |
+| [pyproject.toml](https://github.com/Qredence/fleet-rlm/blob/728935893/pyproject.toml) | 38 | No |
+| `AGENTS.md` | 31 | Yes |
+| `CHANGELOG.md` | 29 | Yes |
+| [config/fleet.toml](https://github.com/Qredence/fleet-rlm/blob/fd67bbf73/config/fleet.toml) | 28 | No |
 
-Filtering to paths that still exist gives the following surviving hotspots:
+By top-level directory, the old [tests/](https://github.com/Qredence/fleet-rlm/tree/728935893/tests) tree was touched in 124 commits, and `docs/` and the old [src/](https://github.com/Qredence/fleet-rlm/tree/728935893/src) tree in 93 each (one touch per directory per commit). The current `backend/` and `frontend/` each appear in just three commits in the window: the 0.14 rewrite and the two same-day feature follow-ups. This is churn across a cutover, not a list of today's hardest-to-maintain modules.
 
-| Touches | Path |
-| ---: | --- |
-| 62 | `docs/reference/configuration.md` |
-| 62 | `ARCHITECTURE.md` |
-| 61 | `config/fleet.toml` |
-| 59 | `pyproject.toml` |
-| 52 | `uv.lock` |
-| 48 | `openapi.yaml` |
-| 45 | `docs/SUMMARY.md` |
-| 45 | `AGENTS.md` |
-| 42 | `docs/index.md` |
-| 41 | `README.md` |
-| 39 | `CHANGELOG.md` |
-| 36 | `Makefile` |
-| 36 | `.circleci/config.yml` |
-| 33 | `src/fleet_rlm/config.py` |
+### Bot co-authorship signal
 
-Configuration and its documentation changed most. That matches a refactor that
-moved settings to a TOML schema and rewrote the server, since the config file
-and `ARCHITECTURE.md` had to follow every boundary change.
-
-## Bot-attributed commits
-
-GitHub bot accounts and automation identities are visible in the author field.
-Counts below are for `HEAD` history (2,834 commits):
-
-| Identity | Commits |
-| --- | ---: |
-| copilot-swe-agent[bot] | 158 |
-| dependabot[bot] | 20 |
-| coderabbitai[bot] | 10 |
-| circleci-app[bot] | 9 |
-| anthropic-code-agent[bot] | 5 |
-| openai-code-agent[bot] | 1 |
-| **Total** | **203** |
-
-That is 7.2% of commits. `git shortlog -sne --all` reports larger counts
-because it walks every ref, including abandoned branches: 159 for
-copilot-swe-agent, 29 for dependabot, 15 for coderabbitai, 14 for posthog-eu,
-10 for circleci-app, and 5 for anthropic-code-agent over 3,321 all-ref commits.
-posthog-eu does not appear on `main` at all.
-
-The caveat matters: inline AI tools commit under ordinary-looking names. In this
-history `Cursor Agent`, `Amp`, `T3 Code`, `VS Code`, `Droid`, and `Test User`
-each appear as authors. Those commits are not in the bot column above, and a
-tool that edits without committing leaves no author trace whatsoever. The 7.2%
-figure is a floor for tool-assisted work, not a measurement of it.
-
-On the human side, Zachary Bensalem appears under several identities
-(`Zachary BENSALEM`, `Zachary Bensalem`, `Zochory`, `Qredence`) and is the only
-regular human committer. No contributor ranking is given here by design.
-
-## Complexity
-
-Average file size by directory is in the per-directory table above. The largest
-files are listed above; `src/fleet_rlm/tui/app.py` at 1,281 lines and
-`src/fleet_rlm/sandbox/manager.py` at 1,126 lines are the two files over a
-thousand lines, and both are candidates for future splitting.
-
-Top-level `def` and `class` counts, from `rg -c '^(def |class )'`:
-
-| Module | Top-level definitions |
-| --- | ---: |
-| `src/fleet_rlm/optimize/` | 95 |
-| `src/fleet_rlm/api/` | 66 |
-| `src/fleet_rlm/tui/` | 55 |
-| `src/fleet_rlm/sandbox/` | 30 |
-| `src/fleet_rlm/engine/` | 18 |
-| `src/fleet_rlm/store/` | 5 |
-
-Among root modules, `src/fleet_rlm/release_checks.py` has 15, `src/fleet_rlm/skills.py`
-12, and `src/fleet_rlm/launcher.py` 10. `store/db.py` has few top-level symbols
-because almost all of its 876 lines are SQL strings and methods on one class.
-
-Import depth was not computed for this page. Measuring the longest chain
-mechanically would need a graph over resolved imports, including the DSPy and
-Daytona packages, and that analysis was not run. Treat any statement about
-import depth elsewhere as unverified.
-
-## Related
-
-- [overview/index.md](overview)
-- [overview/architecture.md](overview--architecture)
-- [background/refactor-to-lite.md](background--refactor-to-lite)
-- [how-to-contribute/testing.md](how-to-contribute--testing)
+**640 of 3,030 reachable commits (21.1%)** have at least one matching bot or coding-assistant `Co-authored-by` trailer. On the first-parent history alone, it is **153 of 1,007 (15.2%)**. Both counts use Git's trailer parser. Match the trailer's display label case-insensitively against the whole words `bot`, `claude`, `copilot`, `cursor`, `gemini`, `codex`, `dependabot`, `droid`, `openai`, or `devin`; count a commit once, even with multiple matches. This is a metadata heuristic: it excludes bot primary authorship without a matching trailer, uncredited assistance, and labels that do not match. It does not estimate the percentage of code produced by bots.

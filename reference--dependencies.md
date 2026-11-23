@@ -1,81 +1,39 @@
 # Dependencies
 
-Fleet RLM Lite is Python-only. `pyproject.toml` declares the constraints; `uv.lock` records the
-resolved versions for macOS and Linux.
+Counts below are direct manifest entries, not transitive packages or lockfile totals. A dependency with extras counts as one entry. Host packages, frontend packages, and snapshot packages have separate install boundaries.
 
-Active contributors: Zachary Bensalem
+## Backend (Python 3.13)
 
-## Runtime dependencies (17)
+`backend/pyproject.toml` requires Python `>=3.13,<3.14` and declares 10 project dependencies:
 
-| Package | Constraint | Role |
-| --- | --- | --- |
-| `dspy[typesafe]` | `>=3.4.1,<3.5` | RLM, Flex, GEPA, signatures, LM facade |
-| `daytona` | `==0.224.0` | Sandbox execution and Volume API |
-| `mlflow` | `==3.17.1` | Tracing, scorers, evaluation, Unity Catalog storage |
-| `databricks-sdk` | `>=0.153.0,<1` | Model discovery and workspace authentication |
-| `psycopg[binary]` | `>=3.3.6,<4` | PostgreSQL driver |
-| `psycopg-pool` | `>=3.2.6,<4` | Connection pooling |
-| `fastapi[standard]` | `==0.142.2` | HTTP API and SSE |
-| `python-multipart` | `>=0.0.12` | File upload forms |
-| `uvicorn[standard]` | `>=0.54.0,<1` | ASGI server |
-| `pydantic` | `>=2.13.5,<3` | Request/response and evidence models |
-| `pydantic-settings` | `>=2.15.0,<3` | Typed settings loading |
-| `python-dotenv` | `>=1.2.3` | `.env` loading |
-| `pyyaml` | `>=6.0.3,<7` | Skill frontmatter and config parsing |
-| `httpx` | `>=0.28.1,<1` | Client HTTP calls, including test transport |
-| `rich` | `>=13.9.0` | Terminal rendering and fallback TUI |
-| `prompt-toolkit` | `>=3.0.50,<4` | Prompt input and completion |
-| `textual` | `>=8.2.8` | Fullscreen TUI |
+| Role | Count | Packages |
+| --- | ---: | --- |
+| HTTP and SSE | 2 | `fastapi[standard]>=0.165.0`, `httpx>=0.28.0` |
+| Agent and sandbox | 2 | `dspy==3.5.0`, `daytona[v0-sdk]>=2.1.0,<3` |
+| Postgres and migrations | 3 | `sqlalchemy[asyncio]>=2.1.9`, `alembic>=1.20.1`, `psycopg[binary]>=3.3.9` |
+| Settings and skill metadata | 2 | `pydantic-settings>=2.16.3`, `pyyaml>=6.0.2` |
+| Tracing and evaluation | 1 | `mlflow>=3.18.0` (installed as a dependency even when tracking is off) |
 
-DSpy, Daytona, and MLflow are pinned tightly because Fleet depends on version-sensitive internals.
-`src/fleet_rlm/dspy_support.py` isolates those internals and contract tests must be revalidated before
-changing the DSPy range.
+The `dev` group contains five entries: `pytest`, `pytest-asyncio`, `ruff`, `import-linter`, and `ty`. Hatchling is the separate build-system requirement. Use `backend/uv.lock` for resolved versions.
 
-## Development group
+## Frontend (Vite SPA)
 
-`[dependency-groups].dev` (PEP 735): `pytest>=9.1`, `pytest-asyncio>=1.4`, `ruff>=0.17.1`,
-`ty>=0.0.89`, `pre-commit>=4.7.0`, `pip-audit>=2.10.1,<3`, `twine>=7.0.0,<8`, `coverage>=7.6,<8`.
-There is deliberately no published `dev` extra; local workflows run `uv sync --dev`.
+`frontend/package.json` declares 20 `dependencies` and eight `devDependencies`. The declared `dependencies` bucket also contains styling/CLI tooling; it is not a count of the modules shipped to browsers.
 
-## Resolution constraints
+| Role | Count | Packages |
+| --- | ---: | --- |
+| App shell and routing | 4 | `react`, `react-dom`, `react-router`, `react-resizable-panels` |
+| AI SDK and UI-message streaming | 2 | `ai`, `@ai-sdk/react` |
+| Components, icons, type, and styles | 10 | `@base-ui/react`, `@fontsource-variable/geist`, `@shadcn/react`, `@tailwindcss/vite`, `class-variance-authority`, `cn`, `lucide-react`, `shadcn`, `tailwindcss`, `tw-animate-css` |
+| Previews and formatted content | 4 | `pdfjs-dist`, `react-markdown`, `remark-gfm`, `shiki` |
+| Development | 8 | `@types/node`, `@types/react`, `@types/react-dom`, `@vitejs/plugin-react`, `oxlint`, `typescript`, `vite`, `vitest` |
 
-- `[tool.uv].environments` covers `sys_platform == 'darwin'` and `sys_platform == 'linux'`. Windows
-  is intentionally not covered by the lock.
-- `override-dependencies` pins security floors for transitive packages. Each exists because an older
-  release carries an advisory or metadata problem:
+The manifest uses React 19, AI SDK 7 (`ai`) with the React adapter 4, Tailwind 4, and Vite 8. The local setup uses Node 22+ and pnpm; resolved versions are in `frontend/pnpm-lock.yaml`. The React adapter consumes the AI SDK v1 UI-message stream directly; the frontend does not implement a separate wire protocol.
 
-| Override | Reason |
-| --- | --- |
-| `aiohttp>=3.14.4` | LiteLLM 1.83.x pins older vulnerable releases |
-| `cryptography>=50.0.0` | Older 44–49 line exposes a PKCS#7 Bleichenbacher oracle |
-| `idna>=3.16` | `idna.encode()` bypass advisory |
-| `mako>=1.3.12` | TemplateLookup traversal with Windows backslash URIs |
-| `gitpython>=3.1.58` | Unsafe git option forwarding and path access |
-| `starlette>=1.3.1` | Form-limit DoS and request URL hostname parsing advisories |
-| `litellm>=1.87.0` | CVE remediation family; litellm is a DSPy transitive dependency only |
-| `urllib3>=2.7.0` | Redirect header leak and streaming decompression issues |
-| `multidict>=6.9.1,<7` | Memory leak in attacker-controlled item-view operations |
-| `werkzeug>=3.1.9` | Windows path traversal in `safe_join` |
-| `sqlparse>=0.6.0` | Parsing DoS and code-generation flaws |
+## Daytona snapshot and external services
 
-`src/` never imports litellm. The override is the policy mechanism, not a direct dependency.
+`backend/snapshot/Dockerfile` starts from `python:3.13-slim`, installs `uv`, then installs nine explicit Python packages: pinned `dspy==3.5.0`; numerical and tabular tools `numpy`, `pandas`, `pyarrow`, `scipy`; file tools `openpyxl`, `pypdf`; and graphics tools `pillow`, `matplotlib`. The image copies bundled Skills into read-only `/opt/skills`; it is separate from the backend environment.
 
-## Packaging
+The backend requires Neon Postgres 18, Daytona, and model providers for serving and decisions. MLflow tracking is optional and external to the API process. The local recipe in `docker-compose.yml` pins the MLflow server image to `v3.18.0`; this is separate from the backend's minimum package version. See [Configuration](reference--configuration), [Sandboxes](systems--sandboxes), and [Optimization](systems--optimization).
 
-- Name `fleet-rlm`, version `0.8.0`, license MIT, Python `>=3.11,<3.14`.
-- Build backend hatchling. The wheel packages `src/fleet_rlm`; the sdist includes `src`, `tests`,
-  `config`, `docs`, `scripts`, `openapi.yaml`, and `CHANGELOG.md`.
-- Console scripts: `fleet` and `fleet-rlm`, both pointing at `fleet_rlm.cli:main`.
-
-## Audit
-
-`make check-security` exports the locked dependency set and runs `pip-audit`. The only suppression is
-`PYSEC-2026-2447` for transitive `diskcache==5.6.3`, which has no fixed upstream release and requires
-write access to its cache directory. Remove the suppression when DSPy drops the package or a fixed
-release ships.
-
-## Related
-
-- [Tooling](how-to-contribute--tooling)
-- [Configuration](reference--configuration)
-- [Cleanup opportunities](cleanup-opportunities)
+**Sources:** `backend/pyproject.toml`, `backend/uv.lock`, `frontend/package.json`, `frontend/pnpm-lock.yaml`, `backend/snapshot/Dockerfile`, `docker-compose.yml`, `README.md`.

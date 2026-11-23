@@ -1,69 +1,26 @@
 # Debugging
 
-Debugging Fleet means answering two questions: what did the server try to do, and what actually
-happened in the sandbox. Logs answer the first; traces, durable Turn records, and execution output
-answer the second.
+## Start with the two probes
 
-Active contributors: Zachary Bensalem
+With the local services already running, compare the direct API and Vite paths. These GETs do not start a Turn.
 
-## Logs
+```sh
+curl -i http://127.0.0.1:8000/healthz
+curl -i http://127.0.0.1:8000/readyz
+curl -i http://localhost:5173/readyz
+```
 
-| Log | Written by | Contains |
-| --- | --- | --- |
-| `.fleet/logs/server.log` | `src/fleet_rlm/launcher.py` | API process output when the server is client-managed |
-| `.fleet/logs/mlflow.log` | `src/fleet_rlm/launcher.py` | Local MLflow tracking server output |
-| Process stdout/stderr | standalone `fleet serve` | Same server logs without a file |
+`/healthz` returns `{"status":"ok"}` if the process serves the route. `/readyz` requires initialized runtime state, a Daytona client object, and a successful database `SELECT 1` (`backend/src/fleet_rlm/api.py`). It does not check schema revision, sandbox creation, Volume access, model inference, or delivery of MLflow traces. If the server exits before responding, inspect the lifespan startup error: settings, stale-run reaping, optional MLflow setup, or compiled program loading can fail before traffic is accepted. For a database error, verify that the pooled and direct endpoints belong to the same intended branch and check migration state with `uv run alembic current` from `backend/`; do not try a migration against an unconfirmed target.
 
-Modules log with `logging.getLogger(__name__)`. Redaction helpers in `src/fleet_rlm/observability.py`
-strip labeled credentials from previews, but logs and traces can still contain sensitive workspace
-text. Treat them accordingly.
+## Follow the symptom
 
-## Diagnose a failed Turn
+| Symptom | What to inspect |
+| --- | --- |
+| `409` with `Session already has a running turn` | In sanitized logs or a read-only query, correlate the Session and root Run IDs, `status`, `created_at`, and `finished_at`. Neon enforces `uq_runs_one_running_root_per_session`, not a Python session lock. Startup reaps stale Runs; a conflicting chat request also attempts session-scoped reaping before retrying admission. Expired Runs are marked failed. The default age threshold is 900 seconds (`backend/src/fleet_rlm/config.py`, `backend/src/fleet_rlm/db.py`). Do not delete the Run, bypass the index, or shorten the timeout to clear an active Turn. |
+| Immediate retry after **Stop** shows a conflict | The browser cancels the stream, while the backend still has to finalize the Run. The UI only retries HTTP `409` for an eligible POST after a recent stop and uses bounded backoff (`frontend/src/lib/chat-fetch.ts`). Wait for cleanup and inspect the root Run if it persists. |
+| File operations return `502` or the Turn reports a workspace error | Check the Daytona credential, target, Snapshot, and Volume configuration without logging their secrets. Match the Session's stored sandbox binding to its `sessions/{session_id}` Volume subpath. A mounted Volume can hide directories from the image; the runtime initializes `/workspace/files` and `/workspace/artifacts`. Distinguish sandbox provisioning, transport or cell timeout, and code errors in `backend/src/fleet_rlm/interpreter.py`. Do not delete a live Volume or expect a prior Run's interpreter variables to survive. |
+| Trace missing or incomplete | Verify `FLEET_MLFLOW_TRACKING_URI` and `FLEET_MLFLOW_EXPERIMENT` in the backend environment before startup. With `make mlflow`, the service is reachable at `http://127.0.0.1:5001` from the local host. A `daytona.python.execute` span is created only when execution has an active parent span (`backend/src/fleet_rlm/interpreter.py`). See [Tracing](how-to-monitor--tracing). |
+| UI loads but API calls fail | In browser Network tools, check the request path, status, and content type. HTML returned for `/api/...` is a routing error, not a malformed AI SDK frame. A `401` can mean the token is missing in this tab; set it via **Settings → General → API Bearer Token** rather than pasting it into the console or a bug report (`frontend/src/App.tsx`). |
+| Chat appears only at the end, or stops partway | Check that the `POST /api/sessions/{id}/chat` response is `text/event-stream` with `x-vercel-ai-ui-message-stream: v1`. Compare timing directly and through the proxy using an already authorized test setup. Buffering and idle timeouts can break streaming; don't replace the AI SDK transport with a custom parser. See [SSE streaming](api--sse-streaming) and [Deployment](deployment). |
 
-1. **Read the durable record.** `GET /sessions/{session_id}/turns/{turn_id}` returns status and
-   outcome from PostgreSQL without taking the session lease, so it works even while another worker
-   owns the Session. In the TUI, `/turn` or `/turn <turn-id>` does the same.
-2. **Read history.** `GET /sessions/{id}/history` or `/history` shows committed Turns. A missing
-   Turn is not a rolled-back Turn; an interrupted stream is labeled unknown.
-3. **Open the trace.** `/trace` finds a trace ID in saved history; completion events also carry
-   `trace_id`. Use `uv run fleet trace verify <trace-id> --scope runtime` to force a readback.
-4. **Inspect execution spans.** `sandbox.exec` spans contain bounded code/output and outcome.
-   `repl_output.outcome` distinguishes `remote_code_error` from `ungrounded_submit_rejected`.
-
-## Common failure classes
-
-| Symptom | Likely cause | Where to look |
-| --- | --- | --- |
-| Server exits during startup | Tracking initialization failed; config frozen at startup rejects invalid files | `.fleet/logs/server.log`, `src/fleet_rlm/api/app.py`, `src/fleet_rlm/config.py` |
-| Client refuses to reuse a running server | MLflow backend, tracking URI, experiments, or trace location mismatch | `src/fleet_rlm/launcher.py` |
-| `409` on workspace/session calls | A Turn holds the session lock | `src/fleet_rlm/api/deps.py` |
-| Turn aborts with unknown outcome | Sandbox transport failed after code may have run | `src/fleet_rlm/sandbox/repl.py`, trace `sandbox.exec` |
-| `IdempotencyConflictError` | Same key reused for a different task | `src/fleet_rlm/store/db.py` |
-| Model selection `422` or `503` | Model not discoverable, not chat-capable, or discovery failed | `src/fleet_rlm/api/routes/sessions.py` |
-| Lease loss | Worker lost ownership; runtime evicted and rebuilt on next request | `src/fleet_rlm/session.py` |
-| Stream closed mid-Turn | Client requested remote cancellation | `src/fleet_rlm/api/events.py` |
-| Repeated `ungrounded_submit` | Figures appear only as code literals, never observed | `src/fleet_rlm/sandbox/interpreter.py` |
-
-## Useful switches
-
-- `/replay on` records an immutable snapshot for later review and possible optimization. Off by
-  default; retains workspace bytes.
-- `/config` shows effective non-secret settings, sources, and digest.
-- `uv run fleet trace verify <id> --scope evaluation|optimization` checks the other configured
-  experiments.
-- `scripts/verify_runtime_live.py` and `scripts/verify_gepa_live.py` are live verification helpers,
-  not part of the quality gate.
-
-## Debugging sandbox behavior
-
-The sandbox-side runtime (`src/fleet_rlm/sandbox/runtime/repl.py`) emits one `FLEET_RESULT` line per
-execution and one `FLEET_CALL` line per host call. If output is missing, check whether the transport
-failed (unknown outcome) or the code produced no stdout. Do not replay code to "see what happens";
-a failed transport means the side effects are unknown.
-
-## Related
-
-- [Tracing](how-to-monitor--tracing)
-- [Logging](how-to-monitor--logging)
-- [Turn pipeline](systems--engine--turn-pipeline)
-- [Interpreter and bridge](systems--sandbox--interpreter-and-bridge)
+Report the revision, time window, status codes, and relevant correlation IDs. Remove credentials, database URLs, bearer headers, user prompts, files, and sensitive trace inputs or outputs before sharing diagnostics.
