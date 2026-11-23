@@ -1,6 +1,6 @@
-# Sessions and Turns
+# Sessions and turns
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 A Session is a durable conversation with its own [Workspace files](features--workspace-files) and optional model override. A Turn starts when you send a prompt. Its Root Run can execute Python and delegate work; child Runs appear in the same transcript rather than opening separate Sessions.
 

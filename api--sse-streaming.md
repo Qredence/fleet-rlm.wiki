@@ -1,4 +1,4 @@
-# Streaming Turns and replay
+# Streaming turns and replay
 
 `POST /api/sessions/{session_id}/chat` returns FastAPI's native `EventSourceResponse` with `Content-Type: text/event-stream` and `x-vercel-ai-ui-message-stream: v1`. Despite the SSE wire format, this is a POST consumed by AI SDK `DefaultChatTransport`, not a browser `EventSource` GET.
 

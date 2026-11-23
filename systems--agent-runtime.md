@@ -1,6 +1,6 @@
 # Agent runtime
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 Each Turn runs a fresh DSPy 3.5 `dspy.RLM` program. The Root Run can execute Python, delegate subtasks to other RLMs, or send a direct query to the configured sub-LM. Execution is scoped to one invocation; Postgres records the Run tree, and Daytona keeps Workspace files independently of Python state.
 

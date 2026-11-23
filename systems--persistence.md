@@ -1,6 +1,6 @@
 # Persistence
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 Neon Postgres 18 stores the state a stateless worker needs to resume a Session on the next request. Five tables (`sessions`, `runs`, `files`, `memories`, and `workspace_settings`) hold Session metadata and DSPy history, the Run tree and saved UI parts, the File Manifest, Memory, and editable Deployment Settings. File bytes live on the Daytona Volume, not in Postgres. See [Data models](reference--data-models) for the schema and [Sandboxes](systems--sandboxes) for the Volume boundary.
 

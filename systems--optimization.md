@@ -1,6 +1,6 @@
 # Optimization
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 Fleet separates answer-program optimization from decision calibration. `backend/src/fleet_rlm/optimize.py` runs DSPy GEPA for the RLM program and ReAnchor for the standalone TypeSafe Jev Skill Selector and Memory Gate. None runs inside a live Turn.
 

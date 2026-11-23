@@ -1,6 +1,6 @@
 # Browser client
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 Fleet-RLM's web client is a Vite SPA built with React, TypeScript, React Router, Tailwind, and shadcn-style Base UI primitives. It calls FastAPI directly through relative URLs. The Vite development server proxies `/api`, `/healthz`, and `/readyz` to `http://localhost:8000` and pipes the SSE response as it arrives; it does not parse or translate the stream.
 

@@ -1,6 +1,6 @@
 # Skills
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 An Agent Skill is a Markdown instruction set, not an executable plugin. The registry in `backend/src/fleet_rlm/skills.py` reads YAML frontmatter and the Markdown body. The browser's **Capabilities** page lists the catalog and previews instructions via `GET /api/skills` and `GET /api/skills/{name}`.
 

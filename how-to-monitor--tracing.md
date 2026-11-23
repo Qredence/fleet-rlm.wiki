@@ -6,7 +6,7 @@ MLflow is an optional external service. For local development, `make mlflow` sta
 
 - **DSPy:** Autologging traces supported DSPy program and model calls. Inspect timings and token usage where present. The AI SDK SSE timeline and persisted Run tree are separate; don't assume a one-to-one mapping among SSE events, Run rows, and MLflow spans.
 - **Daytona Python:** The interpreter adds a `daytona.python.execute` child span of type `TOOL` only when an MLflow span is already active. It records the sandbox ID, Python code, and either captured stdout or the submitted value. Cancellation marks the span `ERROR` with `daytona.execution.status=cancelled`. This is cell execution instrumentation, not a trace of every Daytona request; context initialization occurs before the cell span.
-- **Offline optimization:** With tracking configured, `fleet_rlm.optimize` enables DSPy compile/eval logging and traces within an `optimize-<target>` MLflow run. It logs parameters and available metrics, and logs saved artifacts when applicable. See [Optimization](systems--optimization), the [baseline results](../../docs/evaluation-baseline.md#baseline-results), and the [GEPA outcome](../../docs/evaluation-baseline.md#gepa-outcome) for correctness, model-call, token, and timing measurements and their scope.
+- **Offline optimization:** With tracking configured, `fleet_rlm.optimize` enables DSPy compile/eval logging and traces within an `optimize-<target>` MLflow run. It logs parameters and available metrics, and logs saved artifacts when applicable. See [Optimization](systems--optimization) and `docs/evaluation-baseline.md` for correctness, model-call, token, and timing measurements and their scope.
 
 ## Inspect a trace without over-collecting
 

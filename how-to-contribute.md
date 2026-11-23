@@ -1,4 +1,4 @@
-# How to Contribute
+# How to contribute
 
 Fleet-RLM changes usually touch the FastAPI backend, the React workspace, or the contract between them. Start with [Getting started](overview--getting-started) to set up development, then use the guides below to choose the right checks.
 

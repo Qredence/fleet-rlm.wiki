@@ -1,6 +1,6 @@
-# Deployment Settings
+# Deployment settings
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 Open **Settings** from the sidebar to change shared runtime defaults or inspect deployment status. The dialog separates **General**, **Models**, **RLM Limits**, and **Sandbox & Tracing**. The workspace overrides apply deployment-wide; a [Session model override](features--turns#choose-a-session-model) and local browser preferences are separate.
 

@@ -1,6 +1,6 @@
 # Memory
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 Fleet stores durable facts or preferences separately from the conversation transcript. The `memories` table in `backend/src/fleet_rlm/db.py` holds the text, approval state, and optional Session ID. **Session Memory** is eligible only in its own Session and is deleted with it. **Global Memory** has no Session ID and is eligible across Sessions in the deployment.
 

@@ -1,6 +1,6 @@
 # Sandboxes
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 Daytona provides the Session's Sandbox and persistent Workspace storage. The Root Run and delegated RLMs share that Workspace, but each gets a fresh Python Execution Context. A later Turn can read an earlier Artifact, not an earlier Run's Python variables.
 

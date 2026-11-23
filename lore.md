@@ -27,10 +27,10 @@ This history ends at [e513a4e08](https://github.com/Qredence/fleet-rlm/commit/e5
 
 | Snapshot | Physical lines in tracked `.py`, `.tsx`, `.ts`, `.css`, `.html`, and `.sh` files |
 | --- | ---: |
-| `26e199728` — Oct 20, previous wiki base | 26,373 |
-| `728935893` — Nov 21, parent of the rewrite | 74,360 |
-| `714b5cd68` — Nov 23, rewrite | 16,828 |
-| `a66fd5eb0` — Nov 23, previews and evaluations | 18,597 |
-| `e513a4e08` — Nov 23, routed workspace | 22,716 |
+| `26e199728` (Oct 20, previous wiki base) | 26,373 |
+| `728935893` (Nov 21, parent of the rewrite) | 74,360 |
+| `714b5cd68` (Nov 23, rewrite) | 16,828 |
+| `a66fd5eb0` (Nov 23, previews and evaluations) | 18,597 |
+| `e513a4e08` (Nov 23, routed workspace) | 22,716 |
 
 The rewrite removed **57,532** physical lines in those extensions against its parent; the same-day follow-ups added **5,888**. These snapshots include tests and tooling, so they measure the size of each tree, not the complexity of serving. The previous wiki base and current `main` differ by **68,985** lines of whole-tree Git churn (32,018 insertions and 36,967 deletions, including lockfiles). Excluding lockfiles from that diff leaves **57,238** changed lines. That churn is distinct from net size and explains why many of the old wiki's file paths and setup instructions no longer apply. See [By the numbers](by-the-numbers) for today's inventory and measurement scope.

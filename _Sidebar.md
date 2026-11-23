@@ -13,8 +13,8 @@
 
 ---
 
-### [How to Contribute](how-to-contribute)
-  - [Development Workflow](how-to-contribute--development-workflow)
+### [How to contribute](how-to-contribute)
+  - [Development workflow](how-to-contribute--development-workflow)
   - [Testing](how-to-contribute--testing)
   - [Debugging](how-to-contribute--debugging)
   - [Patterns and conventions](how-to-contribute--patterns-and-conventions)
@@ -33,16 +33,16 @@
 ---
 
 ### [Workspace features](features)
-  - [Sessions and Turns](features--turns)
+  - [Sessions and turns](features--turns)
   - [Workspace files](features--workspace-files)
-  - [Deployment Settings](features--deployment-settings)
+  - [Deployment settings](features--deployment-settings)
   - [Memory](features--memory)
 
 ---
 
 ### [HTTP API](api)
   - [Endpoint reference](api--endpoints)
-  - [Streaming Turns and replay](api--sse-streaming)
+  - [Streaming turns and replay](api--sse-streaming)
 
 ---
 

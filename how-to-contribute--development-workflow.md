@@ -1,4 +1,4 @@
-# Development Workflow
+# Development workflow
 
 ## Set up a workspace
 

@@ -1,6 +1,6 @@
 # Workspace files
 
-**Active contributors:** Zachary BENSALEM
+Active contributors: Zachary BENSALEM
 
 Use a Session's **Files** panel to upload inputs and inspect outputs under `/workspace`. Postgres stores the file index (including path, kind, SHA-256, and size); file bytes live on the Daytona Volume. The browser lists registered files, not everything on the sandbox filesystem. See [Sandboxes](systems--sandboxes) and [Persistence](systems--persistence) for how they fit together.
 
