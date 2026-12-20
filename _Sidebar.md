@@ -5,11 +5,15 @@
 
 ---
 
-[Fleet-RLM by the numbers](by-the-numbers)
+[By the numbers](by-the-numbers)
 
 ---
 
 [Fleet-RLM lore](lore)
+
+---
+
+[Fun facts](fun-facts)
 
 ---
 
@@ -24,19 +28,22 @@
 
 ### [Systems](systems)
   - [Agent runtime](systems--agent-runtime)
-  - [Sandboxes](systems--sandboxes)
-  - [Persistence](systems--persistence)
-  - [Browser client](systems--web-client)
-  - [Skills](systems--skills)
+  - [Memory](systems--memory)
   - [Optimization](systems--optimization)
+  - [Persistence](systems--persistence)
+  - [Sandboxes](systems--sandboxes)
+  - [Skills](systems--skills)
+  - [Browser client](systems--web-client)
 
 ---
 
-### [Workspace features](features)
+### [Features](features)
+  - [Deployment settings](features--deployment-settings)
+  - [Project workspaces](features--project-workspaces)
+  - [Providers and models](features--providers-and-models)
+  - [Skill installation](features--skill-installation)
   - [Sessions and turns](features--turns)
   - [Workspace files](features--workspace-files)
-  - [Deployment settings](features--deployment-settings)
-  - [Memory](features--memory)
 
 ---
 

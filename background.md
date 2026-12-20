@@ -1,9 +1,14 @@
 # Background
 
-The 0.14 cutover moved Fleet-RLM from a terminal-first app to a browser workspace. It also moved Turn ownership out of the API worker, so a Session does not depend on the process handling one request.
+This section explains the reasoning behind major design decisions and the history of migrations that shaped the current codebase. For the chronological timeline, see [Lore](lore); for current architecture, see [Overview → Architecture](overview--architecture).
 
-- [Design decisions](background--design-decisions) explains the storage, execution, and streaming boundaries.
-- [Migration context](background--migration-context) points returning contributors from old entry points to current code.
-- [Lore](lore) covers the dated history rather than the current implementation.
+## Pages
 
-`docs/PRD.md` records the architecture specification. `docs/phases/` records the implementation sequence. Those phase plans are useful historical context, but use the current source for route counts, command names, and supported behavior.
+- [Design decisions](background--design-decisions) — why the runtime is stateless, why Postgres owns locks, how DSPy is used, and why credentials stay on the host.
+- [Migration context](background--migration-context) — the 0.14.0 cutover to a stateless workspace, Daytona v2 and object storage, and project context migrations.
+
+## Related pages
+
+- [Architecture](overview--architecture)
+- [Patterns and conventions](how-to-contribute--patterns-and-conventions)
+- [Deployment](deployment)

@@ -1,34 +1,83 @@
 # Deployment
 
-The PyPI release pipeline publishes a Python backend distribution. It does not deploy the FastAPI service, the Vite SPA, a Daytona Snapshot, or the supporting services. The repository does not establish an active production frontend host or an automatic application rollout.
+Fleet-RLM ships as a Python wheel (`fleet-rlm`) with a FastAPI backend, migrations, bundled Skills, and sandbox image inputs, plus a separate static React frontend. The sandbox runs from a prebuilt Daytona snapshot image. This page covers the deployment surfaces, the release pipeline, shared deployments, and rollback considerations. Detailed operator steps live in `docs/runbooks/operating-fleet-rlm.md`.
 
-## Continuous integration
+## Surfaces
 
-`.circleci/config.yml` filters paths relative to `main` and passes flags to `.circleci/continue-config.yml`. On **pull requests and `main`**, both core jobs run regardless of path flags. For other triggers on other branches, `backend/` and `frontend/` changes select their respective jobs. Shared changes matching `.circleci/`, `Makefile`, `docker-compose.yml`, `.pre-commit-config.yaml`, or `.python-version` select both; if nothing matches, CI runs a skip-notice job.
+| Piece | Artifact | Notes |
+| --- | --- | --- |
+| Backend API | `fleet_rlm-*.whl` on PyPI (hatchling build from `backend/pyproject.toml`) | Includes `fleet_rlm`, `fleet_rlm.bundled_skills`, `fleet_rlm.eval_datasets`, `fleet_rlm.alembic`, `alembic.ini`, and `snapshot/` inputs |
+| Frontend | Static Vite build (`frontend/dist/`) | Not included in the wheel; serve separately and set `FLEET_CORS_ORIGINS` to its origin |
+| Postgres schema | Alembic revisions `0001`–`0019` | Postgres 18 (Neon) with TLS and channel binding; pooled URL at runtime, direct URL for migrations |
+| Object storage | Private S3-compatible bucket | Same Neon branch as the database; `FLEET_S3_*` |
+| Sandbox image | Daytona image built from `backend/snapshot/Dockerfile` and `requirements.lock` | Named `fleet-rlm-<version>` by `fleet-rlm sandbox`; set `FLEET_DAYTONA_IMAGE` |
+| Dataset volume | Daytona volume `fleet-eval-datasets` (configurable) | Legacy optimizer datasets; new uploads use Neon Object Storage |
 
-| Job | Core gates |
-| --- | --- |
-| Backend (Python 3.13) | `uv sync --frozen`, Ruff lint and format check, import-linter, ty, pytest with `.circleci/fleet_ci_pytest.py`. |
-| Frontend (Node 22.14) | `pnpm install --frozen-lockfile`, Oxlint, TypeScript type checking, Vitest, and production build. |
+## Run the backend from PyPI
 
-These jobs are not production smoke tests. Postgres fixture tests can skip without a migrated database, and live engine checks are opt-in. See [Testing](how-to-contribute--testing).
+```bash
+uv venv && uv pip install fleet-rlm
+uv run fleet-rlm init      # guided ./.env setup with live checks per step
+uv run fleet-rlm sandbox   # build/reuse the Daytona image + dataset volume
+uv run fleet-rlm migrate   # alembic upgrade head
+uv run fleet-rlm serve     # uvicorn on 127.0.0.1:8000
+```
 
-## PyPI release and canary
+`serve` loads `./.env` into the environment (variables already set win), removes `DAYTONA_V2_API_URL` if present, offers an interactive update check (`FLEET_NO_UPDATE_CHECK=1` disables it), and starts the app. `make dev-backend` does the equivalent from a checkout with `--reload`.
 
-The separate `.circleci/deploy.yml` pipeline requires `main` and nonempty `release_version` and `release_sha`. The checked-in configuration does not establish that merging a version bump invokes this pipeline; `.github/PULL_REQUEST_TEMPLATE.md` makes automatic publication conditional on rollout activation.
+## Shared deployment configuration
 
-1. **Prepare:** Check that `HEAD` and the CircleCI commit equal the requested SHA. `.circleci/pypi_release.py` accepts stable `X.Y.Z` only, checks the name and version in `backend/pyproject.toml`, and refuses a version that already exists on PyPI. Build wheel and sdist with Python 3.13, run `twine check`, record SHA-256 digests, and smoke-test the built wheel.
-2. **Publish:** Require the validation webhook token before upload. The serialized publish job rechecks the digests, requires the restricted PyPI token, creates the `fleet-rlm-pypi` Smart Deployments plan (`fleet-rlm` component, `pypi` environment), uploads, and marks the release `RUNNING`. A failed upload after planning marks the release `FAILED`.
-3. **Verify the public registry:** The canary has a 10-minute job-command timeout. `.circleci/pypi_release.py` checks that public filenames and digests exactly match the build manifest, then downloads and hashes the public wheel. `.circleci/smoke-wheel.sh` installs it in a fresh Python 3.13 environment, runs `uv pip check`, verifies the installed version, and inspects the imported app's OpenAPI schema for `/healthz`. It does not start the app or check a live database, Daytona, model, or frontend.
-4. **Validate and respond:** Smart Deployments evaluates the `pypi_canary` signal for 20 minutes and fails on one triggered alert. A failed or cancelled canary submits that alert; if the webhook call fails, the job marks the release failed directly. Auto-rollback is disabled. If a published version is bad, inspect the job and registry evidence, move consumers back to a known-good version where appropriate, and decide whether to yank the bad version and publish a fixed version. Do not try to replace files under the same version.
+- Serve over HTTPS behind a reverse proxy that preserves the public host and scheme. Set Uvicorn `--forwarded-allow-ips` to trusted ingress peers and keep `--timeout-graceful-shutdown 15`.
+- Set `FLEET_SHARED_DEPLOYMENT=true`, `FLEET_API_BEARER_TOKEN` (workspace access), and a distinct `FLEET_PROVIDER_ADMIN_TOKEN` (provider administration). Startup validation rejects missing or equal tokens; ChatGPT plan mode is rejected in shared deployments.
+- Set `FLEET_CREDENTIALS_ENCRYPTION_KEY` identically on every worker and back it up with the database; provider keys are encrypted with Fernet. Changing a passphrase requires re-entering stored keys.
+- Tune worker capacity with `FLEET_MAX_CONCURRENT_TURNS_PER_WORKER` (default 16) and review Daytona limits against expected concurrent cold sessions.
+- Keep health probes (`/healthz`, `/readyz`) on internal ingress where possible; they are unauthenticated.
 
-## Hosting the application
+## Sandbox image rollout
 
-Use [Getting started](overview--getting-started) to establish the local baseline, then configure the following for your hosting environment:
+Build the image from a committed revision using `make daytona-image-context` or the Daytona CLI (see `docs/runbooks/operating-fleet-rlm.md#build-and-roll-out-the-sandbox-image`):
 
-- **API and migrations:** Run the Python 3.13 ASGI app `fleet_rlm.api:app` behind HTTPS. Ship the checked-in Alembic configuration and revisions in `backend/` as part of deployment, not just the wheel smoke check. Migrate using `FLEET_DATABASE_DIRECT_URL` on the target Neon Postgres 18 branch; point workers at the corresponding pooled `FLEET_DATABASE_URL`. Account for each worker's connection pool and Turn concurrency settings. Use `/healthz` and `/readyz` for separate probes; readiness is not a provider check. See [Configuration](reference--configuration) and [Debugging](how-to-contribute--debugging).
-- **Workspace, models, and tracing:** Configure the Daytona credential, Snapshot, target, and Volume, plus host-only LLM and TypeSafe credentials. Give replicas that must see the same installed skills a shared persistent `FLEET_SKILLS_DIR`. MLflow is external; `docker-compose.yml` is a local tracking setup, not a production stack. Deploy compatible compiled artifacts intentionally and pin the exact decision-model snapshot for calibrated gates. See [Tracing](how-to-monitor--tracing) and [Optimization](systems--optimization).
-- **Static frontend:** Build with `pnpm build` from `frontend/` and serve `frontend/dist/`. `frontend/src/main.tsx` uses `HashRouter`: a link like `/#/sessions/<id>` sends only `/` to the server, so current app routes do not require a path-based SPA rewrite. Serve `index.html` at the entry URL. If the host needs an SPA fallback, scope it to frontend document routes; never rewrite `/api`, health probes, or missing asset requests to HTML.
-- **Same-origin API and streaming:** The client in `frontend/src/lib/api.ts` uses relative `/api` URLs. Route those and any exposed `/healthz` and `/readyz` to the backend before the static fallback. The proxy in `frontend/vite.config.ts` is development-only. Forward authorization and the POST body; preserve `Content-Type: text/event-stream` and `x-vercel-ai-ui-message-stream: v1`, disable response buffering, and give streamed responses appropriate idle timeouts. Preserve disconnect handling so stopping in the browser can cancel the server-side Turn. Align upload limits with the application's limit and multipart overhead. See [SSE streaming](api--sse-streaming).
+```bash
+revision=$(git rev-parse HEAD)
+context=$(mktemp -d)/fleet-daytona-context.tar
+make daytona-image-context REV="$revision" OUT="$context"
+printf '%s\n' '{"cpu_arch":"amd64"}' | daytona image build "fleet-rlm-$(git rev-parse --short=12 "$revision")" \
+  --region "$FLEET_DAYTONA_REGION" --dockerfile backend/snapshot/Dockerfile \
+  --context "$context" --file - --yes
+```
 
-Before rolling out to users, verify the production-like route, probes, deep link, and incremental stream in staging. Keep application rollback separate from package rollback: retain a known-good backend/frontend pair and check migration compatibility before reverting binaries. Neither the PyPI canary nor Smart Deployments rolls back a hosted app or its database.
+Set the ready `img_…` ID as `FLEET_DAYTONA_IMAGE` in staging, verify a fresh session, then promote backend and image together. After upgrading the backend, `serve` asks to rebuild when the configured image name comes from another version. Existing workspaces age out under `FLEET_DAYTONA_IDLE_TIMEOUT_MINUTES` and `FLEET_DAYTONA_MAX_LIFETIME_MINUTES`.
+
+To refresh sandbox dependencies, edit `backend/snapshot/requirements.in` and compile a hashed Linux amd64 Python 3.13 lock; the image disables pip and sets `UV_SYSTEM_PYTHON=1` so sandbox code installs packages with `uv pip install`.
+
+## Database migrations and schema compatibility
+
+The backend verifies the database head on startup (`store.check_schema_revision`) and refuses to serve on mismatch. During a rolling upgrade, route RLM admission, promotion, and rollback to upgraded workers together. Migrations are additive where possible; the historical cutover `0004_daytona_v2_cutover` cleared sandbox bindings and file manifests when moving to Daytona v2 and object storage (see [Migration context](background--migration-context)).
+
+Project publication migrations `0016`–`0019` require draining workers before migrating and confirming the schema with `uv run alembic current`. A rollback requires restarting all workers on a schema-compatible build, retaining tables and the bucket, and never downgrading across saved project data.
+
+Operator maintenance commands cover asynchronous cleanup:
+
+- `fleet-rlm resume-session-deletes --limit 20` finishes sessions marked `deleting` after provider failures.
+- `fleet-rlm cleanup-project-files --limit 20` deletes abandoned project transfer objects (four-minute transfer deadline, five-minute reservation lease, one-hour receipt eligibility).
+- `fleet-rlm import-installed-skills` imports legacy `.installed` Skill files once after migration `0015_installed_skills`.
+
+## Release pipeline (CircleCI)
+
+- `.circleci/config.yml`: `path-filtering/filter` setup job that detects changed paths.
+- `.circleci/continue-config.yml`: PR/main checks (`backend-check`, `backend-py314`, `frontend-check`), path-filtered branch workflows, and the `neon-smoke` workflow on `main` push/manual triggers using the `neon-ci` context (dedicated Neon project; provision disposable branch, migrate, test, delete).
+- `.circleci/deploy.yml`: PyPI release. Verifies the commit is `main` at the requested SHA and the version is unpublished (`pypi_release.py preflight`), builds and twine-checks distributions, writes `SHA256SUMS`, runs `.circleci/smoke-wheel.sh` against the built wheel, publishes with twine as a CircleCI Smart Deployment, and runs a canary that downloads the public wheel, checks digests, and smoke-tests it. `pypi_release.py alert` reports canary failures.
+- `.circleci/smoke-wheel.sh` verifies package imports, bundled Skills and aliases, eval datasets (including the challenge split shape), Alembic config access, and API app import in a fresh venv. CI also runs it for pull-request wheels.
+
+## Rollback and staging gates
+
+Readiness checks before promoting a backend/image pair are in `docs/daytona-v2-migration.md`: SDK 2.15.0 sandbox readiness, deletion idempotency, workspace replacement with matching bytes, SSE/trace ownership, multi-worker contention, and clean session deletion. Roll back to the last verified compatible backend and image when startup or deletion gates fail. Record run IDs, trace IDs, image, region, and evidence location in the release record.
+
+## Related pages
+
+- [Configuration](reference--configuration)
+- [Security](security)
+- [Persistence](systems--persistence)
+- [Sandboxes](systems--sandboxes)
+- [Migration context](background--migration-context)
+- [Tooling](how-to-contribute--tooling)

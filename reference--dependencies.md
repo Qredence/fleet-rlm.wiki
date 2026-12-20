@@ -1,39 +1,75 @@
 # Dependencies
 
-Counts below are direct manifest entries, not transitive packages or lockfile totals. A dependency with extras counts as one entry. Host packages, frontend packages, and snapshot packages have separate install boundaries.
+Fleet-RLM has two dependency trees (`backend/` with `uv.lock`, `frontend/` with `pnpm-lock.yaml`) plus a separate sandbox image lock (`backend/snapshot/requirements.lock`). This page lists the direct dependencies as declared in `backend/pyproject.toml`, `frontend/package.json`, and `backend/snapshot/requirements.in`.
 
-## Backend (Python 3.13)
+## Backend (`backend/pyproject.toml`)
 
-`backend/pyproject.toml` requires Python `>=3.13,<3.14` and declares 10 project dependencies:
+Python `>=3.13,<3.15`; package version `0.16.0`; build backend `hatchling`.
 
-| Role | Count | Packages |
-| --- | ---: | --- |
-| HTTP and SSE | 2 | `fastapi[standard]>=0.165.0`, `httpx>=0.28.0` |
-| Agent and sandbox | 2 | `dspy==3.5.0`, `daytona[v0-sdk]>=2.1.0,<3` |
-| Postgres and migrations | 3 | `sqlalchemy[asyncio]>=2.1.9`, `alembic>=1.20.1`, `psycopg[binary]>=3.3.9` |
-| Settings and skill metadata | 2 | `pydantic-settings>=2.16.3`, `pyyaml>=6.0.2` |
-| Tracing and evaluation | 1 | `mlflow>=3.18.0` (installed as a dependency even when tracking is off) |
+| Package | Requirement | Locked (2026-12-20) | Role |
+| --- | --- | --- | --- |
+| `fastapi[standard]` | `>=0.165.0` | 0.165.0 | HTTP API, SSE (`fastapi.sse`), request validation |
+| `httpx` | `>=0.28.0` | 0.29.0 | Provider probing and HTTP clients |
+| `dspy` | `==3.5.0` | 3.5.0 | `dspy.RLM`, `Noul`, `Choice`, `Score`, GEPA, ReAnchor |
+| `gepa` | `>=0.1.4,<0.2` | 0.1.4 | Prompt optimization |
+| `pillow` | `>=13.0.0,<14` | 13.x | Image handling |
+| `daytona[otel]` | `==2.15.0` | 2.15.0 | Daytona v2 sandbox SDK |
+| `boto3` | `>=1.43.0,<2` | 1.45.2 | S3-compatible object storage |
+| `sqlalchemy[asyncio]` | `>=2.1.9` | 2.1.9 | Async ORM/models |
+| `alembic` | `>=1.20.1` | 1.20.1 | Migrations |
+| `psycopg[binary]` | `>=3.3.9` | 3.3.x | Postgres driver |
+| `pydantic-settings` | `>=2.16.3` | 2.16.4 | `Settings` env configuration |
+| `python-dotenv` | `>=1.2` | 1.2.x | `.env` loading in CLI serve/onboarding |
+| `rich-toolkit` | `>=0.20,<0.21` | 0.20.x | CLI progress and prompts |
+| `typer` | `>=0.29` | 0.29.4 | `fleet-rlm` CLI |
+| `pyyaml` | `>=6.0.2` | 6.0.x | SKILL.md frontmatter |
+| `mlflow` | `>=3.18.0` | 3.18.1 | Trace capture and experiments |
+| `cryptography` | `>=50.0.2` | 50.0.2 | Fernet encryption for provider keys |
+| `pyjwt[crypto]` | `>=2.10` | 2.15.1 | ChatGPT plan token handling |
 
-The `dev` group contains five entries: `pytest`, `pytest-asyncio`, `ruff`, `import-linter`, and `ty`. Hatchling is the separate build-system requirement. Use `backend/uv.lock` for resolved versions.
+Dev group (`[dependency-groups]`):
 
-## Frontend (Vite SPA)
+| Package | Requirement | Locked | Role |
+| --- | --- | --- | --- |
+| `pytest` | `>=8.3.0` | 9.2.0 | Test runner |
+| `pytest-asyncio` | `>=0.25.0` | 0.25.x | Async tests (`asyncio_mode = "auto"`) |
+| `ruff` | `>=0.9.0` | 0.17.7 | Lint and format |
+| `import-linter` | `>=2.1` | 2.17 | Layer and independence contracts |
+| `ty` | `>=1.1.0` | 1.4.0 | Type checking |
 
-`frontend/package.json` declares 20 `dependencies` and eight `devDependencies`. The declared `dependencies` bucket also contains styling/CLI tooling; it is not a count of the modules shipped to browsers.
+The lockfile contains 155 resolved packages. `uv sync --locked --python 3.13` installs; CI runs tests on Python 3.13 and 3.14.
 
-| Role | Count | Packages |
-| --- | ---: | --- |
-| App shell and routing | 4 | `react`, `react-dom`, `react-router`, `react-resizable-panels` |
-| AI SDK and UI-message streaming | 2 | `ai`, `@ai-sdk/react` |
-| Components, icons, type, and styles | 10 | `@base-ui/react`, `@fontsource-variable/geist`, `@shadcn/react`, `@tailwindcss/vite`, `class-variance-authority`, `cn`, `lucide-react`, `shadcn`, `tailwindcss`, `tw-animate-css` |
-| Previews and formatted content | 4 | `pdfjs-dist`, `react-markdown`, `remark-gfm`, `shiki` |
-| Development | 8 | `@types/node`, `@types/react`, `@types/react-dom`, `@vitejs/plugin-react`, `oxlint`, `typescript`, `vite`, `vitest` |
+Known advisory: `diskcache` 5.6.3 is a transitive DSPy dependency with GHSA-w8v5-vhqr-4h9v and no patched release; `SECURITY.md` explains the restricted deserializer mitigation and cache directory requirements.
 
-The manifest uses React 19, AI SDK 7 (`ai`) with the React adapter 4, Tailwind 4, and Vite 8. The local setup uses Node 22+ and pnpm; resolved versions are in `frontend/pnpm-lock.yaml`. The React adapter consumes the AI SDK v1 UI-message stream directly; the frontend does not implement a separate wire protocol.
+## Frontend (`frontend/package.json`)
 
-## Daytona snapshot and external services
+25 runtime dependencies and 13 dev dependencies; Node 26.13.1, pnpm 12.23.0.
 
-`backend/snapshot/Dockerfile` starts from `python:3.13-slim`, installs `uv`, then installs nine explicit Python packages: pinned `dspy==3.5.0`; numerical and tabular tools `numpy`, `pandas`, `pyarrow`, `scipy`; file tools `openpyxl`, `pypdf`; and graphics tools `pillow`, `matplotlib`. The image copies bundled Skills into read-only `/opt/skills`; it is separate from the backend environment.
+**Runtime:** `react` 19.3.1, `react-dom` 19.3.1, `react-router` 8.5.5, `ai` 7.1.9, `@ai-sdk/react` 4.0.205, `streamdown` 2.8.3 with `@streamdown/code`, `@streamdown/math`, `@streamdown/mermaid`, `@streamdown/cjk` (Markdown rendering), `@base-ui/react` 1.9.0, `shadcn` 4.24.1, `class-variance-authority` 0.7.1, `cn` 0.5.2, `tailwindcss` 4.3.5 + `@tailwindcss/vite`, `tw-animate-css`, `lucide-react` 1.93.0, `motion` 15.0.3, `@tanstack/react-table` 9.3.1, `react-resizable-panels` 4.27.4, `katex` 0.19.1, `pdfjs-dist` 6.5.438, `@fontsource-variable/inter` 5.3.2, `@shadcn/react` 0.3.1.
 
-The backend requires Neon Postgres 18, Daytona, and model providers for serving and decisions. MLflow tracking is optional and external to the API process. The local recipe in `docker-compose.yml` pins the MLflow server image to `v3.18.0`; this is separate from the backend's minimum package version. See [Configuration](reference--configuration), [Sandboxes](systems--sandboxes), and [Optimization](systems--optimization).
+**Dev:** `typescript` ~7.0.2, `vite` ^8.4.4, `@vitejs/plugin-react` ^6.3.1, `vitest` ^5.1.2, `jsdom` ^31.3.0, `@testing-library/react` ^16.3.3, `@testing-library/dom` ^10.4.2, `@testing-library/user-event` ^14.6.15, `oxlint` ^1.98.0, `@playwright/test` 1.66.0, `@types/react` 19.3.4, `@types/react-dom` 19.3.0, `@types/node` 26.6.12.
 
-**Sources:** `backend/pyproject.toml`, `backend/uv.lock`, `frontend/package.json`, `frontend/pnpm-lock.yaml`, `backend/snapshot/Dockerfile`, `docker-compose.yml`, `README.md`.
+## Sandbox image (`backend/snapshot/requirements.in`)
+
+Compiled to a hashed Linux amd64 Python 3.13 lock (`requirements.lock`) and installed into the Daytona image by `backend/snapshot/Dockerfile`. Pinned runtime packages include `dspy==3.5.0`, `gmpy2`, `matplotlib`, `mpmath`, `numpy`, `openpyxl`, `pandas`, `pillow`, `pyarrow`, `python-docx`, `python-pptx`, `pypdf`, `scipy`. The Dockerfile also installs LibreOffice (Calc/Impress/Writer), Liberation fonts, poppler-utils, and Tesseract OCR (English), removes pip in favor of `uv pip install`, and copies `backend/skills/` to read-only `/opt/skills`.
+
+Refresh command (from `docs/runbooks/operating-fleet-rlm.md`):
+
+```bash
+uv pip compile backend/snapshot/requirements.in --python-version 3.13 \
+  --python-platform x86_64-unknown-linux-gnu --generate-hashes \
+  --only-binary :all: -o backend/snapshot/requirements.lock
+```
+
+## Dependency policy and updates
+
+- Backend and frontend updates arrive through Dependabot grouped pull requests (`.github/dependabot.yml`; examples `#911`, `#914`, `#916`, `#917` in December 2026). `.circleci/smoke-wheel.sh` verifies the installed wheel after changes.
+- Python is capped `<3.15`; CI tests both 3.13 and 3.14.
+- The sandbox image pins its own lock and must be rebuilt and rolled out separately; the backend warns when `FLEET_DAYTONA_IMAGE` names another version.
+
+## Related pages
+
+- [Cleanup opportunities](cleanup-opportunities)
+- [Security](security)
+- [Deployment](deployment)
+- [Tooling](how-to-contribute--tooling)

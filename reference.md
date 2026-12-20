@@ -1,9 +1,13 @@
 # Reference
 
-| Page | What it covers |
-| --- | --- |
-| [Configuration](reference--configuration) | Required provider inputs, environment defaults, and the Deployment Settings that can be edited without a restart. |
-| [Data models](reference--data-models) | The five Postgres tables, their delete rules, and the indexes behind Turn admission, Run queries, and Memory search. |
-| [Dependencies](reference--dependencies) | Direct packages declared for the backend, web client, and Daytona snapshot, plus external services. |
+This section holds lookup material for Fleet-RLM: environment configuration, data models, and dependencies.
 
-For operational checks and diagnostics, see [How to monitor](how-to-monitor).
+- [Configuration](reference--configuration) — environment variables, settings groups, defaults, and validation rules.
+- [Data models](reference--data-models) — Postgres tables, key columns, constraints, and relationships.
+- [Dependencies](reference--dependencies) — backend and frontend packages, version pins, and sandbox image requirements.
+
+## Related pages
+
+- [Glossary](overview--glossary)
+- [Architecture](overview--architecture)
+- [Persistence](systems--persistence)

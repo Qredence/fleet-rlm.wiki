@@ -1,31 +1,72 @@
 # Security and trust boundaries
 
-Fleet-RLM 0.14 is designed for a trusted deployment. Its optional shared bearer token gates API access; it does not isolate users or tenants within a deployment.
+Fleet-RLM treats the host backend as the trust anchor. The browser and the Daytona sandboxes are less trusted. This page describes the boundaries, credentials, authentication rules, input validation, and known advisories. The repository policy is in `SECURITY.md`.
 
-## API and browser
+## Trust boundaries
 
-The development backend binds to loopback. `FLEET_API_BEARER_TOKEN` is unset by default, so the `/api` routes accept requests without credentials unless the server is configured otherwise. With a non-empty token configured, all `/api` routes, including `/api/settings`, require the same bearer credential. The Settings API has no additional loopback-only check. The health and readiness routes remain unauthenticated. CORS controls which browser origins can use the API cross-origin; it does not restrict non-browser callers or replace network access controls.
+```mermaid
+graph LR
+    Browser["Browser<br/>(holds bearer token in sessionStorage)"] -->|HTTPS, bearer token| API["FastAPI host<br/>(all secrets live here)"]
+    API -->|encrypted keys, DB URLs| PG["Postgres 18"]
+    API -->|S3 endpoint + keys| S3["Object storage"]
+    API -->|scoped sandbox token| Daytona["Daytona API"]
+    API -->|scoped sandbox token| Sandbox["Sandbox VM<br/>(no host credentials)"]
+    API -->|LLM, decision model| Providers["Model providers / ChatGPT plan"]
+    Sandbox -->|workspace files only| API
+```
 
-The browser stores an entered token in tab-scoped `sessionStorage` and attaches it to API and chat requests; entering or removing it does not configure the server. Treat the token as a deployment credential, not as a user login or a secret isolated from scripts running in the app's origin.
+- **Host backend.** Owns all database, storage, Daytona, and model credentials. `Settings` in `backend/src/fleet_rlm/config.py` uses `SecretStr` and `hide_input_in_errors=True`.
+- **Sandbox.** Receives only the task inputs and Skills; the interpreter communicates with the host through its own transport. `backend/src/fleet_rlm/interpreter/sandbox.py` notes that the SDK sends only sandbox tokens to the toolbox, never the API key. Model, database, and storage credentials stay on the host.
+- **Browser.** Holds one bearer token in session storage (`fleet-rlm.bearer-token`). It talks only to the API.
+- **Object storage.** Private bucket; objects are accessed through the host with checksum verification (`backend/src/fleet_rlm/storage.py`).
 
-The server does not attach a caller identity, ownership check, or role to Sessions, files, Memories, Skills, or Settings. Anyone admitted by the API can list Sessions, access Session transcripts and indexed files, edit Memories, install eligible Skill artifacts, and change workspace-wide overrides. Session UUIDs, the Root Run lock, and the sandbox Volume subpath serve addressing, concurrency, and execution needs; they are not authorization controls. Global Memories are shared within the deployment, and an installed Skill can become available beyond the Session that produced it. See [HTTP API](api), [Memory](features--memory), and [Skills](systems--skills).
+## Authentication and authorization
 
-## Server, sandbox, and providers
+`backend/src/fleet_rlm/http/dependencies.py`:
 
-The backend holds database and provider credentials. [Deployment Settings](features--deployment-settings) exposes only a defined allowlist of writable runtime controls; database URLs, secrets, gateway base URL, Daytona Volume and snapshot, worker concurrency, MLflow settings, and artifact paths are managed outside the API. Read-only status can still reveal deployment metadata such as service URLs, Volume ID, and local paths. Avoid putting credentials in URLs or other status-visible values.
+- **Local mode.** Direct loopback requests pass without a bearer token when no workspace token is configured. Health probes are unauthenticated by design. The policy asks that development servers stay on loopback and not be exposed through public proxies.
+- **Workspace access.** When `FLEET_API_BEARER_TOKEN` is configured, `/api` requests require `Authorization: Bearer <token>`. The comparison uses `secrets.compare_digest`. Non-loopback requests without valid credentials are rejected.
+- **Provider administration.** Provider writes and OpenAI ChatGPT plan connect/profiles require `require_provider_admin`. On a shared deployment this requires `FLEET_PROVIDER_ADMIN_TOKEN`; on loopback with a workspace token set, the admin token is also required. Admin token accepts only the admin bearer, not the workspace bearer.
+- **Shared deployment validation.** `FLEET_SHARED_DEPLOYMENT=true` requires both tokens to be non-empty and different. `FLEET_CHATGPT_PLAN_ENABLED=true` is rejected in that mode.
+- **CORS.** `_SettingsCORS` middleware restricts browser origins to `FLEET_CORS_ORIGINS` (defaults to `http://localhost:5173`).
 
-Model-generated Python runs inside Daytona, not on a FastAPI worker. Fleet mounts the configured Volume's `sessions/{session_id}` subpath at `/workspace` and creates a fresh Python interpreter context for each Run that uses Python. The context can be discarded without discarding Volume bytes. The backend does not pass its LLM or database credentials into sandbox environment variables. Code can use its mounted workspace and the tools Fleet exposes through the interpreter bridge; a fresh context is not a substitute for controlling what data and capabilities a Run receives. Trust the snapshot, Skills, and compiled artifacts configured for the deployment, and apply any network or egress restrictions at the appropriate infrastructure boundary.
+## Credential handling
 
-Postgres holds prompts, answers, saved UI parts, file metadata, Memories, and Settings overrides. Workspace bytes are in Daytona. Model providers receive task context as required by their calls, and optional MLflow tracing can capture sensitive run details. Protect each service and set retention for each separately. Deleting a Session is not a guarantee of deleting Volume bytes, trace data, or provider records. See [Architecture](overview--architecture), [Sandbox lifecycle](systems--sandboxes), [Agent runtime](systems--agent-runtime), and [Persistence](systems--persistence).
+- **Provider keys.** Stored encrypted in `llm_providers.api_key_ciphertext` with Fernet (`FLEET_CREDENTIALS_ENCRYPTION_KEY`, accepting a Fernet key or passphrase of at least 16 characters). API responses only expose a hint. Keys are decrypted host-side when building LM roles (`backend/src/fleet_rlm/llm_registry.py`). Optimizer workers receive provider credentials and database URLs in separate private job files with owner-only permissions.
+- **ChatGPT plan tokens.** Local files under `~/.config/fleet-rlm/chatgpt/credentials.json` and `chatgpt-models/defaults.json`, owner-only, never on a shared deployment (`backend/src/fleet_rlm/chatgpt_plan.py`).
+- **Database URLs.** Postgres URLs are typed as `SecretStr`. `config.database_url_secrets` extracts URLs and passwords for exact-match redaction.
+- **Redaction.** `config.scrub_secrets`, `_SECRET_SCAN_RE`, and `_LOG_SECRET_RE` cover provider key patterns, database URLs with credentials, bearer tokens, private keys, and common query-string secrets. `backend/src/fleet_rlm/activity.py` (`redact_evidence`, `evidence_secrets`), `backend/src/fleet_rlm/tracing.py`, `tracing.payload`, and log filters apply them to logs, traces, transcripts, and optimizer logs.
 
-## Deployment guidance
+## Input validation and isolation
 
-Keep local development on loopback. If sharing a deployment, restrict it to trusted callers behind network access controls, use TLS, set a strong shared token consistently across workers, and keep any allowed cross-origin browser origins narrowly scoped. Protect operator-only routes at the perimeter as appropriate, including default FastAPI documentation routes if exposed. Keep secrets out of logs, client builds, and shared browser contexts. Restrict access to Postgres, Daytona, Skills storage, the model gateway, and MLflow independently. Apply quotas, rate limits, and request limits appropriate to your deployment; the per-worker turn semaphore and per-Session Root Run lock are not caller quotas. If users must not share data or privileges, provision separate deployment resources or implement and verify tenant-aware authorization; adding login at a proxy alone does not partition data inside Fleet.
+- **Paths and names.** Workspace paths use `safe_workspace_component` (no traversal, no unsafe components). Upload filenames must be safe components; the `files/inline-message-` prefix is reserved. Project paths must be under `sources/`, `results/`, or `notes/`. Skill install accepts only generated `artifacts/.../SKILL.md` artifacts with matching SHA-256 and a 64 KiB cap.
+- **Body limits.** The app limit is 1 MiB; chat can raise it via `FLEET_CHAT_MAX_BODY_BYTES` (3 MiB example in docs); uploads 100 MiB; dataset upload 10 MiB. Request validation maps extra fields and hides internal error text.
+- **Project publication.** Versioned project files verify bytes outside SQL, bind request IDs and expected head IDs, and reject stale or conflicting writes with 409/410/412. Content digests (`sha256`) and sizes are checked before committing.
+- **Artifact publication.** Scans are bounded (10,000 entries, 2 GiB, 64 nested directories) and publication enforces per-turn file/byte limits; violations fail the batch rather than silently publishing partial output. A rejected publication discards the uncommitted answer.
+- **SSRF guard.** `backend/src/fleet_rlm/llm_registry.py` blocks private and loopback LLM/provider endpoints unless `FLEET_ALLOW_PRIVATE_LLM_ENDPOINTS=true`.
+- **Sandbox isolation.** Each session has a private workspace reconciled from the manifest at turn start; uncommitted scratch files and symlinks are removed, and only files matching committed size and digest are retained (`backend/src/fleet_rlm/workspace_files.py`). Each delegated run gets a fresh interpreter so variables never leak across runs.
+- **Evidence bounds.** Activity evidence is redacted, capped at 16 KiB per row and 128 KiB per turn, and filters fields matching private patterns (credentials, reasoning, system prompts, memories, history). Trace capture caps payloads at 16 KiB per input/output and omits exception bodies and binary attachments. Trace links verify experiment, session, and run tags before returning spans.
 
-## Vulnerability reporting
+## Database and response security
 
-Follow the reporting process in the repository's `SECURITY.md`: email [contact@qredence.ai](mailto:contact@qredence.ai) privately instead of opening a public GitHub issue. Include a description, sanitized reproduction steps, potential impact, and optional suggested fixes. Do not include credentials, `.env` values, private trace content, or raw provider errors. The policy states that maintainers will acknowledge receipt within 48 hours and aim to provide an initial assessment within five business days.
+- SQL uses SQLAlchemy parameter binding. Locking is fenced in Postgres (single-writer partial unique index on running roots, active optimization job index, active promotion index, project/session lock order).
+- Memory search uses Postgres full-text search with a fallback fallback; queries are bounded by limit (max 100 with search, 500 list).
+- Error responses avoid leaking internals: Daytona errors return 502 "Workspace service unavailable"; storage failures 503; validation messages are collapsed.
 
-Use `SECURITY.md` for reporting, not as a description of this runtime. Its `0.10.x` maintenance table, root-level source references, and statements that caller authentication is absent and Settings is loopback-only do not describe the 0.14 source layout or behavior. The source version is in `backend/pyproject.toml`; that version does not establish an audit or support commitment.
+## Secrets in the sandbox and logs
 
-**Source:** `backend/src/fleet_rlm/api.py`, `backend/src/fleet_rlm/config.py`, `backend/src/fleet_rlm/db.py`, `backend/src/fleet_rlm/interpreter.py`, `frontend/src/App.tsx`, `frontend/src/lib/api.ts`, `Makefile`, and `SECURITY.md`.
+- Sandboxes install packages only with `uv`; `pip` is replaced by a script that fails with a message (`backend/snapshot/Dockerfile`).
+- MLflow capture policy in `backend/src/fleet_rlm/tracing.py` records error classes and omits exception bodies, stacks, and binary attachments. `FLEET_MLFLOW_FULL_TRACE_CAPTURE=true` retains task/context/output for synthetic replay and requires a dedicated experiment name.
+- Known advisory: DiskCache 5.6.3 is a DSPy dependency and is reported as GHSA-w8v5-vhqr-4h9v. DSPy 3.5.0 uses a restricted deserializer for its response cache; do not opt out with `restrict_pickle=False` or load untrusted cache files, and keep `DSPY_CACHEDIR` writable only by the service account.
+
+## Reporting vulnerabilities
+
+Report privately to `contact@qredence.ai` with sanitized steps, impact, and optional fixes. Do not open a public GitHub issue for security vulnerabilities. See `SECURITY.md` for the response timeline.
+
+## Related pages
+
+- [Configuration](reference--configuration)
+- [Persistence](systems--persistence)
+- [Optimization](systems--optimization)
+- [Tracing](how-to-monitor--tracing)
+- [Deployment](deployment)

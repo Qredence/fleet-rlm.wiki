@@ -1,29 +1,58 @@
 # Development workflow
 
-## Set up a workspace
+Fleet-RLM is a two-package repository: `backend/` (Python, uv) and `frontend/` (TypeScript, pnpm), verified together by root `make` targets. This page walks through the loop from checkout to merged pull request.
 
-Follow [Getting started](overview--getting-started) and [Configuration](reference--configuration) for credentials and service setup. Use Python 3.13 with `uv` and Node 22 with `pnpm` (CircleCI uses Node 22.14). From the repo root, install from the lockfiles:
+## Set up
 
-```sh
-(cd backend && uv sync --python 3.13 --frozen)
+```bash
+# backend
+(cd backend && uv sync --locked --python 3.13)
+
+# frontend
 (cd frontend && pnpm install --frozen-lockfile)
+
+# local services (separate terminals)
+make dev-backend     # uvicorn on 127.0.0.1:8000
+make dev-frontend    # Vite on 127.0.0.1:5173
+make mlflow          # optional, MLflow on 127.0.0.1:5001
 ```
 
-For a running app, configure `backend/.env` from `backend/.env.example` or inject the same settings into the backend process. Use a dedicated development Neon Postgres 18 branch. Point `FLEET_DATABASE_URL` at the pooled endpoint and `FLEET_DATABASE_DIRECT_URL` at the direct endpoint on that same branch. From the repo root, run `(cd backend && uv run alembic upgrade head)` after confirming the migration target. `backend/alembic/env.py` uses the direct URL with `NullPool`; the application uses the pooled URL defined in `backend/src/fleet_rlm/db.py`.
+Before running migrations, copy `backend/.env.example` to `backend/.env` and configure the database URLs, object storage, Daytona, and model settings (see [Getting started](overview--getting-started)).
 
-In separate terminals from the root:
+## Make a change
 
-```sh
-make dev-backend    # FastAPI on port 8000, with reload
-make dev-frontend   # Vite on port 5173
-```
+1. Check `git status --short` to see existing work in the tree. Do not revert or overwrite unrelated changes.
+2. Find the owning module for your change (see [Architecture](overview--architecture)). Respect import boundaries declared in `backend/pyproject.toml` and enforced by `lint-imports`.
+3. Implement the simplest complete change, and remove superseded code as part of the same change.
+4. Add or extend tests near the code you touched (`backend/tests/`, `backend/src/**/*.test.*`, `backend/src/**/*.test.tsx`).
+5. Run focused checks, then the applicable root checks.
 
-Open `http://localhost:5173`. `frontend/vite.config.ts` forwards `/api`, `/healthz`, and `/readyz` to the backend. If the backend requires a bearer token, set it in **Settings → General → API Bearer Token**. Optionally run `make mlflow` for a local tracking server and set `FLEET_MLFLOW_TRACKING_URI` to `http://127.0.0.1:5001` before starting the backend.
+## Verify
 
-## Make and review a change
+| Change | Command |
+| --- | --- |
+| Backend code | `make check-backend` (ruff check, ruff format --check, lint-imports, ty check, pytest) |
+| Frontend code | `make check-frontend` (pnpm lint, typecheck, test, build) |
+| Documentation only | `make check-hygiene` and `git diff --check` |
+| Backend and frontend | `make check` |
 
-1. Identify the affected contract: database transaction, domain event, HTTP response, or UI state. Follow [Patterns and conventions](how-to-contribute--patterns-and-conventions) before crossing a module boundary.
-2. Add coverage at that boundary. For a stream change, check persisted UI parts and terminal behavior as well as the incremental frames. See [SSE streaming](api--sse-streaming).
-3. Run the applicable checks from `Makefile`: `make check-backend`, `make check-frontend`, or both via `make check`. Read [Testing](how-to-contribute--testing) before invoking the backend suite: a configured database can make it run live integration tests, and the CI wrapper stubs a Jev decision that bare pytest does not.
-4. Run `git diff --check`. In the pull request, describe the problem, new behavior, contract impact, and the exact checks and results. Explicitly name what was not validated (for example, Daytona or Neon). The template mentions `make check-docs` **when available**; the current `Makefile` does not define it.
-5. Choose exactly one release label (`release:feature`, `release:fix`, `release:breaking`, `release:maintenance`, or `release:none`). Include a user-facing note unless using `release:none`, and give migration instructions for a breaking change. See `.github/PULL_REQUEST_TEMPLATE.md` and [Deployment](deployment) for the distinction between merging a change and publishing a package.
+`make check-hygiene` runs `scripts/check_hygiene.py`, which compares the working tree against its merge base (`origin/main`, or `FLEET_HYGIENE_BASE` when set). It checks per-function cyclomatic complexity, module ownership for third-party imports, Markdown links in tracked docs, and that `scripts/` passes ruff. `git diff --check` catches trailing whitespace and conflict markers.
+
+## Pull request process
+
+The `.github/PULL_REQUEST_TEMPLATE.md` template and CircleCI define the shared expectations:
+
+- CircleCI's setup job (`path-filtering/filter` in `.circleci/config.yml`) marks `run-backend`, `run-frontend`, or `run-all` from the changed paths. Pull requests and `main` always run the `required-ci` workflow: `backend-check`, `backend-py314`, and `frontend-check` (see `.circleci/continue-config.yml`).
+- `backend-check` runs ruff, import-linter, ty, pytest, `make check-hygiene` against the merge base, and builds and smoke-tests the wheel (`smoke-wheel.sh`).
+- `frontend-check` runs `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm build` on Node 26.13.1.
+- The `neon-smoke` workflow runs only on pushes and manual triggers on `main`, using the `neon-ci` context to create a disposable Neon branch, migrate, test, and clean up.
+
+Keep commits focused and messages descriptive. Recent history uses imperative subjects with a scope where helpful and PR numbers in merge titles.
+
+## Related pages
+
+- [Testing](how-to-contribute--testing)
+- [Tooling](how-to-contribute--tooling)
+- [Debugging](how-to-contribute--debugging)
+- [Patterns and conventions](how-to-contribute--patterns-and-conventions)
+- [Deployment](deployment)

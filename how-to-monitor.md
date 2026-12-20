@@ -1,15 +1,22 @@
 # How to monitor
 
-Start with the HTTP probes and server logs. Use optional MLflow traces when you need to see what the model or an interpreter cell did. The browser's streamed Turn timeline is user-facing output, not a replacement for either signal.
+Fleet-RLM runs as a service with structured application logs, MLflow tracing for turns and optimization jobs, and a browser-visible activity timeline. This page is the index; details are in [Logging](how-to-monitor--logging) and [Tracing](how-to-monitor--tracing).
 
-| Question | Where to look |
-| --- | --- |
-| Is the API process responding? | `GET /healthz` returns `{"status":"ok"}` without checking dependencies. |
-| Can the worker query Postgres? | `GET /readyz` checks that the worker has a Daytona client object and can execute `SELECT 1`. It does not contact Daytona, invoke models, or query MLflow. |
-| Why did a request or Turn fail? | [Logging](how-to-monitor--logging) explains Uvicorn request logs and the API lifecycle warnings. |
-| Where did time go during model or Python execution? | [Tracing](how-to-monitor--tracing) explains what optional MLflow instrumentation records and how to inspect it safely. |
-| How has correctness, token usage, or timing been measured? | `docs/evaluation-baseline.md` and [Optimization](systems--optimization) describe offline DSPy comparisons and separate live workflow evaluations. These are point-in-time results, not service SLIs. |
+## What exists in the repository
 
-The repository provides probes, logs, and optional tracing; it does not ship a production dashboard or alert policy. For local reproduction, see [Debugging](how-to-contribute--debugging).
+| Signal | Where it lives | How to read it |
+| --- | --- | --- |
+| Application logs | Python `logging` loggers across `backend/src/fleet_rlm/`; Uvicorn access log filtered by `chatgpt_plan.CallbackLogFilter` | Process stdout/stderr from `make dev-backend` or `fleet-rlm serve` |
+| MLflow traces | `backend/src/fleet_rlm/tracing.py` with `FLEET_MLFLOW_TRACKING_URI` and `FLEET_MLFLOW_EXPERIMENT` | MLflow UI (`make mlflow`) or trace links in the chat |
+| Turn activity timeline | `backend/src/fleet_rlm/activity.py` streamed via `backend/src/fleet_rlm/ui_stream.py` and persisted in `runs.ui_parts` | Browser Activity panel or `GET /api/sessions/{id}/runs/{run_id}/trace` |
+| Optimization job progress | `optimization_jobs` progress/log columns and the `/events` SSE stream | Optimization page or `GET /api/optimizations/jobs/{job_id}` |
+| Health probes | `backend/src/fleet_rlm/api.py` | `GET /healthz`, `GET /readyz` |
 
-**Sources:** `backend/src/fleet_rlm/api.py`, `Makefile`, `docker-compose.yml`, `docs/evaluation-baseline.md`.
+There is no built-in metrics exporter, dashboard, or alerting stack in the repository. Metrics and alerting pages would be empty and are intentionally omitted. [Logging](how-to-monitor--logging) and [Tracing](how-to-monitor--tracing) carry the actual content.
+
+## Related pages
+
+- [Logging](how-to-monitor--logging)
+- [Tracing](how-to-monitor--tracing)
+- [Debugging](how-to-contribute--debugging)
+- [Evaluation](systems--optimization)
